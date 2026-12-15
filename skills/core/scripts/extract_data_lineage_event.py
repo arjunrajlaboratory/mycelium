@@ -5181,8 +5181,8 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
     n = len(text)
     out = list(text)
     did_blank = False
+    saw_other_pipe_or_or = False
     has_trap_word: bool | None = None
-    has_pipe_or_or_in_list = False
     quote: str | None = None
     at_word_start = True
     i = 0
@@ -5203,17 +5203,12 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
                 while i < n and text[i] != "\n":
                     i += 1
                 continue
-            if ch in (";", "\n"):
-                has_pipe_or_or_in_list = False
-                at_word_start = True
-                i += 1
-                continue
             if ch == "|" and i + 1 < n and text[i + 1] == "|":
                 p = i + 2
                 while p < n and text[p] in " \t":
                     p += 1
                 if (
-                    not has_pipe_or_or_in_list
+                    not saw_other_pipe_or_or
                     and p < n
                     and text[p] == "{"
                     and p + 1 < n
@@ -5310,16 +5305,15 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
                                         " :" + " " * (span_len - 2)
                                     )
                                     did_blank = True
-                                    has_pipe_or_or_in_list = True
                                     i = brace_end + 1
                                     at_word_start = True
                                     continue
-                has_pipe_or_or_in_list = True
+                saw_other_pipe_or_or = True
                 i += 2
                 at_word_start = True
                 continue
             if ch == "|":
-                has_pipe_or_or_in_list = True
+                saw_other_pipe_or_or = True
                 at_word_start = True
                 i += 1
                 continue
@@ -5336,7 +5330,7 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
             if ch == '"':
                 quote = None
             i += 1
-    if quote is not None:
+    if quote is not None or (did_blank and saw_other_pipe_or_or):
         return text, False
     return "".join(out), did_blank
 _PARAM_ERROR_EXPANSION_RX = re.compile(

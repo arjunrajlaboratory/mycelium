@@ -842,15 +842,36 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
         _proven_scripts("bash a.sh < missing.csv | cat && true || { exit 1; }", repo, bash_exit=0)
         == []
     )
-    # R4 P1 #1: Chained `||` before `|| { exit 1; }` can mask a failed redirection via backup branch.
+    # R4 P1 #1 & R5 P1 #1: Any unblanked `||` or outer `|` anywhere in the command
+    # (even in an earlier `;`-list) can mask a failed redirection -> fail closed.
     assert (
         _proven_scripts("bash a.sh < missing.csv || bash b.sh || { exit 1; }", repo, bash_exit=0)
         == []
     )
-    # A prior semicolon-separated pipeline does NOT affect a later simple command's fallback.
     assert (
-        _proven_scripts("echo hi | wc -l; bash a.sh > /tmp/o.log 2>&1 || { tail -5 /tmp/o.log; exit 1; }", repo, bash_exit=0)
-        == [a_sh]
+        _proven_scripts(
+            "set -e; bash a.sh < missing.csv || echo skipped; bash b.sh || { exit 1; }",
+            repo,
+            bash_exit=0,
+        )
+        == []
+    )
+    assert (
+        _proven_scripts(
+            "set -e; bash a.sh < missing.csv | tail -12; bash b.sh || { exit 1; }",
+            repo,
+            bash_exit=0,
+        )
+        == []
+    )
+    assert (
+        _proven_scripts(
+            "bash a.sh > /tmp/o1.log 2>&1 || { tail -5 /tmp/o1.log; exit 1; }; "
+            "bash b.sh > /tmp/o2.log 2>&1 || { tail -5 /tmp/o2.log; exit 1; }",
+            repo,
+            bash_exit=0,
+        )
+        == [a_sh, b_sh]
     )
 
     # `cd` inside `|| { ... }` or `&& { ... }` or leading `{ ... }` must fail closed.
@@ -1381,6 +1402,28 @@ def test_malformed_upstream_directory_records_fail_closed(tmp_path: Path) -> Non
         assert res_out_surr["claims"]["C1"]["status"] == "unverified", (
             bad_status,
             res_out_surr["claims"]["C1"],
+        )
+
+    # R5 P1 #2: Same non-UTF-8 surrogate check must also catch non-directory file outputs
+    # even when `hash_status` is mutated to "external", None, or "unresolved".
+    for bad_status in ("external", None, "unresolved"):
+        mut_file_surr = json.loads(json.dumps(orig_doc))
+        for st in mut_file_surr["steps"]:
+            if st["step"] == "rebuild":
+                st["outputs"] = [
+                    {
+                        "path": "outputs/\ud800",
+                        "hash_status": bad_status,
+                        "sha256": None,
+                        "size_bytes": None,
+                    }
+                ]
+        exp_path.write_text(json.dumps(mut_file_surr, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+        res_file_surr = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+        assert res_file_surr["claims"]["C1"]["status"] == "unverified", (
+            "file-surr",
+            bad_status,
+            res_file_surr["claims"]["C1"],
         )
 
 

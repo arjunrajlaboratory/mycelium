@@ -836,6 +836,17 @@ def build_declared_step_graph(
             for rec in raw_outputs:
                 if not isinstance(rec, dict):
                     continue
+                raw_p = rec.get("path")
+                if isinstance(raw_p, str):
+                    try:
+                        raw_p.encode("utf-8")
+                    except UnicodeEncodeError:
+                        graph_gaps.append({
+                            "kind": "declared_output_path_invalid",
+                            "step_id": event_id,
+                            "message": f"malformed non-UTF-8 output path in {event_id}",
+                        })
+                        continue
                 status = rec.get("hash_status")
                 is_dir_rec = _is_dir_record(rec)
                 # Preserve repo-relative directory output edges even when `hash_status`
@@ -843,28 +854,18 @@ def build_declared_step_graph(
                 # rejects malformed directory manifests rather than silently dropping them.
                 if (not isinstance(status, str) or status in _DECLARED_NO_PATH) and not is_dir_rec:
                     continue
-                raw_p = rec.get("path")
                 norm_p = _normalize_repo_rel_posix(raw_p)
                 canon_p = _canon_build(raw_p)
                 if canon_p is None:
-                    non_utf8 = False
-                    if isinstance(raw_p, str):
-                        try:
-                            raw_p.encode("utf-8")
-                        except UnicodeEncodeError:
-                            non_utf8 = True
-                    if non_utf8 or (
-                        is_dir_rec
-                        and (
-                            not isinstance(status, str)
-                            or status not in _DECLARED_NO_PATH
-                            or isinstance(rec.get("members"), list)
-                        )
+                    if is_dir_rec and (
+                        not isinstance(status, str)
+                        or status not in _DECLARED_NO_PATH
+                        or isinstance(rec.get("members"), list)
                     ):
                         graph_gaps.append({
                             "kind": "declared_output_path_invalid",
                             "step_id": event_id,
-                            "message": f"malformed or non-UTF-8 output path in {event_id}",
+                            "message": f"malformed directory output path in {event_id}",
                         })
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
