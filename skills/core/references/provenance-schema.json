@@ -2050,6 +2050,125 @@
         }
       }
     },
+    "dataset_source_citation": {
+      "description": "Verified bibliographic citation for a public dataset in data/metadata/<dataset>/source.json.",
+      "type": "object",
+      "required": [
+        "first_author",
+        "year"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "first_author": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authors_short": {
+          "type": "string",
+          "minLength": 1
+        },
+        "year": {
+          "type": "integer",
+          "minimum": 1900,
+          "maximum": 2100
+        },
+        "journal": {
+          "type": "string",
+          "minLength": 1
+        },
+        "doi": {
+          "type": "string",
+          "pattern": "^10\\.[0-9]{4,9}/\\S+$"
+        },
+        "pmid": {
+          "type": "string",
+          "pattern": "^[0-9]{1,12}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "dataset_metadata_override": {
+      "description": "Documented correction for a known upstream metadata error (surfaced automatically in plan-review).",
+      "type": "object",
+      "required": [
+        "scope",
+        "upstream_label",
+        "verified_label",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "upstream_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verified_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "dataset_source": {
+      "description": "data/metadata/<dataset>/source.json: canonical citation, accession, and upstream metadata overrides.",
+      "type": "object",
+      "required": [
+        "schema",
+        "accession"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "mycelium.dataset_source.v1"
+        },
+        "asset_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accession": {
+          "type": "string",
+          "minLength": 1
+        },
+        "secondary_accessions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "citation": {
+          "$ref": "#/$defs/dataset_source_citation"
+        },
+        "verified_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verified_via": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metadata_overrides": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dataset_metadata_override"
+          }
+        }
+      }
+    },
     "access_disjoint_record": {
       "description": "One record_disjoint attestation: exact overlap count and NFC id-set fingerprints of two named populations (never raw ids).",
       "type": "object",

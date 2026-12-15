@@ -21,6 +21,7 @@ from typing import Any, Callable
 import claim_check_runner
 import claim_declared_dag
 import claim_provenance_verifier
+import dataset_source_check
 from claim_model import (
     CHECK_RECEIPT_MODES,
     PROVENANCE_MODES,
@@ -249,7 +250,7 @@ def compute_claim_hash(
                 path_hash = _hash_or_unreadable(ap, a.path, file_cache, missing, sha256_file_fn=sha256_fn)
             else:
                 missing.append(f"data_asset:{aid}:{a.path}")
-        asset_snapshot[aid] = {
+        asset_snap: dict[str, Any] = {
             "status": a.status,
             "caveat": a.caveat,
             "path": a.path,
@@ -257,6 +258,9 @@ def compute_claim_hash(
             "description": a.description,
             "path_hash": path_hash,
         }
+        if a.source_file:
+            asset_snap["source_file"] = a.source_file
+        asset_snapshot[aid] = asset_snap
 
     up_ev = upstream_evidence_hashes if upstream_evidence_hashes is not None else upstream_hashes
     evidence_payload: dict[str, Any] = {
@@ -2053,6 +2057,15 @@ def plan_review(
         cmd = f"/mycelium:review {target_dir} --focus {focus_arg}{cleared_arg}"
         recommended_dispatch = "subagents" if has_substantive_dirty else "verification_re_review"
 
+    active_cids = [cid for cid in ev.topo_order if cid not in retracted]
+    metadata_overrides = (
+        dataset_source_check.collect_active_metadata_overrides(
+            ledger, repo_root, claim_ids=active_cids
+        )
+        if hasattr(dataset_source_check, "collect_active_metadata_overrides")
+        else []
+    )
+
     return {
         "mode": mode,
         "dirty_claims": dirty,
@@ -2072,6 +2085,7 @@ def plan_review(
         "check_warnings": ev.check_warnings,
         "provenance_contradictions": ev.provenance_contradictions,
         "provenance_warnings": ev.provenance_warnings,
+        "dataset_metadata_overrides": metadata_overrides,
         "graph_hash": ev.graph_hash,
         "full_snapshot_hash": ev.full_snapshot_hash,
     }

@@ -26,6 +26,7 @@ data/metadata/[dataset-name]/
 ├── schema.yaml        # Column descriptions, types, units
 ├── provenance.md      # Full source details, acquisition method, contact
 ├── summary_stats.md   # Row counts, column distributions, missing data summary
+├── source.json        # Public datasets / metadata traps: canonical citation, accession & overrides
 ├── samples.tsv        # Data with samples: one row per sample (the sample ledger)
 └── samples.ledger.json # Which ledger columns are the id, group, replication levels, batches
 ```

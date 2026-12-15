@@ -638,6 +638,13 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
                 f"  [provenance] ... and {len(plan['provenance_contradictions']) - 5} more "
                 "(use --json or `verify` for full list)"
             )
+        for ov in plan.get("dataset_metadata_overrides", []):
+            claim_note = f" [claims: {', '.join(ov['claims'])}]" if ov.get("claims") else ""
+            print(
+                f"  [metadata-override] {ov.get('accession', '?')} ({ov.get('scope', '?')}){claim_note}: "
+                f"upstream {ov.get('upstream_label', '?')!r} -> verified {ov.get('verified_label', '?')!r} "
+                f"({ov.get('evidence', '')})"
+            )
         nc_prov_warns = [
             w for w in plan.get("provenance_warnings", []) if w.get("mode") == "no-contradictions"
         ]

@@ -408,9 +408,12 @@ class DataAsset:
     flagged_by: str | None = None
     flagged_at: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # Optional canonical metadata sidecar path (keyword-only so positional calls never shift).
+    source_file: str | None = field(default=None, kw_only=True)
 
     _KNOWN_KEYS = frozenset({
         "path", "column", "description", "status", "caveat", "flagged_by", "flagged_at",
+        "source_file",
     })
 
     @classmethod
@@ -420,6 +423,12 @@ class DataAsset:
         status = str(d.get("status", "ok")).strip()
         if status not in ASSET_STATUSES:
             raise ClaimLedgerError(f"data_asset {asset_id}: invalid status {status!r}")
+        raw_sf = d.get("source_file")
+        source_file: str | None = None
+        if raw_sf is not None and raw_sf != "":
+            if not isinstance(raw_sf, str) or not raw_sf.strip():
+                raise ClaimLedgerError(f"data_asset {asset_id}: source_file must be a non-empty string")
+            source_file = raw_sf.strip()
         extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
         return cls(
             id=asset_id,
@@ -430,6 +439,7 @@ class DataAsset:
             caveat=str(d.get("caveat") or ""),
             flagged_by=str(d["flagged_by"]) if d.get("flagged_by") else None,
             flagged_at=str(d["flagged_at"]) if d.get("flagged_at") else None,
+            source_file=source_file,
             extras=extras,
         )
 
@@ -448,6 +458,8 @@ class DataAsset:
             out["flagged_by"] = self.flagged_by
         if self.flagged_at:
             out["flagged_at"] = self.flagged_at
+        if self.source_file:
+            out["source_file"] = self.source_file
         return out
 
 
