@@ -842,6 +842,11 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
         _proven_scripts("bash a.sh < missing.csv | cat && true || { exit 1; }", repo, bash_exit=0)
         == []
     )
+    # R4 P1 #1: Chained `||` before `|| { exit 1; }` can mask a failed redirection via backup branch.
+    assert (
+        _proven_scripts("bash a.sh < missing.csv || bash b.sh || { exit 1; }", repo, bash_exit=0)
+        == []
+    )
     # A prior semicolon-separated pipeline does NOT affect a later simple command's fallback.
     assert (
         _proven_scripts("echo hi | wc -l; bash a.sh > /tmp/o.log 2>&1 || { tail -5 /tmp/o.log; exit 1; }", repo, bash_exit=0)
@@ -1372,7 +1377,11 @@ def test_malformed_upstream_directory_records_fail_closed(tmp_path: Path) -> Non
                 st["outputs"][0]["hash_status"] = bad_status
         exp_path.write_text(json.dumps(mut_out_surr, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
         res_out_surr = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
-        assert res_out_surr["claims"]["C1"]["status"] in ("verified", "unverified", "contradiction")
+        # R4 P1 #2: Must NEVER verify when an upstream output path is malformed/non-UTF-8!
+        assert res_out_surr["claims"]["C1"]["status"] == "unverified", (
+            bad_status,
+            res_out_surr["claims"]["C1"],
+        )
 
 
 def test_ancestor_dvcignore_mutation_mid_claim_fails_snapshot_consistency(
@@ -2047,3 +2056,54 @@ def test_dir_lock_binding_scales_linearly_for_many_dir_deps_and_drifted_outputs(
     assert res["claims"]["C1"]["status"] == "contradiction", res["claims"]["C1"]
     assert dep_lookups <= n * 5, f"expected linear O(N) dep lock lookups, got {dep_lookups}"
     assert out_lookups <= n * 6, f"expected linear O(N) out lock lookups, got {out_lookups}"
+
+
+def test_many_dir_deps_and_dir_outputs_resolve_member_output_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 P2 #3: One DVC stage with N directory deps, N directory outputs, and a claimed
+    table inside the first output must resolve `_resolve_verified_dvc_dir_output_member`
+    O(1) times (not O(N^2) output canonicalizations)."""
+    repo = _init_min_repo(tmp_path)
+    n = 80
+    s_bytes = b"# build\n"
+    (repo / "scripts/run.py").write_bytes(s_bytes)
+    deps = ["scripts/run.py"]
+    lock_deps = [_dvc_lock_file_entry("scripts/run.py", s_bytes)]
+    outs: list[str] = []
+    lock_outs: list[dict[str, Any]] = []
+    for i in range(n):
+        in_dir = f"inputs/in_{i:03d}"
+        (repo / in_dir).mkdir(parents=True)
+        in_raw = f"in-{i}\n".encode("utf-8")
+        (repo / in_dir / "x.csv").write_bytes(in_raw)
+        deps.append(in_dir)
+        lock_deps.append(_dvc_lock_dir_entry(in_dir, [("x.csv", in_raw)]))
+
+        out_dir = f"outputs/out_{i:03d}"
+        (repo / out_dir).mkdir(parents=True)
+        out_raw = f"out-{i}\n".encode("utf-8")
+        (repo / out_dir / "t.csv").write_bytes(out_raw)
+        outs.append(out_dir)
+        lock_outs.append(_dvc_lock_dir_entry(out_dir, [("t.csv", out_raw)]))
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={"build": {"cmd": "python3 scripts/run.py", "deps": deps, "outs": outs}},
+        stages_lock={"build": {"cmd": "python3 scripts/run.py", "deps": lock_deps, "outs": lock_outs}},
+    )
+    _export_dvc(repo)
+
+    real_resolve = cpv._resolve_verified_dvc_dir_output_member
+    resolve_calls = 0
+
+    def _count_resolve(*args: Any, **kwargs: Any):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(cpv, "_resolve_verified_dvc_dir_output_member", _count_resolve)
+    res = _verify(repo, _claim_doc("outputs/out_000/t.csv"))
+    assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
+    assert resolve_calls <= 3, f"expected O(1) dir output member resolutions, got {resolve_calls}"

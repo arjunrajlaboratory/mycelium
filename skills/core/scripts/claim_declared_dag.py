@@ -847,6 +847,25 @@ def build_declared_step_graph(
                 norm_p = _normalize_repo_rel_posix(raw_p)
                 canon_p = _canon_build(raw_p)
                 if canon_p is None:
+                    non_utf8 = False
+                    if isinstance(raw_p, str):
+                        try:
+                            raw_p.encode("utf-8")
+                        except UnicodeEncodeError:
+                            non_utf8 = True
+                    if non_utf8 or (
+                        is_dir_rec
+                        and (
+                            not isinstance(status, str)
+                            or status not in _DECLARED_NO_PATH
+                            or isinstance(rec.get("members"), list)
+                        )
+                    ):
+                        graph_gaps.append({
+                            "kind": "declared_output_path_invalid",
+                            "step_id": event_id,
+                            "message": f"malformed or non-UTF-8 output path in {event_id}",
+                        })
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
                 if is_dir_rec:

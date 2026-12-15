@@ -3174,6 +3174,7 @@ def _resolve_verified_dvc_dir_output_member(
     root_real: str,
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
     dir_manifest_cache: dict[int, Any] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve ``canon_table`` as a cryptographically `.dir`-verified member of a DVC directory output.
@@ -3193,16 +3194,22 @@ def _resolve_verified_dvc_dir_output_member(
     raw_outputs = raw_step.get("outputs")
     if not isinstance(raw_outputs, list):
         return None, None, "dvc-lock-output-missing"
-    exp_dir_recs = [
-        ro
-        for ro in raw_outputs
-        if isinstance(ro, dict)
-        and (
-            _canonical_repo_rel(ro.get("path"), root_real, dir_cache=dir_cache)
-            or _normalize_repo_rel_posix(ro.get("path"))
-        )
-        == dir_out
-    ]
+    exp_idx_key = ("exp_dir_outputs_by_canon", id(raw_step))
+    exp_by_canon = (
+        stage_binding_cache.get(exp_idx_key) if stage_binding_cache is not None else None
+    )
+    if exp_by_canon is None:
+        exp_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for ro in raw_outputs:
+            if not isinstance(ro, dict):
+                continue
+            ro_c = _canonical_repo_rel(ro.get("path"), root_real, dir_cache=dir_cache) or _normalize_repo_rel_posix(ro.get("path"))
+            if ro_c is not None:
+                exp_map[ro_c].append(ro)
+        exp_by_canon = dict(exp_map)
+        if stage_binding_cache is not None:
+            stage_binding_cache[exp_idx_key] = exp_by_canon
+    exp_dir_recs = exp_by_canon.get(dir_out, ())
     if len(exp_dir_recs) != 1:
         return None, None, "dvc-lock-output-missing"
     dir_rec = exp_dir_recs[0]
@@ -3299,6 +3306,7 @@ def _verify_dvc_lock_outs_and_deps(
             lock_dir_outs,
             root_real,
             dir_cache=dir_cache,
+            stage_binding_cache=stage_binding_cache,
             dir_manifest_cache=dir_manifest_cache,
         )
         if dir_err is not None or member_md5 is None:
@@ -4273,50 +4281,59 @@ def _dvc_lock_binds_dir_dep(
 
     if verify_table_output:
         canon_table = _canonical_repo_rel(norm_table, root_real, dir_cache=dir_cache) or norm_table
-        outs_idx_key = ("lock_dir_dep_outs_idx", id(lock_stage), base)
-        cached_outs_idx = (
-            stage_binding_cache.get(outs_idx_key) if stage_binding_cache is not None else None
+        out_bound_key = ("lock_dir_dep_out_bound", id(raw_step), id(lock_stage), base, canon_table)
+        cached_out_bound = (
+            stage_binding_cache.get(out_bound_key) if stage_binding_cache is not None else None
         )
-        if cached_outs_idx is None:
-            out_canons: set[str] = set()
-            lock_dir_outs_map: dict[str, dict[str, str]] = {}
-            dup_dir_out = False
-            for item in raw_outs:
-                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                    continue
-                rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
-                if rel_p is None or st is not None:
-                    continue
-                out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
-                out_canons.add(out_canon)
-                out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
-                if out_is_dir and out_comp and out_th is not None:
-                    if out_canon in lock_dir_outs_map and lock_dir_outs_map[out_canon] != out_th:
-                        dup_dir_out = True
-                        break
-                    lock_dir_outs_map[out_canon] = out_th
-            cached_outs_idx = (out_canons, lock_dir_outs_map, dup_dir_out)
-            if stage_binding_cache is not None:
-                stage_binding_cache[outs_idx_key] = cached_outs_idx
-        out_canons, lock_dir_outs, dup_dir_out = cached_outs_idx
-        found_out = canon_table in out_canons
-        if not found_out and dup_dir_out:
-            return False, "dvc-lock-output-duplicate"
-        if not found_out and lock_dir_outs:
-            _dir_out, _m_md5, dir_err = _resolve_verified_dvc_dir_output_member(
-                raw_step,
-                canon_table,
-                lock_dir_outs,
-                root_real,
-                dir_cache=dir_cache,
-                dir_manifest_cache=dir_manifest_cache,
+        if cached_out_bound is None:
+            outs_idx_key = ("lock_dir_dep_outs_idx", id(lock_stage), base)
+            cached_outs_idx = (
+                stage_binding_cache.get(outs_idx_key) if stage_binding_cache is not None else None
             )
-            if dir_err is None:
-                found_out = True
+            if cached_outs_idx is None:
+                out_canons: set[str] = set()
+                lock_dir_outs_map: dict[str, dict[str, str]] = {}
+                dup_dir_out = False
+                for item in raw_outs:
+                    if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                        continue
+                    rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
+                    if rel_p is None or st is not None:
+                        continue
+                    out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
+                    out_canons.add(out_canon)
+                    out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
+                    if out_is_dir and out_comp and out_th is not None:
+                        if out_canon in lock_dir_outs_map and lock_dir_outs_map[out_canon] != out_th:
+                            dup_dir_out = True
+                            break
+                        lock_dir_outs_map[out_canon] = out_th
+                cached_outs_idx = (out_canons, lock_dir_outs_map, dup_dir_out)
+                if stage_binding_cache is not None:
+                    stage_binding_cache[outs_idx_key] = cached_outs_idx
+            out_canons, lock_dir_outs, dup_dir_out = cached_outs_idx
+            if canon_table in out_canons:
+                cached_out_bound = (True, None)
+            elif dup_dir_out:
+                cached_out_bound = (False, "dvc-lock-output-duplicate")
+            elif lock_dir_outs:
+                _dir_out, _m_md5, dir_err = _resolve_verified_dvc_dir_output_member(
+                    raw_step,
+                    canon_table,
+                    lock_dir_outs,
+                    root_real,
+                    dir_cache=dir_cache,
+                    stage_binding_cache=stage_binding_cache,
+                    dir_manifest_cache=dir_manifest_cache,
+                )
+                cached_out_bound = (True, None) if dir_err is None else (False, dir_err)
             else:
-                return False, dir_err
-        if not found_out:
-            return False, "dvc-lock-output-missing"
+                cached_out_bound = (False, "dvc-lock-output-missing")
+            if stage_binding_cache is not None:
+                stage_binding_cache[out_bound_key] = cached_out_bound
+        out_ok, out_err = cached_out_bound
+        if not out_ok:
+            return False, out_err or "dvc-lock-output-missing"
     elif not raw_outs:
         return False, "dvc-lock-output-missing"
 
