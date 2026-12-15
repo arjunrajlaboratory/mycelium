@@ -6553,6 +6553,7 @@ def _evaluate_joined_declared_steps(
     yaml_cache: dict[str, tuple[Any, str | None]],
     declared_graph: claim_declared_dag.DeclaredStepGraph | None = None,
     has_declared_gap: bool = False,
+    index: li.Index | None = None,
 ) -> dict[str, Any]:
     """Evaluate a sole current observed write that also matched ``declared_steps`` (DVC/Snakemake).
 
@@ -6702,7 +6703,24 @@ def _evaluate_joined_declared_steps(
             )
         ):
             continue
-        if canon_script_rel is None or step_wf is None or canon_script_rel != step_wf:
+        wrapper_matches_workflow = False
+        if (
+            index is not None
+            and isinstance(raw_step, dict)
+            and isinstance(raw_step.get("tool"), str)
+            and raw_step.get("tool") in ("dvc", "snakemake")
+        ):
+            idx_ev = index.events.get(event_id) if isinstance(event_id, str) else None
+            if isinstance(idx_ev, dict):
+                wrapper_matches_workflow = index._event_wrapper_ran_tool(
+                    idx_ev,
+                    raw_step["tool"],
+                    raw_wf if isinstance(raw_wf, str) else None,
+                    raw_step.get("step") if isinstance(raw_step.get("step"), str) else None,
+                )
+        if not wrapper_matches_workflow and (
+            canon_script_rel is None or step_wf is None or canon_script_rel != step_wf
+        ):
             # [R13-P2-3 + R14-P2-4 + R15-P2-1 + R15-P2-3] When a Snakemake declared step has
             # `workflow_file: null`, check its output drift/mtime and inputs when the observed
             # invocation is Snakemake (including custom `-s` workflow filenames) so drift blocks
@@ -6897,6 +6915,76 @@ def _evaluate_joined_declared_steps(
             f"workflow output {table_rel} is not cryptographically tool-verified"
         ),
     }
+
+
+def _observed_write_failed(write: dict[str, Any]) -> bool:
+    if write.get("tool_outcome") == "failure":
+        return True
+    for ev in write.get("events") or []:
+        if isinstance(ev, dict) and _event_failed(ev, write):
+            return True
+    return False
+
+
+def _project_joined_declared_writes(
+    observed_writes: list[dict[str, Any]],
+    *,
+    canonical_path: str,
+    repo_root: Path,
+    root_real: str,
+    declared_steps_meta: dict[str, dict[str, Any]],
+    hash_cache: _FileHashCache,
+    index: li.Index,
+) -> list[dict[str, Any]]:
+    """Project `declared_steps` joined onto non-direct-edit observed writes into
+    standalone-shaped declared-write dicts so non-current / non-sole branches do
+    not drop cryptographic workflow proofs deduplicated by `lineage_index.py`."""
+    projected: list[dict[str, Any]] = []
+    seen: set[tuple[str, str | None, str | None]] = set()
+    for ow in observed_writes:
+        if ow.get("action") != "written" or _is_direct_edit_write(ow, index):
+            continue
+        raw_steps = ow.get("declared_steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            continue
+        ow_status = (ow.get("record") or {}).get("status") or ow.get("status")
+        ow_failed = _observed_write_failed(ow)
+        for ds in raw_steps:
+            if not isinstance(ds, dict):
+                continue
+            step_id = ds.get("event_id")
+            if not isinstance(step_id, str) or not step_id:
+                continue
+            raw_step = declared_steps_meta.get(step_id)
+            if (
+                isinstance(raw_step, dict)
+                and _snakemake_export_superseded_by_observed(
+                    raw_step, canonical_path, repo_root, root_real, hash_cache, ow
+                )
+            ):
+                continue
+            origin = ds.get("declared_hash_origin") or ds.get("hash_origin")
+            if not isinstance(origin, str):
+                continue
+            key = (step_id, ow.get("sha256"), ow.get("call"))
+            if key in seen:
+                continue
+            seen.add(key)
+            projected.append(
+                {
+                    "evidence": "declared",
+                    "action": "written",
+                    "sha256": ow.get("sha256"),
+                    "disk": ow.get("disk"),
+                    "status": ow_status,
+                    "hash_origin": origin,
+                    "events": [{"event_id": step_id}],
+                    "_from_joined_observed": True,
+                    "_joined_observed_failed": ow_failed,
+                    "_joined_call": ow.get("call"),
+                }
+            )
+    return projected
 
 
 def _issue(
@@ -7222,24 +7310,171 @@ def _verify_table(
         w = current_observed[0]
         attribution = w.get("attribution")
         if attribution != "sole":
-            code = f"observed_write_{attribution or 'non_sole'}"
-            overlap = w.get("candidates") or w.get("overlapping") or []
-            msg = (
-                f"observed write to {norm_table} (call {w.get('call') or '?'}) has "
-                f"attribution={attribution!r} (overlapping/concurrent execution); "
-                "cannot isolate sole producer"
-            )
-            unverified.append(
-                _issue(
-                    "unverified",
-                    code,
-                    norm_table,
-                    msg,
-                    call=w.get("call"),
-                    attribution=attribution,
-                    overlapping=overlap or None,
+            handled_via_declared = False
+            if not _is_direct_edit_write(w, index):
+                joined_non_sole = _project_joined_declared_writes(
+                    [w],
+                    canonical_path=canonical_path,
+                    repo_root=repo_root,
+                    root_real=root_real,
+                    declared_steps_meta=declared_steps_meta,
+                    hash_cache=hash_cache,
+                    index=index,
                 )
-            )
+                if joined_non_sole:
+                    all_observed_ns = [ow for ow in writes if ow.get("evidence") == "observed"]
+                    conflicting_ns = [
+                        ow
+                        for ow in all_observed_ns
+                        if (ow.get("record") or {}).get("status")
+                        not in ("superseded", "superseded-unverified")
+                        and (
+                            ow.get("action") == "deleted"
+                            or ow.get("sha256") != disk_sha256
+                            or _is_direct_edit_write(ow, index)
+                        )
+                    ]
+                    matching_tv_ns = [
+                        dw
+                        for dw in joined_non_sole
+                        if dw.get("hash_origin") == "declared-tool-verified"
+                        and dw.get("sha256") == disk_sha256
+                        and dw.get("disk") in ("match", None)
+                        and dw.get("status") not in ("superseded", "superseded-unverified")
+                    ]
+                    drifted_ns = [
+                        dw
+                        for dw in joined_non_sole
+                        if dw.get("hash_origin") == "declared-drifted"
+                        and dw.get("status") not in ("superseded", "superseded-unverified")
+                    ]
+                    if drifted_ns:
+                        sid0 = (drifted_ns[0].get("events") or [{}])[0].get("event_id")
+                        contradictions.append(
+                            _issue(
+                                "contradiction",
+                                "declared_output_drifted",
+                                norm_table,
+                                (
+                                    f"declared workflow output {norm_table} ({sid0 or 'declared step'}) "
+                                    "drifted relative to recorded run state/mtime"
+                                ),
+                                declared_step=sid0,
+                            )
+                        )
+                        handled_via_declared = True
+                    elif matching_tv_ns:
+                        handled_via_declared = True
+                        if conflicting_ns:
+                            msg = (
+                                f"declared-tool-verified output {norm_table} matches disk, but an "
+                                "unordered observed write with different bytes also exists; order is unproven"
+                            )
+                            unverified.append(
+                                _issue(
+                                    "unverified",
+                                    "declared_write_order_unproven_vs_observed",
+                                    norm_table,
+                                    msg,
+                                )
+                            )
+                        else:
+                            chosen_ns: dict[str, Any] | None = None
+                            unv_ns: dict[str, Any] | None = None
+                            for dw in matching_tv_ns:
+                                step_ids = [
+                                    e.get("event_id")
+                                    for e in (dw.get("events") or [])
+                                    if isinstance(e, dict) and isinstance(e.get("event_id"), str)
+                                ]
+                                drifted_all: list[dict[str, Any]] = []
+                                unv_all: list[dict[str, Any]] = []
+                                for sid in step_ids:
+                                    dr, uv = _check_declared_step_chain(
+                                        sid,
+                                        table_rel=canonical_path,
+                                        declared_steps_meta=declared_steps_meta,
+                                        declared_graph=declared_graph,
+                                        repo_root=repo_root,
+                                        hash_cache=hash_cache,
+                                        yaml_cache=yaml_cache,
+                                        has_declared_gap=has_declared_gap,
+                                    )
+                                    drifted_all.extend(dr)
+                                    unv_all.extend(uv)
+                                step_label = step_ids[0] if step_ids else "declared step"
+                                if drifted_all:
+                                    primary_code = drifted_all[0].get("code") or "declared_input_drifted"
+                                    parts = ", ".join(
+                                        _format_declared_issue_part(d) for d in drifted_all
+                                    )
+                                    contradictions.append(
+                                        _issue(
+                                            "contradiction",
+                                            primary_code,
+                                            norm_table,
+                                            (
+                                                f"declared step {step_label} producing {norm_table} "
+                                                f"has drifted inputs/params: {parts}"
+                                            ),
+                                            declared_step=step_label,
+                                            drifted_inputs=drifted_all,
+                                        )
+                                    )
+                                elif dw.get("_joined_observed_failed"):
+                                    unv_ns = _issue(
+                                        "unverified",
+                                        "producer_nonzero_exit",
+                                        norm_table,
+                                        f"workflow call producing {norm_table} exited non-zero / failed",
+                                        declared_step=step_label,
+                                        call=dw.get("_joined_call"),
+                                    )
+                                elif unv_all:
+                                    primary_code = unv_all[0].get("code") or "declared_input_unverified"
+                                    parts = ", ".join(_format_declared_issue_part(d) for d in unv_all)
+                                    unv_ns = _issue(
+                                        "unverified",
+                                        primary_code,
+                                        norm_table,
+                                        f"declared step {step_label} has unverified inputs ({parts})",
+                                        declared_step=step_label,
+                                    )
+                                else:
+                                    chosen_ns = {
+                                        "verdict": "verified",
+                                        "code": "declared_tool_verified",
+                                        "message": (
+                                            f"table {norm_table} verified by declared workflow step "
+                                            f"{step_label} (declared-tool-verified, matches disk)"
+                                        ),
+                                        "declared_step": step_label,
+                                        "call": w.get("call"),
+                                    }
+                                    break
+                            if chosen_ns is not None and not contradictions:
+                                verified_info = chosen_ns
+                            elif not contradictions and unv_ns is not None:
+                                unverified.append(unv_ns)
+            if not handled_via_declared:
+                code = f"observed_write_{attribution or 'non_sole'}"
+                overlap = w.get("candidates") or w.get("overlapping") or []
+                msg = (
+                    f"observed write to {norm_table} (call {w.get('call') or '?'}) has "
+                    f"attribution={attribution!r} (overlapping/concurrent execution); "
+                    "cannot isolate sole producer"
+                )
+                unverified.append(
+                    _issue(
+                        "unverified",
+                        code,
+                        norm_table,
+                        msg,
+                        call=w.get("call"),
+                        attribution=attribution,
+                        overlapping=overlap or None,
+                    )
+                )
         elif _is_direct_edit_write(w, index):
             tool_name = w.get("tool") or "Edit"
             msg = (
@@ -7305,6 +7540,7 @@ def _verify_table(
                     yaml_cache=yaml_cache,
                     declared_graph=declared_graph,
                     has_declared_gap=has_declared_gap,
+                    index=index,
                 )
                 if outcome["verdict"] == "verified":
                     verified_info = {**outcome, "call": w.get("call")}
@@ -7428,11 +7664,21 @@ def _verify_table(
                     )
     else:
         # 3. No current observed write accounts for the fresh disk bytes.
-        #    Evaluate declared workflow outputs/writes carefully.
+        #    Evaluate declared workflow outputs/writes carefully, including declared steps
+        #    that `lineage_index.py` deduplicated onto a matching observed write.
+        observed_writes = [w for w in writes if w.get("evidence") == "observed"]
+        joined_declared_writes = _project_joined_declared_writes(
+            observed_writes,
+            canonical_path=canonical_path,
+            repo_root=repo_root,
+            root_real=root_real,
+            declared_steps_meta=declared_steps_meta,
+            hash_cache=hash_cache,
+            index=index,
+        )
         declared_writes = [
             w for w in writes if w.get("evidence") == "declared" and w.get("action") == "written"
-        ]
-        observed_writes = [w for w in writes if w.get("evidence") == "observed"]
+        ] + joined_declared_writes
         inferred_writes = [w for w in writes if w.get("evidence") == "inferred"]
 
         # Any non-superseded observed write matching disk_sha256 (or with unknown hash)
@@ -7614,7 +7860,7 @@ def _verify_table(
         conflicting_observed = [
             ow
             for ow in observed_writes
-            if (ow.get("record") or {}).get("status") != "superseded"
+            if (ow.get("record") or {}).get("status") not in ("superseded", "superseded-unverified")
             and (
                 ow.get("action") == "deleted"
                 or ow.get("sha256") != disk_sha256
@@ -7688,6 +7934,15 @@ def _verify_table(
                                 declared_step=step_label,
                                 drifted_inputs=drifted_all,
                             )
+                        )
+                    elif dw.get("_joined_observed_failed"):
+                        step_unverified = _issue(
+                            "unverified",
+                            "producer_nonzero_exit",
+                            norm_table,
+                            f"workflow call producing {norm_table} exited non-zero / failed",
+                            declared_step=step_label,
+                            call=dw.get("_joined_call"),
                         )
                     elif unv_all:
                         primary_code = unv_all[0].get("code") or "declared_input_unverified"

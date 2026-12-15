@@ -1531,3 +1531,108 @@ def test_a_failed_edit_observation_says_so(tmp_path: Path) -> None:
     assert record["outcome"] == "failure"
     assert record["changes"]["edited"] == []
     assert record["changes"]["refused"] == [{"path": "out.csv", "reason": "edit-failed"}]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Live run: writing a clean run.sh heredoc followed by a Python heredoc with `&`
+        # must not poison the second heredoc as if run.sh had been executed.
+        (
+            "set -e\n"
+            "cat > analysis/pilot/run.sh <<'EOF'\n"
+            "#!/bin/sh\ndvc repro analysis/pilot/dvc.yaml\nEOF\n"
+            "cat > analysis/pilot/scripts/prepare.py <<'EOF'\n"
+            "mask = (a > 0) & (b > 0)\nEOF\n"
+            "chmod +x analysis/pilot/run.sh"
+        ),
+        (
+            "mkdir -p analysis/a/scripts\n"
+            "cat > analysis/a/run.sh <<'EOF'\n#!/usr/bin/env bash\nset -e\necho ok\nEOF\n"
+            "cat > analysis/a/dvc.yaml <<'EOF'\nstages:\n  s:\n    cmd: python x.py\nEOF\n"
+            "cat > analysis/a/scripts/fit.py <<'EOF'\nm = (x == 1) & (y == 2)\nEOF"
+        ),
+        # Live run: syntax-check `bash -n` after a Python heredoc does not execute anything.
+        (
+            "set -e\n"
+            "cat > analysis/stage2/scripts/publish.py <<'EOF'\n"
+            "mask = (a > 0) & (b > 0)\nEOF\n"
+            "bash -n analysis/stage2/run.sh; tail -3 out.log"
+        ),
+        (
+            "cat > analysis/a/scripts/p.py <<'EOF'\n"
+            "x = (a > 0) & (b > 0)\nEOF\n"
+            "/bin/sh -n \"$a/run.sh\""
+        ),
+        # Live run: writing only non-shell data/code heredocs (.yaml/.py) followed by
+        # running an existing `.sh` script (`bash analysis/.../run.sh`).
+        (
+            "set -e\n"
+            "cat > analysis/pilot/dvc.yaml <<'EOF'\n"
+            "stages:\n  followup:\n    cmd: python followup.py\nEOF\n"
+            "cat > analysis/pilot/scripts/followup.py <<'EOF'\n"
+            "mask = (a > 0) & (b > 0)\nEOF\n"
+            "bash analysis/pilot/run.sh > out.log 2>&1 || { tail -10 out.log; exit 1; }"
+        ),
+        (
+            "a=analysis/exp1\n"
+            "cat > \"$a/scripts/test_exp1.py\" <<'PY'\n"
+            "base = old[(old.c == 1) & (old.m == 'x')]\nPY\n"
+            "cat > \"$a/scripts/test_context.py\" <<'PY'\nassert True\nPY\n"
+            "bash \"$a/run.sh\" && .venv/bin/python -m pytest \"$a/scripts\" -q"
+        ),
+    ],
+)
+def test_background_detector_allows_safe_multi_heredoc_and_dot_sh_runner(command: str) -> None:
+    assert not io.starts_background_job(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A `.sh` heredoc that actually launches a background job must STILL be caught.
+        (
+            "cat > analysis/a/run.sh <<'EOF'\n#!/bin/sh\nsleep 10 &\nEOF\n"
+            "cat > analysis/a/scripts/p.py <<'EOF'\nx = 1\nEOF"
+        ),
+        # Tail state mutation on a `.sh` heredoc must STILL poison subsequent heredocs.
+        (
+            "cat > analysis/a/run.sh <<'EOF'; export PATH=./bin\n#!/bin/sh\necho ok\nEOF\n"
+            "cat > analysis/a/scripts/p.py <<'EOF'\nsleep 10 &\nEOF"
+        ),
+        # Running the `.py` file directly with bash must STILL be caught.
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash evil.py",
+        # Writing BOTH `run.sh` and `evil.py` then running `bash run.sh` must STILL be caught.
+        (
+            "cat > run.sh <<'EOF'\nbash evil.py\nEOF\n"
+            "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n"
+            "bash run.sh"
+        ),
+        # Aliasing or rewriting `run.sh` in the same call then running `bash run.sh` must STILL be caught.
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncp evil.py run.sh && bash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nln -s evil.py run.sh && bash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nmv evil.py run.sh && bash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\necho 'bash evil.py' > run.sh && bash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\necho 'bash evil.py' > \"run.sh\" && bash run.sh",
+        "cat > evil.py <<'EOF' && echo 'bash evil.py' > run.sh\nsleep 10 &\nEOF\nbash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\necho 'bash evil.py' | tee run.sh && bash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\npython3 -c \"open('run.sh','w').write('bash evil.py')\" && bash run.sh",
+        # Inline python heredoc alongside `.py` + `bash run.sh` must STILL fail closed.
+        (
+            "python3 - <<'PY'\nopen('run.sh','w').write('bash evil.py')\nPY\n"
+            "cat > evil.py <<'PY'\nsleep 10 &\nPY\n"
+            "bash run.sh"
+        ),
+        # Non-`-n` or flag-smuggling shell invocations must STILL be caught.
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash -n -c 'sleep 10 &'",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash -nc 'sleep 10 &'",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash -s run.sh < evil.py",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py | bash run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nsource run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n. run.sh",
+        # A `.py` file with a shell shebang followed by `bash run.sh` must STILL be caught.
+        "cat > evil.py <<'EOF'\n#!/bin/bash\nsleep 10 &\nEOF\nbash run.sh",
+    ],
+)
+def test_background_detector_blocks_adversarial_multi_heredoc_and_dot_sh_runner(command: str) -> None:
+    assert io.starts_background_job(command)

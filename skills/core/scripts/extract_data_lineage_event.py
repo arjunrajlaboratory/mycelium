@@ -1731,6 +1731,7 @@ def _inspect_root_var_command_start(
     seg = safe_raw[s_off:seg_end]
     pos = 0
     n = len(seg)
+    saw_assign = False
     saw_leading_redir = False
     saw_void_prefix = False
     try:
@@ -1759,7 +1760,9 @@ def _inspect_root_var_command_start(
             raw_tok = seg[pos:end]
             tok_masked = masked[s_off + pos : s_off + end]
             pos = end
-            if _PREFIX_ASSIGNMENT_RX.match(tok_masked):
+            assign = _PREFIX_ASSIGNMENT_OR_APPEND_RX.match(tok_masked)
+            if assign is not None and raw_tok[: assign.end()] == tok_masked[: assign.end()]:
+                saw_assign = True
                 continue
             dequoted = _SHELL_QUOTING_RX.sub("", raw_tok.replace("\\\n", ""))
             if dequoted in _VARIABLE_UNTRACKABLE_WORDS_SET:
@@ -1790,6 +1793,17 @@ def _inspect_root_var_command_start(
             ):
                 return "void"
             if dequoted in _VARIABLE_SETTER_WORDS_SET:
+                if (
+                    dequoted == "export"
+                    and raw_tok == "export"
+                    and not saw_assign
+                    and not saw_leading_redir
+                    and not saw_void_prefix
+                ):
+                    ok, _ = _export_targets_explicit_names(
+                        safe_raw, masked, s_off + pos, seg_end
+                    )
+                    return "ok" if ok else "void"
                 if "$" in seg or seg != masked[s_off:seg_end]:
                     return "void"
                 return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
@@ -1853,15 +1867,21 @@ def _root_var_command_context(
     assignments_map: dict[str, list[tuple[int, str, int, int, re.Match[str], bool]]] = {}
     void_all: list[int] = []
     for idx, (s_off, s_boundary, s_depth, s_control) in enumerate(starts):
+        seg_end = start_offsets[idx + 1] if idx + 1 < len(start_offsets) else safe_limit
         m = _ROOT_ASSIGNMENT_AT_RX.match(safe_raw, s_off)
         if m is not None:
             end_m = _LITERAL_STATEMENT_END_RX.match(visible, m.end())
             if end_m is not None:
-                assignments_map.setdefault(m.group("name"), []).append(
-                    (s_off, s_boundary, s_depth, s_control, m, end_m.group().endswith("&&"))
-                )
-                continue
-        seg_end = start_offsets[idx + 1] if idx + 1 < len(start_offsets) else safe_limit
+                export_safe = True
+                if m.group(0).startswith("export"):
+                    export_safe, _ = _export_targets_explicit_names(
+                        safe_raw, masked, s_off + len("export"), seg_end
+                    )
+                if export_safe:
+                    assignments_map.setdefault(m.group("name"), []).append(
+                        (s_off, s_boundary, s_depth, s_control, m, end_m.group().endswith("&&"))
+                    )
+                    continue
         verdict = _inspect_root_var_command_start(safe_raw, masked, s_off, seg_end)
         if verdict == "untrackable":
             return None

@@ -31,6 +31,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `disjoint_certified`) verified during `claim_ledger.py verify` and bound into
   evidence hashes and review snapshots under enforcing provenance modes.
 
+### Fixed
+
+- **Strict provenance verification no longer drops joined DVC/Snakemake steps on
+  non-current or overlapping observed writes, and verifies `run.sh` wrapper
+  declared-step chains (`claim_provenance_verifier.py`).** When `lineage_index`
+  deduplicates a `declared-tool-verified` output onto the single matching
+  observed write, non-current writes (e.g., under unrelated historical repo gaps)
+  and non-sole current writes now evaluate the joined declared step (preserving
+  drift, conflicting-observed, and non-zero exit checks) rather than degrading
+  to `observed_write_record_incomplete` or `observed_write_shared`. Current sole
+  `run.sh` wrappers verified by `_event_wrapper_ran_tool` also evaluate their
+  joined declared step chain so input drift behind an unchanged wrapper is caught.
+- **Strictly superseded unhashed observed writes (`superseded-unverified`) no
+  longer permanently block `declared-tool-verified` provenance
+  (`claim_provenance_verifier.py`).** `conflicting_observed` now excludes
+  `superseded-unverified` entries alongside `superseded` (consistent with every
+  other status check in the verifier); later maximal writes that are unhashed,
+  conflicting, deleted, or direct edits still block verification.
+- **Background-job detector no longer falsely flags synchronous multi-heredoc,
+  `bash -n`, or non-shell heredoc + `bash *.sh` commands (`io_observer.py`).**
+  Plain `cat`/`tee` `.sh`/shebang heredocs still scan their own bodies for
+  launches without poisoning subsequent heredocs when no state mutation or body
+  expansion occurs; `sh`/`bash`/`dash`/`ksh`/`zsh -n <path>` syntax checks no
+  longer act as shell executions; and allowlisted non-shell data/code heredocs
+  (`.py`, `.yaml`, `.json`, etc.) are exempted from a later plain `bash *.sh`
+  call when no `.sh`/script heredoc, file-aliasing command, or non-allowlisted
+  redirection appears in the same command.
+- **`export PATH="$PWD/.venv/bin:$PATH"` no longer voids managed Mycelium helper
+  variables (`extract_data_lineage_event.py`).** `_inspect_root_var_command_start`
+  now reuses `_export_targets_explicit_names` for unquoted `export` statements
+  (and `_root_var_command_context` enforces the same guard on `export NAME=...`
+  assignments so unquoted word-splitting exports still fail closed), eliminating
+  spurious `script-unreadable` (`unresolved-variable`) skips on managed helper
+  invocations.
+
 ## [0.12.2] - 2026-12-14
 
 ### Added

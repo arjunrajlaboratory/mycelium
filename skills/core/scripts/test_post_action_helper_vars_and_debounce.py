@@ -940,3 +940,76 @@ def test_r2_p3_2_workflow_debounce_comments_document_observed_transition_contrac
     hook_lib_src = (HOOKS_DIR / "mycelium-hook-lib.sh").read_text(encoding="utf-8")
     assert "observed on an analysis run" in post_action_src
     assert "observed on an analysis run" in hook_lib_src
+
+
+def test_explicit_export_path_does_not_void_managed_helper_vars(tmp_path: Path) -> None:
+    """Live run: `root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts";
+    export PATH="$PWD/.venv/bin:$PATH"; python3 "$s/claim_ledger.py" check`
+    must keep `$s` resolved as a managed Mycelium helper without emitting script-unreadable skips."""
+    repo = _make_repo(tmp_path)
+    (repo / ".mycelium").mkdir(parents=True, exist_ok=True)
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}\n", encoding="utf-8")
+
+    for cmd in (
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export PATH="$PWD/.venv/bin:$PATH"; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'a=analysis/foo; d=.living/data; l=.living/claims.json; '
+            'export PATH="$PWD/.venv/bin:$PATH"; python3 "${s}/dataset_source_check.py" validate'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export PATH="$PWD/.venv/bin:$PATH" LC_ALL=C; python3 $s/claim_access_binding.py check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export FOO; python3 "$s/claim_ledger.py" check'
+        ),
+    ):
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 1, (cmd, exe.stdout, exe.stderr)
+        append = _run_extractor(repo, cmd, "--append-to", os.devnull)
+        assert append.returncode == 0 and append.stdout == "", (cmd, append.stdout)
+
+    # Negative controls: mutations to `$s`, flagged/indirect/quoted/prefixed exports,
+    # unquoted expansion on export RHS, and user analysis scripts must NOT be suppressed.
+    for cmd in (
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export s=/tmp/evil; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export PATH="$PWD/.venv/bin:$PATH" s=rel_evil; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export -n PATH; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export "$X"; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export A=$UNQUOTED; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'ex"port" PATH="$PWD/.venv/bin:$PATH"; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'X=1 export PATH="$PWD/.venv/bin:$PATH"; python3 "$s/claim_ledger.py" check'
+        ),
+        (
+            'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
+            'export s+=extra; python3 "$s/claim_ledger.py" check'
+        ),
+        f'u="{repo}/analysis"; export PATH="$PWD/.venv/bin:$PATH"; python3 "$u/run.py"',
+    ):
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 0, (cmd, exe.stdout, exe.stderr)
