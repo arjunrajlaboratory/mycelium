@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.platform
+
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -905,3 +907,257 @@ def test_linear_time_on_accession_heavy_markdown(tmp_path: Path) -> None:
     elapsed = time.monotonic() - t0
     assert out["status"] == "verified"
     assert elapsed < 1.0, f"expected linear-time scan (<1.0s), took {elapsed:.3f}s"
+
+    # P2-R2: 4,000 repeated occurrences inside ONE parenthetical must also stay O(N).
+    one_paren = "(Zheng et al., 2024; " + ", ".join(["GSE223003"] * 4000) + ")"
+    rep.write_text(f"<!-- claim:C1 -->\n{one_paren}\n", encoding="utf-8")
+    t1 = time.monotonic()
+    out_single = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    elapsed_single = time.monotonic() - t1
+    assert out_single["status"] == "verified"
+    assert elapsed_single < 0.5, f"expected O(N) on single-paren repeats (<0.5s), took {elapsed_single:.3f}s"
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for Codex CLI Round-2 findings (P1 & P2)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_unrecorded_doi_pmid_and_single_author_and_adjacent_citations(tmp_path: Path) -> None:
+    """R2 P1/P2: unrecorded DOI/PMID -> unverified; single-author `(Dai, 2024)` caught; adjacent citations isolated."""
+    repo = _make_repo(tmp_path)
+    # Author/year-only sidecar (omits doi and pmid)
+    _write_source(
+        repo,
+        "resistrace",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "asset_id": "resistrace_gse223003",
+            "accession": "GSE223003",
+            "citation": {"first_author": "Zheng", "year": 2024},
+        },
+    )
+    _write_source(
+        repo,
+        "larry",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "asset_id": "larry_gse140802",
+            "accession": "GSE140802",
+            "citation": {"first_author": "Weinreb", "year": 2020, "doi": "10.1126/science.aaw3381"},
+        },
+    )
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    rep.write_text(
+        "<!-- claim:C1 -->\n"
+        "Unrecorded PMID in sidecar: GSE223003 (PMID: 99999999).\n\n"
+        "<!-- claim:C2 -->\n"
+        "Unrecorded DOI in cite span: <!-- cite:GSE223003 -->Zheng et al., 2024 (doi:10.1111/fake)<!-- /cite -->.\n\n"
+        "<!-- claim:C3 -->\n"
+        "Single-author mismatch: GSE223003 (Dai, 2024).\n\n"
+        "<!-- claim:C4 -->\n"
+        "Adjacent clean datasets: GSE223003 (Zheng et al., 2024), GSE140802 (Weinreb et al., 2020), "
+        "and GSE223003 (Zheng, 2024), Weinreb et al. (2020) (GSE140802), "
+        "plus (Zheng et al., Nature, 2024; GSE223003).\n",
+        encoding="utf-8",
+    )
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        claims=[
+            cm.Claim(id="C1", title="Unrecorded PMID", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="Unrecorded DOI", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C3", title="Single author", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C4", title="Adjacent clean", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]
+    assert out["C1"]["status"] == "unverified"
+    assert any(u["code"] == "metadata_citation_unverified_source" for u in out["C1"]["unverified"])
+    assert out["C2"]["status"] == "unverified"
+    assert any(u["code"] == "metadata_citation_unverified_source" for u in out["C2"]["unverified"])
+    assert out["C3"]["status"] == "contradiction"
+    assert out["C3"]["contradictions"][0]["code"] == "metadata_citation_author_mismatch"
+    assert out["C4"]["status"] == "verified", out["C4"]
+
+
+def test_r2_markdown_linked_accessions_and_method_span_scoping(tmp_path: Path) -> None:
+    """R2 P2: Markdown links `[GSE223003](url) (Dai et al., 2024)` caught; method spans excluded individually."""
+    repo = _make_repo(tmp_path)
+    _write_source(repo, "resistrace", _resistrace_source())
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    rep.write_text(
+        "<!-- claim:C1 -->\n"
+        "Linked wrong author: [GSE223003](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE223003) (Dai et al., 2024).\n\n"
+        "<!-- claim:C2 -->\n"
+        "Label-only link wrong author: [ReSisTrace](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE223003) (Dai et al., 2024).\n\n"
+        "<!-- claim:C3 -->\n"
+        "Linked clean + method paren: [GSE223003](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE223003) (Zheng et al., 2024) "
+        "and GSE223003 (preprocessed using Harmony (Korsunsky et al., 2019)).\n",
+        encoding="utf-8",
+    )
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        data_assets={
+            "resistrace_gse223003": cm.DataAsset(
+                id="resistrace_gse223003",
+                description="Zheng et al., 2024; processed using Harmony (Korsunsky et al., 2019, doi:10.1111/method)",
+            ),
+            "bad_after_method": cm.DataAsset(
+                id="bad_after_method",
+                description="Normalized with Harmony (Korsunsky et al., 2019). Data: Dai et al., 2020.",
+                source_file="data/metadata/resistrace/source.json",
+            ),
+        },
+        claims=[
+            cm.Claim(id="C1", title="Link wrong", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="URL-only link wrong", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C3", title="Link + method clean", analysis="demo", report="analysis/demo/REPORT.md", data_assets=["resistrace_gse223003"]),
+            cm.Claim(id="C4", title="Bad after method", analysis="demo", data_assets=["bad_after_method"]),
+        ],
+        verification={"provenance": "strict"},
+    )
+    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]
+    assert out["C1"]["status"] == "contradiction"
+    assert out["C1"]["contradictions"][0]["code"] == "metadata_citation_author_mismatch"
+    assert out["C2"]["status"] == "contradiction"
+    assert out["C2"]["contradictions"][0]["code"] == "metadata_citation_author_mismatch"
+    assert out["C3"]["status"] == "verified", out["C3"]
+    assert out["C4"]["status"] == "contradiction"
+    assert out["C4"]["contradictions"][0]["code"] == "metadata_citation_author_mismatch"
+
+
+def test_r2_pubmed_error_subseries_and_refresh_preserves_citation(tmp_path: Path) -> None:
+    """R2 P1/P2: PubMed error rejected, SubSeries/SuperSeries not aliased, refresh retains existing citation."""
+    # 1. SubSeries / SuperSeries must NOT become secondary_accessions
+    soft = (
+        "^SERIES = GSE223003\n"
+        "!Series_relation = SubSeries of: GSE999999\n"
+        "!Series_relation = SuperSeries of: GSE888888\n"
+        "!Series_relation = BioProject: https://www.ncbi.nlm.nih.gov/bioproject/PRJNA926387\n"
+    )
+    parsed = dsc.parse_geo_soft_quick(soft, expected_accession="GSE223003")
+    assert parsed["secondary_accessions"] == ["PRJNA926387"]
+
+    # 2. PubMed esummary error record must be rejected (never combined with Crossref as pubmed+crossref)
+    def _pm_err_get(url: str) -> str:
+        if "esummary" in url:
+            return json.dumps({
+                "result": {
+                    "uids": ["99999999"],
+                    "99999999": {"uid": "99999999", "error": "cannot get document summary"},
+                }
+            })
+        return json.dumps({
+            "message": {
+                "DOI": "10.1234/example",
+                "author": [{"family": "Smith"}],
+                "issued": {"date-parts": [[2024]]},
+            }
+        })
+
+    with pytest.raises(ValueError, match="PubMed esummary returned error"):
+        dsc.fetch_dataset_source(
+            accession="PRJNA123456",
+            pmid="99999999",
+            doi="10.1234/example",
+            http_get_fn=_pm_err_get,
+        )
+
+    # 3. Refreshing with no resolved citation must preserve existing authored citation + provenance
+    repo = _make_repo(tmp_path)
+    target = repo / "data" / "metadata" / "resistrace" / "source.json"
+    initial = _resistrace_source()
+    dsc.write_dataset_source_preserving_overrides(initial, target, repo, explicit_asset_id=initial["asset_id"])
+    citationless_refresh = {
+        "schema": "mycelium.dataset_source.v1",
+        "accession": "GSE223003",
+        "secondary_accessions": ["PRJNA926387"],
+        "verified_at": "2026-12-15T00:00:00Z",
+        "verified_via": "geo_soft",
+        "metadata_overrides": [],
+    }
+    merged = dsc.write_dataset_source_preserving_overrides(citationless_refresh, target, repo)
+    assert merged["citation"] == initial["citation"]
+    assert "geo_soft" in merged["verified_via"]
+
+
+def test_r2_malformed_implicit_sidecar_symlink_subdir_and_prose_override_association(tmp_path: Path) -> None:
+    """R2 P2: Malformed sidecar binds to its asset_id; symlinked subdir fails closed; plan-review tracks prose refs."""
+    # 1. Malformed implicit sidecar (valid asset_id, invalid citation) binds to asset C1 but not C2
+    repo1 = _make_repo(tmp_path / "r1")
+    _write_source(
+        repo1,
+        "broken",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "asset_id": "resistrace_gse223003",
+            "accession": "GSE223003",
+            "citation": {"first_author": "Zheng", "year": "bad-year"},
+        },
+    )
+    ledger1 = cm.ClaimLedger(
+        analysis="demo",
+        data_assets={
+            "resistrace_gse223003": cm.DataAsset(
+                id="resistrace_gse223003",
+                description="ReSisTrace Kuramochi scRNA-seq (Dai et al., 2024)",
+            )
+        },
+        claims=[
+            cm.Claim(id="C1", title="Broken asset", analysis="demo", data_assets=["resistrace_gse223003"]),
+            cm.Claim(id="C2", title="Unrelated", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    (repo1 / "analysis" / "demo" / "REPORT.md").write_text("<!-- claim:C2 -->\nNo datasets.\n", encoding="utf-8")
+    out1 = cpv.verify_ledger_provenance(ledger1, repo1, default_mode="strict")["claims"]
+    assert out1["C1"]["status"] == "contradiction"
+    assert any(c["code"] == "metadata_source_invalid" for c in out1["C1"]["contradictions"])
+    assert out1["C2"]["status"] == "not_applicable"
+
+    # 2. Symlinked data/metadata/<dataset> fails closed for explicit <!-- cite: --> but not unrelated claim
+    repo2 = _make_repo(tmp_path / "r2")
+    ext_dir = tmp_path / "ext_ds"
+    ext_dir.mkdir()
+    (ext_dir / "source.json").write_text(json.dumps(_resistrace_source()), encoding="utf-8")
+    (repo2 / "data" / "metadata").mkdir(parents=True)
+    (repo2 / "data" / "metadata" / "linked_ds").symlink_to(ext_dir)
+    (repo2 / "analysis" / "demo" / "REPORT.md").write_text(
+        "<!-- claim:C1 -->\n<!-- cite:GSE223003 -->Zheng et al., 2024<!-- /cite -->\n\n"
+        "<!-- claim:C2 -->\nPure simulation.\n",
+        encoding="utf-8",
+    )
+    ledger2 = cm.ClaimLedger(
+        analysis="demo",
+        claims=[
+            cm.Claim(id="C1", title="Cite symlink subdir", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="Unrelated", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    out2 = cpv.verify_ledger_provenance(ledger2, repo2, default_mode="strict")["claims"]
+    assert out2["C1"]["status"] == "contradiction"
+    assert any(c["code"] == "metadata_source_unsafe_path" for c in out2["C1"]["contradictions"])
+    assert out2["C2"]["status"] == "not_applicable"
+
+    # 3. plan-review derives override claim associations from Markdown prose bindings (even with data_assets=[])
+    repo3 = _make_repo(tmp_path / "r3")
+    _write_source(repo3, "resistrace", _resistrace_source())
+    (repo3 / "analysis" / "demo" / "REPORT.md").write_text(
+        "<!-- claim:C1 -->\nProse-only GSE223003 (Zheng et al., 2024).\n\n"
+        "<!-- claim:C2 -->\nNo external datasets.\n",
+        encoding="utf-8",
+    )
+    ledger3 = cm.ClaimLedger(
+        analysis="demo",
+        claims=[
+            cm.Claim(id="C1", title="Prose ref", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="No ref", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    plan3 = cde.plan_review(ledger3, repo3)
+    assert len(plan3["dataset_metadata_overrides"]) == 1
+    assert plan3["dataset_metadata_overrides"][0]["claims"] == ["C1"]
+    assert dsc.collect_active_metadata_overrides(ledger3, repo3, claim_ids=["C2"]) == []

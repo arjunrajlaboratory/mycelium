@@ -2057,8 +2057,11 @@ def plan_review(
         cmd = f"/mycelium:review {target_dir} --focus {focus_arg}{cleared_arg}"
         recommended_dispatch = "subagents" if has_substantive_dirty else "verification_re_review"
 
+    active_cids = [cid for cid in ev.topo_order if cid not in retracted]
     metadata_overrides = (
-        dataset_source_check.collect_active_metadata_overrides(ledger, repo_root)
+        dataset_source_check.collect_active_metadata_overrides(
+            ledger, repo_root, claim_ids=active_cids
+        )
         if hasattr(dataset_source_check, "collect_active_metadata_overrides")
         else []
     )

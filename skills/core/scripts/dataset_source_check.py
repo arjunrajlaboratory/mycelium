@@ -122,6 +122,19 @@ _TWO_AUTHOR_RE = re.compile(
     + _SURNAME
     + r"[\s,;]*\(?((?:19|20)[0-9]{2})\)?",
 )
+_SINGLE_AUTHOR_YEAR_RE = re.compile(
+    r"(?<![A-Za-z\u00C0-\u024F])(" + _SURNAME + r")(?:,\s*|\s+\()((?:19|20)[0-9]{2})\)?",
+)
+_NON_AUTHOR_WORDS = frozenset({
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "jan", "feb", "mar", "apr",
+    "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "dataset", "study",
+    "cohort", "data", "table", "figure", "version", "release", "paper", "preprint",
+    "biorxiv", "medrxiv", "arxiv", "nature", "science", "cell", "lancet", "genome",
+    "nucleic", "bioinformatics", "communications", "methods", "biotechnology",
+    "genetics", "medicine", "supplement", "supplementary", "geo", "ncbi", "sra",
+    "ena", "arrayexpress", "bioproject", "zenodo", "figshare",
+})
 _YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})(?![0-9])")
 _INLINE_DOI_RE = re.compile(
     r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.[0-9]{4,9}/[^\s,;\"'`<>]+)",
@@ -135,6 +148,8 @@ _ADJ_ATTR_ITEM_STR = (
     + _ET_AL_RE.pattern
     + r"|"
     + _TWO_AUTHOR_RE.pattern
+    + r"|"
+    + _SINGLE_AUTHOR_YEAR_RE.pattern
     + r"|"
     + _INLINE_DOI_ADJ_STR
     + r"|"
@@ -493,25 +508,30 @@ def _scan_metadata_source_candidates(
             [],
             [],
             [
-                _issue(
-                    "contradiction",
-                    "source_changed_during_verification",
+                (
                     "data/metadata",
-                    "repository root changed while scanning data/metadata",
-                    source_path="data/metadata",
+                    _issue(
+                        "contradiction",
+                        "source_changed_during_verification",
+                        "data/metadata",
+                        "repository root changed while scanning data/metadata",
+                        source_path="data/metadata",
+                    ),
                 )
             ],
             [],
         )
 
     candidates: list[str] = []
+    unsafe_dir_issues: list[tuple[str, dict[str, Any]]] = []
     unverified: list[dict[str, Any]] = []
     try:
         try:
             with os.scandir(parent_fd) as entries:
                 names: list[tuple[str, bool]] = []
+                inspected = 0
                 for entry in entries:
-                    if len(names) >= MAX_METADATA_DIRS:
+                    if inspected >= MAX_METADATA_DIRS:
                         unverified.append(
                             _issue(
                                 "unverified",
@@ -521,7 +541,21 @@ def _scan_metadata_source_candidates(
                             )
                         )
                         break
+                    inspected += 1
                     try:
+                        if entry.is_symlink():
+                            sym_rel = f"data/metadata/{entry.name}"
+                            unsafe_dir_issues.append((
+                                sym_rel,
+                                _issue(
+                                    "contradiction",
+                                    "metadata_source_unsafe_path",
+                                    sym_rel,
+                                    f"dataset metadata directory {sym_rel!r} is a symlink (refusing to traverse)",
+                                    source_file=sym_rel,
+                                ),
+                            ))
+                            continue
                         is_real_dir = entry.is_dir(follow_symlinks=False)
                     except OSError:
                         is_real_dir = False
@@ -550,7 +584,8 @@ def _scan_metadata_source_candidates(
     finally:
         os.close(parent_fd)
 
-    return sorted(candidates), [], [], unverified
+    unsafe_dir_issues.sort(key=lambda pair: pair[0])
+    return sorted(candidates), [], unsafe_dir_issues, unverified
 
 
 def _claim_has_metadata_scope(claim: Any) -> bool:
@@ -621,6 +656,8 @@ class _SourceCatalog:
     path_contradictions: dict[str, list[dict[str, Any]]]
     path_unverified: dict[str, list[dict[str, Any]]]
     broken_scanned_paths: list[str]
+    broken_paths_by_asset_id: dict[str, list[str]]
+    broken_paths_by_accession: dict[str, list[str]]
     records_by_asset_id: dict[str, list[DatasetSourceRecord]]
     records_by_accession: dict[str, list[DatasetSourceRecord]]
     conflicts_by_asset_id: dict[str, list[dict[str, Any]]]
@@ -635,22 +672,34 @@ def _load_source_catalog(
     root_dev_ino: tuple[int, int] | None = None,
 ) -> _SourceCatalog:
     """Discover, read, hash, validate, and index all ``source.json`` sidecars."""
-    scanned_paths, root_unsafe, scan_c, scan_u = _scan_metadata_source_candidates(
+    scanned_paths, root_unsafe, scan_c_pairs, scan_u = _scan_metadata_source_candidates(
         repo_root, snapshot_registry=snapshot_registry, root_dev_ino=root_dev_ino
     )
-    contradictions: list[dict[str, Any]] = list(scan_c)
+    contradictions: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = list(scan_u)
     file_hashes: dict[str, str] = {}
     path_contradictions: dict[str, list[dict[str, Any]]] = {}
     path_unverified: dict[str, list[dict[str, Any]]] = {}
     broken_scanned_paths: list[str] = []
+    broken_paths_by_asset_id: dict[str, list[str]] = {}
+    broken_paths_by_accession: dict[str, list[str]] = {}
     explicit_asset_to_path: dict[str, str] = {}
     scanned_set = set(scanned_paths)
+
+    global_scan_c: list[dict[str, Any]] = []
+    for sym_rel, iss in scan_c_pairs:
+        contradictions.append(iss)
+        if iss.get("code") == "source_changed_during_verification":
+            global_scan_c.append(iss)
+        else:
+            path_contradictions.setdefault(sym_rel, []).append(iss)
+            if sym_rel not in broken_scanned_paths:
+                broken_scanned_paths.append(sym_rel)
 
     # Preserve deterministic order: scanned data/metadata/*/source.json + explicit DataAsset.source_file
     load_targets: list[tuple[str, str | None]] = [(p, None) for p in scanned_paths]
     seen_targets: set[str] = set(scanned_paths)
-    has_any_config = bool(scanned_paths or explicit_source_files or scan_c or scan_u)
+    has_any_config = bool(scanned_paths or explicit_source_files or scan_c_pairs or scan_u)
 
     for aid, raw_sf in explicit_source_files:
         norm = _normalize_repo_rel_posix(raw_sf)
@@ -800,6 +849,20 @@ def _load_source_catalog(
                     source_file=rel,
                 ),
             )
+            # Preserve validated identity hints so claims referencing this asset_id or
+            # accession still surface the malformed sidecar without polluting unrelated claims.
+            if isinstance(doc, dict):
+                raw_aid = doc.get("asset_id")
+                if isinstance(raw_aid, str) and raw_aid.strip():
+                    broken_paths_by_asset_id.setdefault(raw_aid.strip(), []).append(rel)
+                raw_acc = doc.get("accession")
+                if isinstance(raw_acc, str) and _ACCESSION_TOKEN_RE.fullmatch(raw_acc.strip()):
+                    broken_paths_by_accession.setdefault(_norm_acc(raw_acc), []).append(rel)
+                raw_sec = doc.get("secondary_accessions")
+                if isinstance(raw_sec, list):
+                    for item in raw_sec:
+                        if isinstance(item, str) and _ACCESSION_TOKEN_RE.fullmatch(item.strip()):
+                            broken_paths_by_accession.setdefault(_norm_acc(item), []).append(rel)
             continue
 
         rec_with_ino = DatasetSourceRecord(
@@ -902,12 +965,14 @@ def _load_source_catalog(
         unverified=unverified,
         has_any_source_config=has_any_config,
         discovery_root_unsafe=root_unsafe,
-        discovery_scan_contradictions=scan_c,
+        discovery_scan_contradictions=global_scan_c,
         discovery_scan_unverified=scan_u,
         explicit_asset_to_path=explicit_asset_to_path,
         path_contradictions=path_contradictions,
         path_unverified=path_unverified,
         broken_scanned_paths=broken_scanned_paths,
+        broken_paths_by_asset_id=broken_paths_by_asset_id,
+        broken_paths_by_accession=broken_paths_by_accession,
         records_by_asset_id=records_by_asset_id,
         records_by_accession=records_by_accession,
         conflicts_by_asset_id=conflicts_by_asset_id,
@@ -1232,8 +1297,50 @@ def _scan_markdown_for_metadata(
 # ---------------------------------------------------------------------------
 
 
+_METHOD_INTRO_RE = re.compile(
+    r"(?<![A-Za-z])(?:normalized|processed|preprocessed|filtered|aligned|integrated|clustered|"
+    r"corrected|scored|imputed|analyzed|mapped|removed|annotated|batch-corrected)"
+    r"(?:\s+[A-Za-z0-9_.-]+){0,3}\s+(?:using|via|with|by)\s+[A-Za-z0-9_.-]+\s*\Z",
+    re.IGNORECASE,
+)
+
+
+def _strip_method_citation_spans(
+    text: str,
+    *,
+    keep_accessions: tuple[str, ...] = (),
+) -> str:
+    """Mask parenthetical method citations (e.g. ``normalized with Harmony (Korsunsky et al., 2019, doi:...)``)
+    so unrelated tool citations and their DOIs/PMIDs are not misattributed to a dataset.
+
+    Never strips a parenthetical that mentions any accession in ``keep_accessions``.
+    """
+    if "(" not in text:
+        return text
+    spans, _cbo, _obc = _index_bracket_spans(text)
+    if not spans:
+        return text
+    keep_norms = {_norm_acc(a) for a in keep_accessions if a}
+    chars = list(text)
+    for open_idx, close_excl in spans:
+        if text[open_idx] != "(":
+            continue
+        prefix = text[max(0, open_idx - 100) : open_idx]
+        if not _METHOD_INTRO_RE.search(prefix):
+            continue
+        inner = text[open_idx + 1 : close_excl - 1]
+        if keep_norms:
+            inner_up = inner.upper()
+            if any(k in inner_up for k in keep_norms):
+                continue
+        for k in range(open_idx, close_excl):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
+
+
 def _extract_attributions(snippet: str) -> list[tuple[str, int | None]]:
-    """Extract explicit ``<Surname> et al. [YYYY]`` and ``<A> & <B> YYYY`` attributions in document order."""
+    """Extract explicit ``<Surname> et al. [YYYY]``, ``<A> & <B> YYYY``, or unambiguous ``<Surname>, YYYY`` attributions."""
     raw_found: list[tuple[int, str, int | None]] = []
     seen_spans: list[tuple[int, int]] = []
     for m in _ET_AL_RE.finditer(snippet):
@@ -1247,6 +1354,16 @@ def _extract_attributions(snippet: str) -> list[tuple[str, int | None]]:
         author = m.group(1).strip()
         year = int(m.group(2)) if m.group(2) else None
         raw_found.append((m.start(), author, year))
+        seen_spans.append((m.start(), m.end()))
+    # Only extract single-author `(Surname, YYYY)` / `Surname (YYYY)` when no `et al.` /
+    # two-author attribution is already present (prevents false positives on `Zheng et al., Nature, 2024`).
+    if not raw_found:
+        for m in _SINGLE_AUTHOR_YEAR_RE.finditer(snippet):
+            author = m.group(1).strip()
+            if _norm_author(author) in _NON_AUTHOR_WORDS:
+                continue
+            year = int(m.group(2))
+            raw_found.append((m.start(), author, year))
     raw_found.sort(key=lambda item: item[0])
     return [(auth, yr) for _pos, auth, yr in raw_found]
 
@@ -1258,28 +1375,32 @@ def _check_snippet_against_source(
     target_label: str,
     require_citation_present: bool = False,
     allow_other_registered_authors: set[str] | None = None,
-    first_attribution_only: bool = False,
+    strip_method_citations: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare explicit author/year/DOI/PMID tokens in ``snippet`` against ``src``.
 
     Returns ``(contradictions, unverified)``. Never certifies bibliographic claims
-    when ``src.citation`` is absent (emits ``metadata_citation_unverified_source``).
+    when ``src.citation`` (or a cited DOI/PMID field) lacks canonical evidence.
     """
     contras: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
     cit = src.citation
     extra_kw = dict(extra or {})
 
-    attributions = _extract_attributions(snippet)
-    if first_attribution_only and len(attributions) > 1:
-        attributions = attributions[:1]
+    eval_snippet = (
+        _strip_method_citation_spans(snippet, keep_accessions=src.all_accessions)
+        if strip_method_citations
+        else snippet
+    )
+
+    attributions = _extract_attributions(eval_snippet)
     inline_dois = [
         _norm_doi(_clean_trailing_doi_punct(m.group(1)))
-        for m in _INLINE_DOI_RE.finditer(snippet)
+        for m in _INLINE_DOI_RE.finditer(eval_snippet)
     ]
     inline_dois = [d for d in inline_dois if d]
-    inline_pmids = [m.group(1) for m in _INLINE_PMID_RE.finditer(snippet)]
+    inline_pmids = [m.group(1) for m in _INLINE_PMID_RE.finditer(eval_snippet)]
 
     if cit is None:
         # Accession-only sidecars are valid for metadata_overrides, but cannot certify
@@ -1310,7 +1431,7 @@ def _check_snippet_against_source(
         has_expected_author = bool(
             re.search(
                 r"(?<![A-Za-z])" + re.escape(exp_author_norm) + r"(?![A-Za-z])",
-                _norm_author(snippet),
+                _norm_author(eval_snippet),
             )
         )
 
@@ -1361,7 +1482,7 @@ def _check_snippet_against_source(
                 r"(?<![A-Za-z])"
                 + re.escape(exp_author_norm)
                 + r"[\s,;]*\(?((?:19|20)[0-9]{2})\)?",
-                _norm_author(snippet),
+                _norm_author(eval_snippet),
             )
             if m_single_yr:
                 single_yr = int(m_single_yr.group(1))
@@ -1402,7 +1523,7 @@ def _check_snippet_against_source(
                         **extra_kw,
                     )
                 )
-            years_in_span = [int(m.group(1)) for m in _YEAR_RE.finditer(snippet)]
+            years_in_span = [int(m.group(1)) for m in _YEAR_RE.finditer(eval_snippet)]
             if years_in_span and exp_year not in years_in_span and not any(
                 c["code"] == "metadata_citation_year_mismatch" for c in contras
             ):
@@ -1422,46 +1543,74 @@ def _check_snippet_against_source(
                     )
                 )
 
-        # Cross-check explicit DOIs and PMIDs when present in the snippet.
-        if exp_doi_norm is not None:
-            for found_doi in inline_dois:
-                if found_doi != exp_doi_norm:
-                    contras.append(
-                        _issue(
-                            "contradiction",
-                            "metadata_citation_id_mismatch",
-                            target_label,
-                            (
-                                f"{target_label}: cites DOI {found_doi!r} for {src.accession}, "
-                                f"but {src.path} records DOI {cit['doi']!r}"
-                            ),
-                            accession=src.accession,
-                            source_file=src.path,
-                            **extra_kw,
-                        )
+        # Cross-check explicit DOIs and PMIDs; emit `unverified` if sidecar lacks canonical value.
+        for found_doi in inline_dois:
+            if exp_doi_norm is None:
+                unverified.append(
+                    _issue(
+                        "unverified",
+                        "metadata_citation_unverified_source",
+                        target_label,
+                        (
+                            f"{target_label}: cites DOI {found_doi!r} for {src.accession}, "
+                            f"but {src.path} records no 'citation.doi'"
+                        ),
+                        accession=src.accession,
+                        source_file=src.path,
+                        **extra_kw,
                     )
-        if exp_pmid is not None:
-            for found_pmid in inline_pmids:
-                if found_pmid != exp_pmid:
-                    contras.append(
-                        _issue(
-                            "contradiction",
-                            "metadata_citation_id_mismatch",
-                            target_label,
-                            (
-                                f"{target_label}: cites PMID {found_pmid!r} for {src.accession}, "
-                                f"but {src.path} records PMID {exp_pmid!r}"
-                            ),
-                            accession=src.accession,
-                            source_file=src.path,
-                            **extra_kw,
-                        )
+                )
+            elif found_doi != exp_doi_norm:
+                contras.append(
+                    _issue(
+                        "contradiction",
+                        "metadata_citation_id_mismatch",
+                        target_label,
+                        (
+                            f"{target_label}: cites DOI {found_doi!r} for {src.accession}, "
+                            f"but {src.path} records DOI {cit['doi']!r}"
+                        ),
+                        accession=src.accession,
+                        source_file=src.path,
+                        **extra_kw,
                     )
+                )
+        for found_pmid in inline_pmids:
+            if exp_pmid is None:
+                unverified.append(
+                    _issue(
+                        "unverified",
+                        "metadata_citation_unverified_source",
+                        target_label,
+                        (
+                            f"{target_label}: cites PMID {found_pmid!r} for {src.accession}, "
+                            f"but {src.path} records no 'citation.pmid'"
+                        ),
+                        accession=src.accession,
+                        source_file=src.path,
+                        **extra_kw,
+                    )
+                )
+            elif found_pmid != exp_pmid:
+                contras.append(
+                    _issue(
+                        "contradiction",
+                        "metadata_citation_id_mismatch",
+                        target_label,
+                        (
+                            f"{target_label}: cites PMID {found_pmid!r} for {src.accession}, "
+                            f"but {src.path} records PMID {exp_pmid!r}"
+                        ),
+                        accession=src.accession,
+                        source_file=src.path,
+                        **extra_kw,
+                    )
+                )
 
     if require_citation_present:
         # In an explicit <!-- cite:target --> span, any public accession mentioned must belong to `src`.
         allowed_accs = {_norm_acc(a) for a in src.all_accessions}
-        for m in _PUBLIC_STUDY_ACCESSION_RE.finditer(snippet):
+        for m in _PUBLIC_STUDY_ACCESSION_RE.finditer(eval_snippet):
             tok = m.group(1)
             if _norm_acc(tok) not in allowed_accs:
                 contras.append(
@@ -1494,10 +1643,12 @@ def _build_registered_accession_regex(catalog: _SourceCatalog) -> re.Pattern[str
     return re.compile(pattern, re.IGNORECASE)
 
 
-def _index_bracket_spans(text: str) -> tuple[list[tuple[int, int]], dict[int, int]]:
+def _index_bracket_spans(
+    text: str,
+) -> tuple[list[tuple[int, int]], dict[int, int], dict[int, int]]:
     """Index all matched ``(...)`` and ``[...]`` spans in a single O(N) pass.
 
-    Returns ``(sorted_spans, close_by_open)`` where ``sorted_spans`` are
+    Returns ``(sorted_spans, close_by_open, open_by_close)`` where ``sorted_spans`` are
     ``(open_idx, close_idx_excl)`` sorted outermost-first by ``(open_idx, -close_idx_excl)``.
     """
     pairs = {")": "(", "]": "["}
@@ -1505,6 +1656,7 @@ def _index_bracket_spans(text: str) -> tuple[list[tuple[int, int]], dict[int, in
     stack: list[tuple[str, int]] = []
     spans: list[tuple[int, int]] = []
     close_by_open: dict[int, int] = {}
+    open_by_close: dict[int, int] = {}
     for i, ch in enumerate(text):
         if ch in opens:
             stack.append((ch, i))
@@ -1513,47 +1665,44 @@ def _index_bracket_spans(text: str) -> tuple[list[tuple[int, int]], dict[int, in
             end_excl = i + 1
             spans.append((open_idx, end_excl))
             close_by_open[open_idx] = end_excl
+            open_by_close[end_excl] = open_idx
     spans.sort(key=lambda pair: (pair[0], -pair[1]))
-    return spans, close_by_open
+    return spans, close_by_open, open_by_close
 
 
 def _extract_paired_context_for_accession(
     block_text: str,
-    acc_start: int,
-    acc_end: int,
+    unit_start: int,
+    unit_end: int,
+    my_norm: str,
     enc: tuple[int, int] | None,
+    enc_has_other: bool,
     close_by_open: dict[int, int],
     acc_matches: list[tuple[int, int, str]],
     acc_starts: list[int],
     catalog: _SourceCatalog,
-) -> tuple[str, set[str]]:
-    """Return ``(direct_paired_snippet, other_registered_authors_in_snippet)`` in O(1) amortized time.
+    *,
+    prev_claimed_end: int = 0,
+    next_acc_start: int | None = None,
+    include_unit_body: bool = False,
+) -> tuple[str, set[str], int]:
+    """Return ``(direct_paired_snippet, other_registered_authors, claimed_end)`` in O(1) amortized time.
 
-    Intentionally strict to avoid false positives on unrelated method citations in the same
-    sentence (e.g. ``We normalized GSE223003 using Harmony (Korsunsky et al., 2019)``):
-      1. Enclosing parenthetical/bracketed group ``(Dai et al., 2024; GSE223003)`` or
-         ``Zheng et al. (2023; GSE223003)`` (preserving original author-before-year order,
-         and narrowing to the ``;``-delimited subclause if multiple distinct accessions
-         share the same parens).
-      2. Immediately adjacent leading attribution / DOI / PMID: ``Dai et al. (2024) (GSE223003)``,
-         ``Dai et al. GSE223003``, ``doi:10.1111/x, GSE223003``.
-      3. Immediately adjacent trailing parenthetical or punctuation-separated attribution /
-         DOI / PMID: ``GSE223003 (Dai et al., 2024)``, ``GSE223003, doi:10.1111/wrong``,
-         ``GSE223003, PMID: 99999999``.
+    Enforces strict adjacency boundaries (``prev_claimed_end`` and ``next_acc_start``) so
+    adjacent citations such as ``GSE223003 (Zheng et al., 2024), GSE140802 (Weinreb et al., 2020)``
+    never borrow each other's authors, DOIs, or PMIDs.
     """
-    my_norm = _norm_acc(block_text[acc_start:acc_end])
     snippets: list[str] = []
     scan_ranges: list[tuple[int, int]] = []
+    claimed_end = unit_end
+    n_text = len(block_text)
+    next_limit = next_acc_start if next_acc_start is not None else n_text
 
     if enc is not None:
         es, ee = enc
-        lo = bisect.bisect_left(acc_starts, es + 1)
-        hi = bisect.bisect_left(acc_starts, ee - 1)
-        has_other_acc = any(acc_matches[k][2] != my_norm for k in range(lo, hi))
-        if not has_other_acc:
-            # Preserve exact source order when a leading attribution precedes the paren,
-            # e.g. `Zheng et al. (2023; GSE223003)` -> keeps `Zheng et al.` before `2023`.
-            lead_start_lim = max(0, es - 120)
+        claimed_end = max(claimed_end, ee)
+        if not enc_has_other:
+            lead_start_lim = max(0, es - 120, prev_claimed_end)
             lead_window = block_text[lead_start_lim:es]
             m_lead = _LEAD_ADJ_RE.search(lead_window)
             if m_lead:
@@ -1564,49 +1713,66 @@ def _extract_paired_context_for_accession(
                 snippets.append(block_text[es + 1 : ee - 1])
                 scan_ranges.append((es + 1, ee - 1))
         else:
-            # Multiple distinct accessions share the same parens; narrow to the `;`-clause holding ours.
-            semi_before = block_text.rfind(";", es + 1, acc_start)
-            semi_after = block_text.find(";", acc_end, ee - 1)
+            semi_before = block_text.rfind(";", es + 1, unit_start)
+            semi_after = block_text.find(";", unit_end, ee - 1)
             sub_s = semi_before + 1 if semi_before >= 0 else es + 1
             sub_e = semi_after if semi_after >= 0 else ee - 1
             sub_lo = bisect.bisect_left(acc_starts, sub_s)
             sub_hi = bisect.bisect_left(acc_starts, sub_e)
             sub_has_other = any(acc_matches[k][2] != my_norm for k in range(sub_lo, sub_hi))
             if sub_has_other and (sub_e - sub_s) > 240:
-                # Bound very long `;`-free multi-accession lists to a local window so runtime stays O(N).
-                sub_s = max(sub_s, acc_start - 120)
-                sub_e = min(sub_e, acc_end + 120)
+                sub_s = max(sub_s, unit_start - 120)
+                sub_e = min(sub_e, unit_end + 120)
             snippets.append(block_text[sub_s:sub_e])
             scan_ranges.append((sub_s, sub_e))
     else:
-        # Not inside parens: capture immediately adjacent leading and trailing attributions/DOIs/PMIDs.
-        lead_start_lim = max(0, acc_start - 120)
-        lead_window = block_text[lead_start_lim:acc_start]
+        lead_start_lim = max(0, unit_start - 120, prev_claimed_end)
+        lead_window = block_text[lead_start_lim:unit_start]
         m_lead = _LEAD_ADJ_RE.search(lead_window)
         if m_lead:
-            span_s = acc_start - len(m_lead.group(0))
-            snippets.append(block_text[span_s:acc_end])
-            scan_ranges.append((span_s, acc_end))
+            span_s = unit_start - len(m_lead.group(0))
+            snippets.append(block_text[span_s:unit_end])
+            scan_ranges.append((span_s, unit_end))
+        elif include_unit_body:
+            snippets.append(block_text[unit_start:unit_end])
+            scan_ranges.append((unit_start, unit_end))
 
-        # Check for balanced trailing `(...)` / `[...]` right after accession (preserving balanced DOI parens).
-        ws_pos = acc_end
-        n_text = len(block_text)
-        while ws_pos < n_text and block_text[ws_pos] in (" ", "\t"):
+        # Check balanced trailing `(...)` / `[...]` directly after unit (not crossing next accession).
+        ws_pos = unit_end
+        while ws_pos < next_limit and block_text[ws_pos] in (" ", "\t"):
             ws_pos += 1
-        trail_after = acc_end
+        trail_after = unit_end
         if ws_pos in close_by_open:
             paren_end = close_by_open[ws_pos]
-            if paren_end - ws_pos <= 240:
+            if paren_end <= next_limit and (paren_end - ws_pos) <= 240:
                 snippets.append(block_text[ws_pos:paren_end])
                 scan_ranges.append((ws_pos, paren_end))
                 trail_after = paren_end
+                claimed_end = max(claimed_end, paren_end)
 
-        trail_window = block_text[trail_after : min(n_text, trail_after + 160)]
+        trail_lim = min(next_limit, trail_after + 160)
+        trail_window = block_text[trail_after:trail_lim]
         m_trail_direct = _TRAIL_ADJ_RE.match(trail_window)
         if m_trail_direct:
             t_end = trail_after + m_trail_direct.end()
-            snippets.append(block_text[trail_after:t_end])
-            scan_ranges.append((trail_after, t_end))
+            # Guard against stealing a leading attribution that immediately introduces a
+            # *different* accession (e.g. `GSE223003, Weinreb et al. (2020) (GSE140802)`).
+            after_t = t_end
+            while after_t < n_text and block_text[after_t] in (" ", "\t"):
+                after_t += 1
+            steals_next = False
+            if next_acc_start is not None and after_t == next_acc_start:
+                steals_next = True
+            elif after_t in close_by_open:
+                nxt_p_end = close_by_open[after_t]
+                lo_n = bisect.bisect_left(acc_starts, after_t + 1)
+                hi_n = bisect.bisect_left(acc_starts, nxt_p_end)
+                if any(acc_matches[k][2] != my_norm for k in range(lo_n, hi_n)):
+                    steals_next = True
+            if not steals_next:
+                snippets.append(block_text[trail_after:t_end])
+                scan_ranges.append((trail_after, t_end))
+                claimed_end = max(claimed_end, t_end)
 
     combined = " ; ".join(snippets)
     other_authors: set[str] = set()
@@ -1620,7 +1786,153 @@ def _extract_paired_context_for_accession(
             other_rec = catalog.by_accession.get(other_norm)
             if other_rec is not None and other_rec.citation is not None:
                 other_authors.add(_norm_author(other_rec.citation["first_author"]))
-    return combined, other_authors
+    return combined, other_authors, claimed_end
+
+
+def _check_accession_pairings_in_chunk(
+    chunk_text: str,
+    catalog: _SourceCatalog,
+    reg_acc_re: re.Pattern[str] | None,
+    *,
+    target_label_fn: Any,
+    extra_fn: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, set[str]]:
+    """Shared strictly-O(N) accession-paired citation checker for Markdown prose and DataAsset fields."""
+    contras: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    matched_accs: set[str] = set()
+    checked = 0
+    if reg_acc_re is None or not chunk_text.strip():
+        return contras, unverified, checked, matched_accs
+
+    acc_matches: list[tuple[int, int, str]] = [
+        (m.start(), m.end(), _norm_acc(m.group(1)))
+        for m in reg_acc_re.finditer(chunk_text)
+    ]
+    if not acc_matches:
+        return contras, unverified, checked, matched_accs
+
+    acc_starts = [m[0] for m in acc_matches]
+    bracket_spans, close_by_open, open_by_close = _index_bracket_spans(chunk_text)
+    b_idx = 0
+    n_b = len(bracket_spans)
+    active_brackets: list[tuple[int, int]] = []
+
+    # O(1)-cached span classifications so repeated accessions inside one group never rescan O(N^2).
+    enc_classification_cache: dict[tuple[int, int], bool] = {}
+    seen_single_enc: set[tuple[int, int, str]] = set()
+    seen_link_units: set[tuple[int, int, str]] = set()
+    prev_claimed_end = 0
+    n_matches = len(acc_matches)
+
+    def _span_has_other_acc(span: tuple[int, int], my_norm: str) -> bool:
+        cached = enc_classification_cache.get(span)
+        if cached is not None:
+            return cached
+        lo = bisect.bisect_left(acc_starts, span[0] + 1)
+        hi = bisect.bisect_left(acc_starts, span[1] - 1)
+        has_multi = any(acc_matches[k][2] != my_norm for k in range(lo, hi))
+        enc_classification_cache[span] = has_multi
+        return has_multi
+
+    for m_idx, (a_start, a_end, a_norm) in enumerate(acc_matches):
+        rec = catalog.by_accession.get(a_norm)
+        if rec is None:
+            continue
+        matched_accs.add(_norm_acc(rec.accession))
+
+        # Advance O(N) bracket sweep to maintain all matched spans enclosing [a_start, a_end).
+        while b_idx < n_b and bracket_spans[b_idx][0] < a_start:
+            bs, be = bracket_spans[b_idx]
+            while active_brackets and active_brackets[-1][1] <= bs:
+                active_brackets.pop()
+            active_brackets.append((bs, be))
+            b_idx += 1
+        while active_brackets and active_brackets[-1][1] <= a_start:
+            active_brackets.pop()
+
+        enc: tuple[int, int] | None = None
+        enc_stack_idx = -1
+        for k in range(len(active_brackets) - 1, -1, -1):
+            if active_brackets[k][1] >= a_end:
+                enc = active_brackets[k]
+                enc_stack_idx = k
+                break
+
+        # Detect Markdown inline links `[label](url)` so the entire rendered link acts as
+        # one accession-bearing unit when finding outer parens or adjacent citations.
+        unit_start = a_start
+        unit_end = a_end
+        include_unit_body = False
+        if enc is not None:
+            es, ee = enc
+            link_unit: tuple[int, int] | None = None
+            if chunk_text[es] == "[" and ee in close_by_open and chunk_text[ee] == "(":
+                link_unit = (es, close_by_open[ee])
+            elif chunk_text[es] == "(" and es in open_by_close and chunk_text[open_by_close[es]] == "[":
+                link_unit = (open_by_close[es], ee)
+            if link_unit is not None:
+                lkey = (link_unit[0], link_unit[1], rec.accession)
+                if lkey in seen_link_units:
+                    continue
+                seen_link_units.add(lkey)
+                unit_start, unit_end = link_unit
+                include_unit_body = True
+                # Climb out of the link brackets to any outer enclosing paren `(Dai et al., 2024; [GSE](url))`.
+                outer_enc: tuple[int, int] | None = None
+                for k in range(enc_stack_idx - 1, -1, -1):
+                    if active_brackets[k][0] < unit_start and active_brackets[k][1] >= unit_end:
+                        outer_enc = active_brackets[k]
+                        break
+                enc = outer_enc
+
+        enc_has_other = False
+        if enc is not None:
+            enc_has_other = _span_has_other_acc(enc, a_norm)
+            if not enc_has_other:
+                dedup_key = (enc[0], enc[1], rec.accession)
+                if dedup_key in seen_single_enc:
+                    continue
+                seen_single_enc.add(dedup_key)
+
+        # Find the start of the next accession occurrence strictly after unit_end.
+        next_acc_start: int | None = None
+        nxt_idx = bisect.bisect_left(acc_starts, unit_end)
+        if nxt_idx < n_matches:
+            next_acc_start = acc_starts[nxt_idx]
+
+        paired_snippet, other_authors, claimed_end = _extract_paired_context_for_accession(
+            chunk_text,
+            unit_start,
+            unit_end,
+            a_norm,
+            enc,
+            enc_has_other,
+            close_by_open,
+            acc_matches,
+            acc_starts,
+            catalog,
+            prev_claimed_end=prev_claimed_end,
+            next_acc_start=next_acc_start,
+            include_unit_body=include_unit_body,
+        )
+        prev_claimed_end = max(prev_claimed_end, claimed_end)
+
+        if paired_snippet.strip():
+            checked += 1
+            sc_c, sc_u = _check_snippet_against_source(
+                paired_snippet,
+                rec,
+                target_label=target_label_fn(a_start, rec),
+                require_citation_present=False,
+                allow_other_registered_authors=other_authors,
+                strip_method_citations=True,
+                extra=extra_fn(a_start, rec),
+            )
+            contras.extend(sc_c)
+            unverified.extend(sc_u)
+
+    return contras, unverified, checked, matched_accs
 
 
 def _check_markdown_text_against_catalog(
@@ -1664,14 +1976,16 @@ def _check_markdown_text_against_catalog(
         else:
             src = catalog.by_accession.get(_norm_acc(span.target))
         if src is None:
-            # If target matches an explicit DataAsset.source_file that failed to load,
-            # record it as a matched asset_id so the caller surfaces the concrete file error.
             if (
                 span.target in catalog.explicit_asset_to_path
                 or f"data_asset:{span.target}" in catalog.path_contradictions
                 or span.target in catalog.conflicts_by_asset_id
+                or span.target in catalog.broken_paths_by_asset_id
             ):
                 matched_asset_ids.add(span.target)
+                continue
+            if _norm_acc(span.target) in catalog.broken_paths_by_accession:
+                matched_accs.add(_norm_acc(span.target))
                 continue
             has_unresolved_ref = True
             unverified.append(
@@ -1707,6 +2021,9 @@ def _check_markdown_text_against_catalog(
             tok = m_pub.group(1)
             ntok = _norm_acc(tok)
             if ntok not in catalog.by_accession:
+                if ntok in catalog.broken_paths_by_accession:
+                    matched_accs.add(ntok)
+                    continue
                 has_unresolved_ref = True
                 ln_no = seg_line + bisect.bisect_right(line_starts, m_pub.start()) - 1
                 unverified.append(
@@ -1728,76 +2045,21 @@ def _check_markdown_text_against_catalog(
         chunk_text: str, chunk_start_ln: int, line_starts: list[int]
     ) -> None:
         nonlocal checked_items
-        if reg_acc_re is None:
-            return
-        acc_matches: list[tuple[int, int, str]] = [
-            (m.start(), m.end(), _norm_acc(m.group(1)))
-            for m in reg_acc_re.finditer(chunk_text)
-        ]
-        if not acc_matches:
-            return
-        acc_starts = [m[0] for m in acc_matches]
-        bracket_spans, close_by_open = _index_bracket_spans(chunk_text)
-        b_idx = 0
-        n_b = len(bracket_spans)
-        active_brackets: list[tuple[int, int]] = []
-        seen_enc_checks: set[tuple[int, int, str]] = set()
 
-        for a_start, a_end, a_norm in acc_matches:
-            rec = catalog.by_accession.get(a_norm)
-            if rec is None:
-                continue
-            matched_accs.add(_norm_acc(rec.accession))
+        def _ln(pos: int) -> int:
+            return chunk_start_ln + bisect.bisect_right(line_starts, pos) - 1
 
-            # Advance O(N) bracket sweep to find innermost enclosing (...) / [...] for [a_start, a_end).
-            while b_idx < n_b and bracket_spans[b_idx][0] < a_start:
-                bs, be = bracket_spans[b_idx]
-                while active_brackets and active_brackets[-1][1] <= bs:
-                    active_brackets.pop()
-                active_brackets.append((bs, be))
-                b_idx += 1
-            while active_brackets and active_brackets[-1][1] <= a_start:
-                active_brackets.pop()
-
-            enc: tuple[int, int] | None = None
-            for k in range(len(active_brackets) - 1, -1, -1):
-                if active_brackets[k][1] >= a_end:
-                    enc = active_brackets[k]
-                    break
-
-            if enc is not None:
-                # Deduplicate repeated identical accession occurrences inside the same single-accession paren.
-                lo = bisect.bisect_left(acc_starts, enc[0] + 1)
-                hi = bisect.bisect_left(acc_starts, enc[1] - 1)
-                if not any(acc_matches[k][2] != a_norm for k in range(lo, hi)):
-                    dedup_key = (enc[0], enc[1], rec.accession)
-                    if dedup_key in seen_enc_checks:
-                        continue
-                    seen_enc_checks.add(dedup_key)
-
-            ln_no = chunk_start_ln + bisect.bisect_right(line_starts, a_start) - 1
-            paired_snippet, other_authors = _extract_paired_context_for_accession(
-                chunk_text,
-                a_start,
-                a_end,
-                enc,
-                close_by_open,
-                acc_matches,
-                acc_starts,
-                catalog,
-            )
-            if paired_snippet.strip():
-                checked_items += 1
-                sc_c, sc_u = _check_snippet_against_source(
-                    paired_snippet,
-                    rec,
-                    target_label=f"{report_label}:L{ln_no}#{rec.accession}",
-                    require_citation_present=False,
-                    allow_other_registered_authors=other_authors,
-                    extra={"report": report_label, "line": ln_no},
-                )
-                contradictions.extend(sc_c)
-                unverified.extend(sc_u)
+        pc, pu, pchk, paccs = _check_accession_pairings_in_chunk(
+            chunk_text,
+            catalog,
+            reg_acc_re,
+            target_label_fn=lambda pos, rec: f"{report_label}:L{_ln(pos)}#{rec.accession}",
+            extra_fn=lambda pos, _rec: {"report": report_label, "line": _ln(pos)},
+        )
+        contradictions.extend(pc)
+        unverified.extend(pu)
+        checked_items += pchk
+        matched_accs.update(paccs)
 
     # Rule 3 & Rule 4 on non-table prose blocks
     for _seg_start, seg_line, seg_text in prose_segments:
@@ -1825,6 +2087,7 @@ def _check_markdown_text_against_catalog(
                 rec,
                 target_label=f"{report_label}:L{row_ln}#{rec.accession}",
                 require_citation_present=False,
+                strip_method_citations=True,
                 extra={"report": report_label, "line": row_ln},
             )
             contradictions.extend(sc_c)
@@ -1864,102 +2127,6 @@ def _dedup_issues(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-_METHOD_CLAUSE_BEFORE_ATTR_RE = re.compile(
-    r"(?:normalized|processed|filtered|aligned|integrated|clustered|corrected|scored|imputed|analyzed|mapped)"
-    r"(?:\s+\w+){0,3}\s+(?:using|via|with|by)\s+[A-Za-z0-9_.-]+\s*\(\s*\Z",
-    re.IGNORECASE,
-)
-
-
-def _check_paired_asset_text(
-    text: str,
-    catalog: _SourceCatalog,
-    reg_acc_re: re.Pattern[str] | None,
-    *,
-    target_label: str,
-    asset_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, set[str]]:
-    """Run accession-paired grounding on a single DataAsset text field (description or caveat)."""
-    contras: list[dict[str, Any]] = []
-    unverified: list[dict[str, Any]] = []
-    matched_accs: set[str] = set()
-    checked = 0
-    if reg_acc_re is None or not text.strip():
-        return contras, unverified, checked, matched_accs
-
-    acc_matches: list[tuple[int, int, str]] = [
-        (m.start(), m.end(), _norm_acc(m.group(1)))
-        for m in reg_acc_re.finditer(text)
-    ]
-    if not acc_matches:
-        return contras, unverified, checked, matched_accs
-
-    acc_starts = [m[0] for m in acc_matches]
-    bracket_spans, close_by_open = _index_bracket_spans(text)
-    b_idx = 0
-    n_b = len(bracket_spans)
-    active_brackets: list[tuple[int, int]] = []
-    seen_enc: set[tuple[int, int, str]] = set()
-
-    for a_start, a_end, a_norm in acc_matches:
-        rec = catalog.by_accession.get(a_norm)
-        if rec is None:
-            continue
-        matched_accs.add(_norm_acc(rec.accession))
-        while b_idx < n_b and bracket_spans[b_idx][0] < a_start:
-            bs, be = bracket_spans[b_idx]
-            while active_brackets and active_brackets[-1][1] <= bs:
-                active_brackets.pop()
-            active_brackets.append((bs, be))
-            b_idx += 1
-        while active_brackets and active_brackets[-1][1] <= a_start:
-            active_brackets.pop()
-        enc: tuple[int, int] | None = None
-        for k in range(len(active_brackets) - 1, -1, -1):
-            if active_brackets[k][1] >= a_end:
-                enc = active_brackets[k]
-                break
-        if enc is not None:
-            lo = bisect.bisect_left(acc_starts, enc[0] + 1)
-            hi = bisect.bisect_left(acc_starts, enc[1] - 1)
-            if not any(acc_matches[k][2] != a_norm for k in range(lo, hi)):
-                key = (enc[0], enc[1], rec.accession)
-                if key in seen_enc:
-                    continue
-                seen_enc.add(key)
-
-        paired_snippet, other_authors = _extract_paired_context_for_accession(
-            text, a_start, a_end, enc, close_by_open, acc_matches, acc_starts, catalog
-        )
-        if paired_snippet.strip():
-            checked += 1
-            sc_c, sc_u = _check_snippet_against_source(
-                paired_snippet,
-                rec,
-                target_label=target_label,
-                require_citation_present=False,
-                allow_other_registered_authors=other_authors,
-                extra={"asset_id": asset_id},
-            )
-            contras.extend(sc_c)
-            unverified.extend(sc_u)
-
-    return contras, unverified, checked, matched_accs
-
-
-def _first_attribution_is_method_citation(text: str) -> bool:
-    """Return True if the earliest attribution in ``text`` is immediately introduced as a tool/method."""
-    first_pos: int | None = None
-    for pat in (_ET_AL_RE, _TWO_AUTHOR_RE):
-        m = pat.search(text)
-        if m is not None and (first_pos is None or m.start() < first_pos):
-            first_pos = m.start()
-    if first_pos is None:
-        return False
-    prefix = text[max(0, first_pos - 100) : first_pos]
-    return bool(_METHOD_CLAUSE_BEFORE_ATTR_RE.search(prefix))
-
-
 def _evaluate_claim_metadata(
     claim: Any,
     ledger: Any,
@@ -1967,6 +2134,7 @@ def _evaluate_claim_metadata(
     repo_root: Path,
     snapshot_registry: crv.SnapshotRegistry | None = None,
     root_dev_ino: tuple[int, int] | None = None,
+    _catalog: _SourceCatalog | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Claim-scoped offline verification & evidence-file discovery shared by DAG eval and verifier."""
     if not _claim_has_metadata_scope(claim):
@@ -1975,13 +2143,16 @@ def _evaluate_claim_metadata(
     # Load all ledger explicit source_file mappings so <!-- cite:<asset_id> --> can resolve
     # accession-only sidecars via DataAsset.source_file, then scope hashes & issues strictly
     # to the records actually referenced by this claim.
-    all_explicit_sfs = _explicit_source_files_for_ledger(ledger, claim=None)
-    catalog = _load_source_catalog(
-        repo_root,
-        explicit_source_files=all_explicit_sfs,
-        snapshot_registry=snapshot_registry,
-        root_dev_ino=root_dev_ino,
-    )
+    if _catalog is not None:
+        catalog = _catalog
+    else:
+        all_explicit_sfs = _explicit_source_files_for_ledger(ledger, claim=None)
+        catalog = _load_source_catalog(
+            repo_root,
+            explicit_source_files=all_explicit_sfs,
+            snapshot_registry=snapshot_registry,
+            root_dev_ino=root_dev_ino,
+        )
 
     contradictions: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
@@ -2002,6 +2173,10 @@ def _evaluate_claim_metadata(
             for sibling in catalog.records_by_asset_id.get(rec.asset_id, ()):
                 relevant_paths.add(sibling.path)
             contradictions.extend(catalog.conflicts_by_asset_id.get(rec.asset_id, ()))
+            for bpath in catalog.broken_paths_by_asset_id.get(rec.asset_id, ()):
+                relevant_paths.add(bpath)
+                contradictions.extend(catalog.path_contradictions.get(bpath, ()))
+                unverified.extend(catalog.path_unverified.get(bpath, ()))
         for acc in rec.all_accessions:
             nacc = _norm_acc(acc)
             if nacc not in emitted_accs:
@@ -2009,6 +2184,10 @@ def _evaluate_claim_metadata(
                 for sibling in catalog.records_by_accession.get(nacc, ()):
                     relevant_paths.add(sibling.path)
                 contradictions.extend(catalog.conflicts_by_accession.get(nacc, ()))
+                for bpath in catalog.broken_paths_by_accession.get(nacc, ()):
+                    relevant_paths.add(bpath)
+                    contradictions.extend(catalog.path_contradictions.get(bpath, ()))
+                    unverified.extend(catalog.path_unverified.get(bpath, ()))
 
     def _mark_asset_id_relevant(aid: str) -> None:
         if f"data_asset:{aid}" in catalog.path_contradictions:
@@ -2023,6 +2202,10 @@ def _evaluate_claim_metadata(
             for sibling in catalog.records_by_asset_id.get(aid, ()):
                 relevant_paths.add(sibling.path)
             contradictions.extend(catalog.conflicts_by_asset_id.get(aid, ()))
+            for bpath in catalog.broken_paths_by_asset_id.get(aid, ()):
+                relevant_paths.add(bpath)
+                contradictions.extend(catalog.path_contradictions.get(bpath, ()))
+                unverified.extend(catalog.path_unverified.get(bpath, ()))
         rec = catalog.by_asset_id.get(aid)
         if rec is not None:
             _mark_record_relevant(rec)
@@ -2033,6 +2216,10 @@ def _evaluate_claim_metadata(
             for sibling in catalog.records_by_accession.get(nacc, ()):
                 relevant_paths.add(sibling.path)
             contradictions.extend(catalog.conflicts_by_accession.get(nacc, ()))
+            for bpath in catalog.broken_paths_by_accession.get(nacc, ()):
+                relevant_paths.add(bpath)
+                contradictions.extend(catalog.path_contradictions.get(bpath, ()))
+                unverified.extend(catalog.path_unverified.get(bpath, ()))
         rec = catalog.by_accession.get(nacc)
         if rec is not None:
             _mark_record_relevant(rec)
@@ -2099,7 +2286,7 @@ def _evaluate_claim_metadata(
         desc = str(getattr(asset, "description", "") or "")
         cav = str(getattr(asset, "caveat", "") or "")
 
-        # Determine linked source.json record for this data_asset
+        # Determine linked source.json record (or malformed sidecar matching asset_id) for this data_asset
         linked_src: DatasetSourceRecord | None = None
         has_explicit_sf = isinstance(getattr(asset, "source_file", None), str) and bool(
             str(getattr(asset, "source_file")).strip()
@@ -2108,6 +2295,7 @@ def _evaluate_claim_metadata(
             has_explicit_sf
             or aid in catalog.by_asset_id
             or aid in catalog.conflicts_by_asset_id
+            or aid in catalog.broken_paths_by_asset_id
             or f"data_asset:{aid}" in catalog.path_contradictions
         ):
             _mark_asset_id_relevant(aid)
@@ -2130,7 +2318,7 @@ def _evaluate_claim_metadata(
                 _mark_record_relevant(linked_src)
                 claim_had_activity = True
 
-        # Ground description (scoped so method citations like Harmony are never misattributed)
+        # Ground description (strip individual method-citation spans rather than skipping whole field)
         if desc.strip():
             if _RAW_CITE_HINT_RE.search(desc):
                 claim_had_activity = True
@@ -2149,8 +2337,12 @@ def _evaluate_claim_metadata(
                     _mark_asset_id_relevant(maid)
             elif reg_acc_re is not None and reg_acc_re.search(desc):
                 claim_had_activity = True
-                dc, du, dchk, daccs = _check_paired_asset_text(
-                    desc, catalog, reg_acc_re, target_label=f"data_asset:{aid}", asset_id=aid
+                dc, du, dchk, daccs = _check_accession_pairings_in_chunk(
+                    desc,
+                    catalog,
+                    reg_acc_re,
+                    target_label_fn=lambda _pos, _rec, _aid=aid: f"data_asset:{_aid}",
+                    extra_fn=lambda _pos, _rec, _aid=aid: {"asset_id": _aid},
                 )
                 contradictions.extend(dc)
                 unverified.extend(du)
@@ -2159,20 +2351,20 @@ def _evaluate_claim_metadata(
                     _mark_accession_relevant(nacc)
             elif linked_src is not None:
                 # Linked by source_file or asset_id without repeating the accession in description.
-                # Check first attribution only (skipping explicit tool/method clauses) plus DOI/PMID.
+                # Exclude individual method citation spans (e.g. `normalized with Harmony (Korsunsky et al., 2019, doi:...)`)
+                # and verify the remaining dataset attribution and identifiers.
                 claim_had_activity = True
-                if not _first_attribution_is_method_citation(desc):
-                    checked_items += 1
-                    sc_c, sc_u = _check_snippet_against_source(
-                        desc,
-                        linked_src,
-                        target_label=f"data_asset:{aid}",
-                        require_citation_present=False,
-                        first_attribution_only=True,
-                        extra={"asset_id": aid},
-                    )
-                    contradictions.extend(sc_c)
-                    unverified.extend(sc_u)
+                checked_items += 1
+                sc_c, sc_u = _check_snippet_against_source(
+                    desc,
+                    linked_src,
+                    target_label=f"data_asset:{aid}",
+                    require_citation_present=False,
+                    strip_method_citations=True,
+                    extra={"asset_id": aid},
+                )
+                contradictions.extend(sc_c)
+                unverified.extend(sc_u)
 
         # Ground caveat separately: only check explicit <!-- cite: --> or accession-paired mentions,
         # never misattributing method/QC citations (e.g. SoupX) in caveats as dataset authors.
@@ -2194,8 +2386,12 @@ def _evaluate_claim_metadata(
                     _mark_asset_id_relevant(maid)
             elif reg_acc_re is not None and reg_acc_re.search(cav):
                 claim_had_activity = True
-                cc, cu, cchk, caccs = _check_paired_asset_text(
-                    cav, catalog, reg_acc_re, target_label=f"data_asset:{aid}.caveat", asset_id=aid
+                cc, cu, cchk, caccs = _check_accession_pairings_in_chunk(
+                    cav,
+                    catalog,
+                    reg_acc_re,
+                    target_label_fn=lambda _pos, _rec, _aid=aid: f"data_asset:{_aid}.caveat",
+                    extra_fn=lambda _pos, _rec, _aid=aid: {"asset_id": _aid},
                 )
                 contradictions.extend(cc)
                 unverified.extend(cu)
@@ -2209,8 +2405,12 @@ def _evaluate_claim_metadata(
                 continue
             for m_pub in _PUBLIC_STUDY_ACCESSION_RE.finditer(field_text):
                 tok = m_pub.group(1)
-                if _norm_acc(tok) not in catalog.by_accession:
+                ntok = _norm_acc(tok)
+                if ntok not in catalog.by_accession:
                     claim_had_activity = True
+                    if ntok in catalog.broken_paths_by_accession:
+                        _mark_accession_relevant(ntok)
+                        continue
                     has_unresolved_ref = True
                     unverified.append(
                         _issue(
@@ -2406,7 +2606,7 @@ def collect_active_metadata_overrides(
     *,
     claim_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return active ``metadata_overrides`` from ``source.json`` files for ``plan-review`` context packs."""
+    """Return active ``metadata_overrides`` derived from actual claim-scoped bindings for ``plan-review``."""
     explicit_sfs = _explicit_source_files_for_ledger(ledger, claim=None)
     catalog = _load_source_catalog(repo_root, explicit_source_files=explicit_sfs)
     if not catalog.records:
@@ -2414,49 +2614,47 @@ def collect_active_metadata_overrides(
 
     cmap = ledger.claim_map() if hasattr(ledger, "claim_map") else {}
     target_cids = list(claim_ids) if claim_ids is not None else sorted(cmap.keys())
-    assets_to_claims: dict[str, list[str]] = {}
+    if not target_cids:
+        return []
+
+    grouped: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     for cid in target_cids:
         claim = cmap.get(cid)
         if claim is None:
             continue
-        for aid in getattr(claim, "data_assets", ()) or ():
-            assets_to_claims.setdefault(aid, []).append(cid)
-
-    ledger_assets = getattr(ledger, "data_assets", None) or {}
-    path_to_aids: dict[str, list[str]] = {}
-    for aid, asset in ledger_assets.items():
-        sf = getattr(asset, "source_file", None)
-        if isinstance(sf, str) and sf.strip():
-            norm = _normalize_repo_rel_posix(sf)
-            if norm:
-                path_to_aids.setdefault(norm, []).append(aid)
-
-    out: list[dict[str, Any]] = []
-    for rec in sorted(catalog.records, key=lambda r: (r.accession, r.path)):
-        if not rec.metadata_overrides:
-            continue
-        related_aids: set[str] = set()
-        if rec.asset_id:
-            related_aids.add(rec.asset_id)
-        for aid in path_to_aids.get(rec.path, ()):
-            related_aids.add(aid)
-        related_claims: list[str] = sorted(
-            {cid for aid in related_aids for cid in assets_to_claims.get(aid, ())}
+        bindings, _fh, _c, _u = _evaluate_claim_metadata(
+            claim, ledger, repo_root=repo_root, _catalog=catalog
         )
-        for ov in rec.metadata_overrides:
-            entry: dict[str, Any] = {
-                "accession": rec.accession,
-                "asset_id": rec.asset_id,
-                "source_file": rec.path,
-                "claims": related_claims,
-                "scope": ov["scope"],
-                "upstream_label": ov["upstream_label"],
-                "verified_label": ov["verified_label"],
-                "evidence": ov["evidence"],
-            }
-            if "note" in ov:
-                entry["note"] = ov["note"]
-            out.append(entry)
+        for b in bindings:
+            for ov in b.get("active_overrides") or ():
+                key = (
+                    str(ov.get("accession", "")),
+                    str(ov.get("source_file", "")),
+                    str(ov.get("scope", "")),
+                    str(ov.get("upstream_label", "")),
+                    str(ov.get("verified_label", "")),
+                )
+                existing = grouped.get(key)
+                if existing is None:
+                    entry: dict[str, Any] = {
+                        "accession": ov["accession"],
+                        "asset_id": ov.get("asset_id"),
+                        "source_file": ov["source_file"],
+                        "claims": [cid],
+                        "scope": ov["scope"],
+                        "upstream_label": ov["upstream_label"],
+                        "verified_label": ov["verified_label"],
+                        "evidence": ov["evidence"],
+                    }
+                    if "note" in ov:
+                        entry["note"] = ov["note"]
+                    grouped[key] = entry
+                elif cid not in existing["claims"]:
+                    existing["claims"].append(cid)
+
+    out = [grouped[k] for k in sorted(grouped)]
+    for entry in out:
+        entry["claims"] = sorted(entry["claims"])
     return out
 
 
@@ -2495,10 +2693,14 @@ def parse_geo_soft_quick(
             if _PMID_STRICT_RE.fullmatch(val) and val not in pmids:
                 pmids.append(val)
         elif line.startswith("!Series_relation = "):
-            for m in _PUBLIC_STUDY_ACCESSION_RE.finditer(line):
-                tok = m.group(1)
-                if tok not in secondary:
-                    secondary.append(tok)
+            # Only promote equivalent dataset identifiers (BioProject/SRA/ENA/DDBJ),
+            # never SubSeries / SuperSeries / Reanalysis links to distinct GEO series.
+            rel_val = line[len("!Series_relation = ") :].strip()
+            if rel_val.lower().startswith(("bioproject:", "sra:", "ena:", "ddbj:")):
+                for m in _PUBLIC_STUDY_ACCESSION_RE.finditer(rel_val):
+                    tok = m.group(1)
+                    if tok not in secondary:
+                        secondary.append(tok)
 
     if not series_ids:
         raise ValueError("GEO SOFT response does not contain a '^SERIES = <accession>' header")
@@ -2537,6 +2739,8 @@ def parse_pubmed_esummary(doc: dict[str, Any], pmid: str) -> dict[str, Any]:
     rec = result.get(str(pmid))
     if not isinstance(rec, dict):
         raise ValueError(f"PubMed esummary response missing record for PMID {pmid!r}")
+    if rec.get("error"):
+        raise ValueError(f"PubMed esummary returned error for PMID {pmid!r}: {rec['error']!r}")
     authors = rec.get("authors")
     first_author: str | None = None
     if isinstance(authors, list) and authors:
@@ -2559,6 +2763,9 @@ def parse_pubmed_esummary(doc: dict[str, Any], pmid: str) -> dict[str, Any]:
             if _DOI_STRICT_RE.fullmatch(cand):
                 doi = cand
                 break
+
+    if not first_author and not doi:
+        raise ValueError(f"PubMed esummary record for PMID {pmid!r} contains no bibliographic metadata")
 
     journal = rec.get("fulljournalname") or rec.get("source")
     title = rec.get("title")
@@ -2617,6 +2824,8 @@ def parse_crossref_work(doc: dict[str, Any]) -> dict[str, Any]:
     titles = msg.get("title")
     if isinstance(titles, list) and titles and isinstance(titles[0], str) and titles[0].strip():
         out["title"] = titles[0].strip()
+    if not first_author and "doi" not in out:
+        raise ValueError("Crossref work response contains no bibliographic metadata")
     return out
 
 
@@ -2831,6 +3040,20 @@ def write_dataset_source_preserving_overrides(
             # Preserve authored metadata_overrides (never wipe documented sample-label corrections).
             if existing_rec.metadata_overrides:
                 merged["metadata_overrides"] = [dict(ov) for ov in existing_rec.metadata_overrides]
+            # Preserve existing citation and provenance when refresh resolved no new citation.
+            if existing_rec.citation is not None and "citation" not in merged:
+                merged["citation"] = dict(existing_rec.citation)
+                old_via = existing_rec.verified_via or "manual"
+                new_via = str(merged.get("verified_via") or "manual")
+                via_tokens: list[str] = []
+                for tok in old_via.split("+") + new_via.split("+"):
+                    tok = tok.strip()
+                    if tok and tok not in via_tokens:
+                        via_tokens.append(tok)
+                if via_tokens:
+                    merged["verified_via"] = "+".join(via_tokens)
+                if existing_rec.verified_at and new_via == "manual":
+                    merged["verified_at"] = existing_rec.verified_at
             # Preserve existing asset_id when the caller did not supply --asset-id.
             if not explicit_asset_id and existing_rec.asset_id and "asset_id" not in merged:
                 merged["asset_id"] = existing_rec.asset_id
