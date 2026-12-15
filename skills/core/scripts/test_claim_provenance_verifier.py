@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -13131,3 +13132,674 @@ def test_r7_2_dvc_stage_with_dir_input_and_dir_output_member_table_verifies(repo
     write_file(repo, "analysis/ws/outputs/evidence.csv", "signal,score\ns1,0.01\n")
     res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
     assert res_drift["claims"]["C1"]["status"] == "contradiction", res_drift["claims"]["C1"]
+
+
+def test_joined_declared_step_verifies_when_observed_write_has_repo_gap(repo: Path) -> None:
+    """When lineage_index joins a DVC declared-tool-verified step onto the sole matching
+    observed wrapper write (omitting a standalone declared write), an unrelated repo gap
+    (such as an older skip-unreconciled or background-job) must not drop the DVC proof."""
+    run_sh = "dvc repro analysis/ef/dvc.yaml\n"
+    _, run_sha = write_file(repo, "analysis/ef/run.sh", run_sh)
+    _, prep_sha = write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, out_sha = write_file(repo, "analysis/ef/outputs/clean.csv", "G\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  build:\n    cmd: python prepare.py\n")
+
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_run",
+                created=[("analysis/ef/outputs/clean.csv", out_sha)],
+                pre=10,
+                post=11,
+                status="overlap",
+                overlapping=[{"call": "bg_old", "host": "codex", "session": "s1", "background": True}],
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "m_old",
+        actions=[],
+        skipped=[
+            {
+                "skip_id": "sk1",
+                "skip_reason": "script-unreadable",
+                "ts": "2026-11-22T12:00:00Z",
+                "bash_cmd": "python3 $UNSET/foo.py",
+            }
+        ],
+    )
+    act = make_action(
+        repo,
+        "e_run",
+        "c_run",
+        script="analysis/ef/run.sh",
+        script_sha256=run_sha,
+        bash_cmd="bash analysis/ef/run.sh",
+    )
+    act["script_argv"] = ["bash", "analysis/ef/run.sh"]
+    act["script_sha256_origin"] = "pre-run-proven"
+    act["call_isolation"] = "single-stage"
+    write_manifest(repo, "m_run", actions=[act])
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file("analysis/ef/outputs/clean.csv", "G\n", "matches-run")],
+            )
+        ],
+    )
+    # Confirm lineage_index actually joined declared_steps onto the observed write (no standalone declared write).
+    idx_chk = li.load(repo, write=False)
+    q_chk = li.query_path(idx_chk, "analysis/ef/outputs/clean.csv", disk=False)
+    assert any(w.get("declared_steps") for w in q_chk["writes"]), q_chk
+    assert not any(w.get("evidence") == "declared" for w in q_chk["writes"]), q_chk
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="DVC joined under repo gap",
+                scripts=["analysis/ef/scripts/prepare.py", "analysis/ef/run.sh"],
+                tables=["analysis/ef/outputs/clean.csv"],
+            )
+        ]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "verified", c1
+    assert c1["tables"][0]["code"] == "declared_tool_verified", c1
+    assert "sole observed current write" not in c1["tables"][0]["message"], c1["tables"][0]
+
+    # Negative 1: mutating a declared input MUST still emit `contradiction`!
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('mutated')\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction", res_drift["claims"]["C1"]
+    assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_input_drifted"
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+
+    # Negative 2: if the joined observed wrapper call itself exited non-zero, MUST stay `unverified`!
+    act_fail = {**act, "bash_exit": 1}
+    write_manifest(repo, "m_run", actions=[act_fail])
+    res_fail = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_fail["claims"]["C1"]["status"] == "unverified", res_fail["claims"]["C1"]
+    assert res_fail["claims"]["C1"]["unverified"][0]["code"] == "producer_nonzero_exit"
+
+    # Restore exit=0 and confirm declared-at-export joined step STILL stays `unverified`!
+    write_manifest(repo, "m_run", actions=[act])
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "at-export")],
+                outputs=[make_declared_file("analysis/ef/outputs/clean.csv", "G\n", "at-export")],
+            )
+        ],
+    )
+    res_ae = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ae["claims"]["C1"]["status"] == "unverified", res_ae["claims"]["C1"]
+
+
+def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(repo: Path) -> None:
+    """When a current observed write has non-sole attribution due to an overlapping call
+    but carries a joined DVC declared-tool-verified step and no conflicting observed writes
+    exist, verify via the declared step instead of failing with observed_write_shared."""
+    _, out_sha = write_file(repo, "analysis/ef/outputs/clean.csv", "G\n")
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  build:\n    cmd: python prepare.py\n")
+
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_dvc",
+                created=[("analysis/ef/outputs/clean.csv", out_sha)],
+                pre=1,
+                post=4,
+                status="overlap",
+                overlapping=[{"call": "c_reader", "host": "claude", "session": "s1", "background": False}],
+            ),
+            make_obs(
+                repo,
+                "c_reader",
+                pre=2,
+                post=3,
+                status="overlap",
+                overlapping=[{"call": "c_dvc", "host": "claude", "session": "s1", "background": False}],
+            ),
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[
+            make_action(
+                repo,
+                "e1",
+                "c_dvc",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            ),
+        ],
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file("analysis/ef/outputs/clean.csv", "G\n", "matches-run")],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Overlapping current write with joined DVC",
+                scripts=["analysis/ef/scripts/prepare.py"],
+                tables=["analysis/ef/outputs/clean.csv"],
+            )
+        ]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
+    assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
+    assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
+
+    # Negative: if the overlapping call ALSO wrote conflicting bytes (or deleted), MUST stay unverified!
+    shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
+    li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_dvc",
+                created=[("analysis/ef/outputs/clean.csv", out_sha)],
+                pre=1,
+                post=4,
+                status="overlap",
+                overlapping=[{"call": "c_other", "host": "claude", "session": "s1", "background": False}],
+            ),
+            make_obs(
+                repo,
+                "c_other",
+                deleted=["analysis/ef/outputs/clean.csv"],
+                pre=2,
+                post=3,
+                status="overlap",
+                overlapping=[{"call": "c_dvc", "host": "claude", "session": "s1", "background": False}],
+            ),
+        ],
+    )
+    res_conflict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_conflict["claims"]["C1"]["status"] == "unverified", res_conflict["claims"]["C1"]
+    assert res_conflict["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+
+
+def test_joined_declared_step_on_current_sole_wrapper_checks_declared_inputs(repo: Path) -> None:
+    """A current, sole observed run.sh wrapper with a joined DVC step must still evaluate
+    the joined declared step's input hashes rather than bypassing them via run.sh's own hash."""
+    _, run_sha = write_file(repo, "analysis/ef/run.sh", "dvc repro analysis/ef/dvc.yaml\n")
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, out_sha = write_file(repo, "analysis/ef/outputs/clean.csv", "G\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  build:\n    cmd: python prepare.py\n")
+
+    write_store(repo, [make_obs(repo, "c1", created=[("analysis/ef/outputs/clean.csv", out_sha)], pre=1, post=2)])
+    act = make_action(repo, "e1", "c1", script="analysis/ef/run.sh", script_sha256=run_sha)
+    act["script_argv"] = ["bash", "analysis/ef/run.sh"]
+    act["script_sha256_origin"] = "pre-run-proven"
+    act["call_isolation"] = "single-stage"
+    write_manifest(repo, "m1", actions=[act])
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file("analysis/ef/outputs/clean.csv", "G\n", "matches-run")],
+            )
+        ],
+    )
+    idx_chk = li.load(repo, write=False)
+    q_chk = li.query_path(idx_chk, "analysis/ef/outputs/clean.csv", disk=False)
+    assert any(w.get("declared_steps") for w in q_chk["writes"]), q_chk
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Current sole wrapper with joined DVC",
+                scripts=["analysis/ef/scripts/prepare.py", "analysis/ef/run.sh"],
+                tables=["analysis/ef/outputs/clean.csv"],
+            )
+        ]
+    )
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C1"]["status"] == "verified", res_ok["claims"]["C1"]
+    assert res_ok["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
+
+    # Now mutate prepare.py without changing run.sh -> MUST catch `declared_input_drifted`!
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('changed')\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction", res_drift["claims"]["C1"]
+    assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_input_drifted"
+
+
+def test_superseded_unverified_observed_write_does_not_block_declared_tool_verified(repo: Path) -> None:
+    """An earlier unhashed observed write (sha256=None) that is strictly superseded in the
+    journal by a later observed write matching disk bytes (`superseded-unverified`) must not
+    permanently poison declared-tool-verified provenance with declared_write_order_unproven_vs_observed."""
+    _, cur_sha = write_file(repo, "analysis/ef/outputs/clean.csv", "G\n")
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  build:\n    cmd: python prepare.py\n")
+
+    # c1 wrote with sha256=None (e.g. pending/unhashed), c2 strictly after c1 wrote cur_sha,
+    # and a repo gap keeps c2 from being `current` so verification falls through to declared_writes.
+    write_store(
+        repo,
+        [
+            make_obs(repo, "c1", created=[("analysis/ef/outputs/clean.csv", None)], pre=1, post=2),
+            make_obs(repo, "c2", modified=[("analysis/ef/outputs/clean.csv", cur_sha)], pre=3, post=4),
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[],
+        skipped=[
+            {
+                "skip_id": "sk1",
+                "skip_reason": "script-unreadable",
+                "ts": "2026-11-22T12:00:00Z",
+                "bash_cmd": "python3 $UNSET/foo.py",
+            }
+        ],
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file("analysis/ef/outputs/clean.csv", "G\n", "matches-run")],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Superseded unhashed earlier write",
+                scripts=["analysis/ef/scripts/prepare.py"],
+                tables=["analysis/ef/outputs/clean.csv"],
+            )
+        ]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
+    assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
+    assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
+
+    # Negative 1: if the LATER write itself has sha256=None (unhashed), MUST stay unverified!
+    shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
+    li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
+    write_store(
+        repo,
+        [
+            make_obs(repo, "c1", created=[("analysis/ef/outputs/clean.csv", sha_text("OLD\n"))], pre=1, post=2),
+            make_obs(repo, "c2", modified=[("analysis/ef/outputs/clean.csv", None)], pre=3, post=4),
+        ],
+    )
+    res_later_none = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_later_none["claims"]["C1"]["status"] == "unverified", res_later_none["claims"]["C1"]
+    assert res_later_none["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+
+    # Negative 2: if the LATER write matching disk_sha256 was a direct Edit tool write, MUST stay unverified!
+    shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
+    li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
+    write_store(
+        repo,
+        [
+            make_obs(repo, "c1", created=[("analysis/ef/outputs/clean.csv", None)], pre=1, post=2),
+            make_obs(repo, "c2", edited=[("analysis/ef/outputs/clean.csv", cur_sha)], pre=3, post=4, tool="Edit"),
+        ],
+    )
+    res_edit = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_edit["claims"]["C1"]["status"] == "unverified", res_edit["claims"]["C1"]
+    assert res_edit["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+
+
+@pytest.mark.parametrize("layer", ["sole", "overlap", "gap"])
+def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path, layer: str) -> None:
+    """Codex CLI review parity invariants: sole, overlap, and historical-gap branches MUST
+    all go through `_evaluate_joined_declared_steps` so shell-call isolation, corrupt
+    manifests, execution-bound workflow script drift, Snakemake workflow identity, multi-step
+    drift precedence, and at-export Snakemake drift behave identically across all three paths."""
+
+    def _fresh_repo(name: str) -> Path:
+        r = tmp_path / f"{layer}_{name}"
+        r.mkdir()
+        (r / ".living" / "log" / "data-lineage").mkdir(parents=True)
+        (r / ".living" / "log" / "declared-steps").mkdir(parents=True)
+        (r / ".mycelium").mkdir(parents=True)
+        return r
+
+    def _write_obs_layer(r: Path, table: str, out_sha: str) -> None:
+        if layer == "overlap":
+            recs = [
+                make_obs(
+                    r,
+                    "c1",
+                    created=[(table, out_sha)],
+                    pre=1,
+                    post=4,
+                    status="overlap",
+                    overlapping=[{"call": "c2", "host": "claude", "session": "s1", "background": False}],
+                ),
+                make_obs(
+                    r,
+                    "c2",
+                    pre=2,
+                    post=3,
+                    status="overlap",
+                    overlapping=[{"call": "c1", "host": "claude", "session": "s1", "background": False}],
+                ),
+            ]
+        else:
+            recs = [make_obs(r, "c1", created=[(table, out_sha)], pre=1, post=4)]
+        write_store(r, recs)
+        if layer == "gap":
+            write_manifest(
+                r,
+                "m_old",
+                actions=[],
+                skipped=[
+                    {
+                        "skip_id": "sk1",
+                        "skip_reason": "script-unreadable",
+                        "ts": "2026-11-22T12:00:00Z",
+                        "bash_cmd": "python3 $UNSET/foo.py",
+                    }
+                ],
+            )
+
+    table = "analysis/ef/outputs/clean.csv"
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Parity check", tables=[table])]
+    )
+
+    # 1. Compound shell call (`dvc repro && cp ...`) MUST stay unverified (`compound_or_unisolated_shell_call`).
+    r_comp = _fresh_repo("compound")
+    write_file(r_comp, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
+    write_file(r_comp, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, osh = write_file(r_comp, table, "G\n")
+    _write_obs_layer(r_comp, table, osh)
+    write_manifest(
+        r_comp,
+        "m1",
+        actions=[
+            make_action(
+                r_comp,
+                "e1",
+                "c1",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml && cp backup.csv analysis/ef/outputs/clean.csv",
+            )
+        ],
+    )
+    write_declared_record(
+        r_comp,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    res_comp = cpv.verify_ledger_provenance(ledger, r_comp, default_mode="strict")["claims"]["C1"]
+    assert res_comp["status"] == "unverified", (layer, res_comp)
+    assert res_comp["tables"][0]["code"] == "compound_or_unisolated_shell_call", (layer, res_comp)
+
+    # 2. Corrupt manifest JSON MUST block certification (`compound_or_unisolated_shell_call`).
+    r_corrupt = _fresh_repo("corrupt")
+    write_file(r_corrupt, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
+    write_file(r_corrupt, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, osh = write_file(r_corrupt, table, "G\n")
+    _write_obs_layer(r_corrupt, table, osh)
+    write_manifest(
+        r_corrupt,
+        "m1",
+        actions=[
+            make_action(
+                r_corrupt,
+                "e1",
+                "c1",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    write_declared_record(
+        r_corrupt,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    write_file(r_corrupt, ".living/log/data-lineage/corrupt.json", "{bad json")
+    res_corrupt = cpv.verify_ledger_provenance(ledger, r_corrupt, default_mode="strict")["claims"]["C1"]
+    assert res_corrupt["status"] == "unverified", (layer, res_corrupt)
+    assert res_corrupt["tables"][0]["code"] == "compound_or_unisolated_shell_call", (layer, res_corrupt)
+
+    # 3. Execution-bound workflow script drift (`dvc.yaml` mutated) MUST emit `producer_script_drifted`.
+    r_wfdrift = _fresh_repo("wfdrift")
+    _, wf_sha = write_file(r_wfdrift, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: v1\n")
+    write_file(r_wfdrift, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, osh = write_file(r_wfdrift, table, "G\n")
+    _write_obs_layer(r_wfdrift, table, osh)
+    write_manifest(
+        r_wfdrift,
+        "m1",
+        actions=[
+            make_action(
+                r_wfdrift,
+                "e1",
+                "c1",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=wf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    write_declared_record(
+        r_wfdrift,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    write_file(r_wfdrift, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: v2\n")
+    res_wfdrift = cpv.verify_ledger_provenance(ledger, r_wfdrift, default_mode="strict")["claims"]["C1"]
+    assert res_wfdrift["status"] == "contradiction", (layer, res_wfdrift)
+    assert res_wfdrift["tables"][0]["code"] == "producer_script_drifted", (layer, res_wfdrift)
+
+    # 4. Mismatched Snakemake workflow file (`analysis/other/Snakefile` vs `analysis/ef/Snakefile`)
+    #    MUST emit `joined_workflow_file_mismatch` for both `matches-run` and `at-export` (never false verify/contradict).
+    for h_status, input_live in (("matches-run", "x\n"), ("at-export", "changed\n")):
+        r_smk = _fresh_repo(f"smk_wrong_{h_status}")
+        wf = "analysis/ef/Snakefile"
+        other = "analysis/other/Snakefile"
+        write_file(r_smk, wf, "rule all:\n    output: 'out.csv'\n")
+        _, other_sha = write_file(r_smk, other, "rule all:\n    output: 'out.csv'\n")
+        write_file(r_smk, "in.csv", input_live)
+        _, osh = write_file(r_smk, table, "G\n")
+        _write_obs_layer(r_smk, table, osh)
+        write_manifest(
+            r_smk,
+            "m1",
+            actions=[
+                make_action(
+                    r_smk,
+                    "e1",
+                    "c1",
+                    script=other,
+                    script_sha256=other_sha,
+                    bash_cmd=f"snakemake -s {other} -c1",
+                )
+            ],
+        )
+        write_declared_record(
+            r_smk,
+            [
+                make_declared_step(
+                    step_id=f"snakemake:{wf}:prepare",
+                    inputs=[make_declared_file("in.csv", "x\n", h_status)],
+                    outputs=[make_declared_file(table, "G\n", h_status)],
+                )
+            ],
+            tool="snakemake",
+            source=wf,
+        )
+        res_smk = cpv.verify_ledger_provenance(ledger, r_smk, default_mode="strict")["claims"]["C1"]
+        assert res_smk["status"] == "unverified", (layer, h_status, res_smk)
+        assert res_smk["tables"][0]["code"] == "joined_workflow_file_mismatch", (layer, h_status, res_smk)
+
+    # 5. Exact Snakemake `at-export` with drifted input MUST emit `declared_input_drifted` contradiction.
+    r_smk_ok = _fresh_repo("smk_exact_drift")
+    wf = "analysis/ef/Snakefile"
+    _, wf_sha = write_file(r_smk_ok, wf, "rule all:\n    output: 'out.csv'\n")
+    write_file(r_smk_ok, "in.csv", "changed\n")
+    _, osh = write_file(r_smk_ok, table, "G\n")
+    _write_obs_layer(r_smk_ok, table, osh)
+    write_manifest(
+        r_smk_ok,
+        "m1",
+        actions=[
+            make_action(
+                r_smk_ok,
+                "e1",
+                "c1",
+                script=wf,
+                script_sha256=wf_sha,
+                bash_cmd=f"snakemake -s {wf} -c1",
+            )
+        ],
+    )
+    write_declared_record(
+        r_smk_ok,
+        [
+            make_declared_step(
+                step_id=f"snakemake:{wf}:prepare",
+                inputs=[make_declared_file("in.csv", "x\n", "at-export")],
+                outputs=[make_declared_file(table, "G\n", "at-export")],
+            )
+        ],
+        tool="snakemake",
+        source=wf,
+    )
+    res_smk_ok = cpv.verify_ledger_provenance(ledger, r_smk_ok, default_mode="no-contradictions")["claims"]["C1"]
+    assert res_smk_ok["status"] == "contradiction", (layer, res_smk_ok)
+    assert res_smk_ok["tables"][0]["code"] == "declared_input_drifted", (layer, res_smk_ok)
+
+    # 6. Multi-step DVC drift MUST be caught regardless of step sort order.
+    for swap in (False, True):
+        r_multi = _fresh_repo(f"multi_{swap}")
+        wf = "analysis/ef/dvc.yaml"
+        _, wf_sha = write_file(r_multi, wf, "stages:\n  prepare:\n    cmd: v1\n")
+        write_file(r_multi, "in.csv", "changed\n")
+        _, osh = write_file(r_multi, table, "G\n")
+        _write_obs_layer(r_multi, table, osh)
+        write_manifest(
+            r_multi,
+            "m1",
+            actions=[
+                make_action(
+                    r_multi,
+                    "e1",
+                    "c1",
+                    script=wf,
+                    script_sha256=wf_sha,
+                    bash_cmd=f"dvc repro {wf}",
+                )
+            ],
+        )
+        steps = [
+            make_declared_step(
+                step_id=f"dvc:{wf}:{s}",
+                inputs=[make_declared_file("in.csv", "x\n" if s == "z" else "changed\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+            for s in ("a", "z")
+        ]
+        write_declared_record(r_multi, steps[::-1] if swap else steps)
+        res_multi = cpv.verify_ledger_provenance(ledger, r_multi, default_mode="strict")["claims"]["C1"]
+        assert res_multi["status"] == "contradiction", (layer, swap, res_multi)
+        assert res_multi["tables"][0]["code"] == "declared_input_drifted", (layer, swap, res_multi)
+
+
+def test_unfinished_background_workflow_call_stays_unverified_even_with_joined_dvc(repo: Path) -> None:
+    """Codex review P1: an unfinished/background workflow observation (`status='background'`,
+    `post_seq=None`) must NOT verify via its joined DVC step because its own launch snapshot
+    cannot prove the workflow completed."""
+    table = "analysis/ef/outputs/clean.csv"
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, out_sha = write_file(repo, table, "G\n")
+
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_bg",
+                created=[(table, out_sha)],
+                pre=1,
+                post=None,
+                status="background",
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[
+            make_action(
+                repo,
+                "e_bg",
+                "c_bg",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Unfinished background DVC", tables=[table])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert res["status"] == "unverified", res
+    assert res["tables"][0]["code"] == "observed_write_record_incomplete", res
+
+    # If a declared input drifted on disk, the contradiction must still surface.
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('drifted')\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert res_drift["status"] == "contradiction", res_drift
+    assert res_drift["tables"][0]["code"] == "declared_input_drifted", res_drift
