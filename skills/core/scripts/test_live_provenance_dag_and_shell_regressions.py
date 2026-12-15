@@ -681,9 +681,8 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
         == []
     )
 
-    # Script INSIDE `|| { ...; exit 1; }` must NEVER be credited as proven,
-    # while `a.sh` before `||` IS proven.
-    assert _proven_scripts("bash a.sh || { bash b.sh; exit 1; }", repo, bash_exit=0) == [a_sh]
+    # Script INSIDE `|| { ...; exit 1; }` fails the strict positive diagnostic allowlist -> fail closed.
+    assert _proven_scripts("bash a.sh || { bash b.sh; exit 1; }", repo, bash_exit=0) == []
 
     # Missing `;` before `}` is a bash syntax error -> must fail closed completely.
     assert _proven_scripts("bash a.sh || { tail -12 /tmp/out.log }", repo, bash_exit=0) == []
@@ -704,11 +703,60 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
         _proven_scripts("bash a.sh || { tail -12 /tmp/out.log; exit 1; }; bash b.sh", repo, bash_exit=0)
         == [a_sh, b_sh]
     )
+    # Safe diagnostic pipelines & stderr redirections inside `|| { ...; }` stay supported.
+    assert (
+        _proven_scripts(
+            'bash a.sh || { echo "failed" >&2; cat /tmp/out.log | head -n 5; exit 1; }; bash b.sh',
+            repo,
+            bash_exit=0,
+        )
+        == [a_sh, b_sh]
+    )
 
     # `cd` inside `|| { ... }` or `&& { ... }` or leading `{ ... }` must fail closed.
     assert _proven_scripts("bash a.sh || { cd sub; exit 1; }; bash b.sh", repo, bash_exit=0) == []
     assert _proven_scripts("false && { bash a.sh; }", repo, bash_exit=0) == []
     assert _proven_scripts("{ bash a.sh; }", repo, bash_exit=0) == []
+
+    # R1 P1 #5: xtrace-only `set -x` / `set -o xtrace` with heredoc must require bash_exit == 0.
+    for xtrace_cmd in (
+        "set -x\ncat <<'EOF'\nhi\nEOF\nbash a.sh",
+        "set -o xtrace\ncat <<'EOF'\nhi\nEOF\nbash a.sh",
+    ):
+        assert _proven_scripts(xtrace_cmd, repo, bash_exit=0) == [a_sh]
+        assert _proven_scripts(xtrace_cmd, repo, bash_exit=1) == []
+        assert _proven_scripts(xtrace_cmd, repo, bash_exit=None) == []
+
+    # R1 P1 #6: launcher prefixes (`time`, `env`) inside fallback must not bypass command validation.
+    assert _proven_scripts("false || { time exit 0; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("false || { time cd sub; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("false || { env exit 0; }; bash a.sh", repo, bash_exit=0) == []
+
+    # R1 P1 #7: malformed fallback syntax (`;;`, `| ;`, escaped `\;`, quoted `;`) must fail closed.
+    assert _proven_scripts("bash a.sh || { echo fail;; }; bash b.sh", repo, bash_exit=2) == []
+    assert _proven_scripts("bash a.sh || { echo fail;; }; bash b.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("bash a.sh || { echo fail | ; }; bash b.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("bash a.sh || { echo fail\\; }; bash b.sh", repo, bash_exit=0) == []
+    assert _proven_scripts('bash a.sh || { echo fail ";" }; bash b.sh', repo, bash_exit=0) == []
+    assert _proven_scripts("bash a.sh || { ; echo fail; }; bash b.sh", repo, bash_exit=0) == []
+
+    # R1 P1 #8: Unicode digits & oversized exit codes must fail closed without raising ValueError.
+    assert _proven_scripts("false || { exit \u00b2; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts(f"false || {{ exit {'9' * 5000}; }}; bash a.sh", repo, bash_exit=0) == []
+
+    # R1 P2 #9: `trap` must reject fallback blanking even without an explicit `exit` inside `{ ... }`.
+    assert (
+        _proven_scripts("trap 'exit 0' ERR; false || { false; }; bash a.sh", repo, bash_exit=0)
+        == []
+    )
+
+    # Extra shell-state hardening inside `|| { ...; }`: no variable mutation, file writes, or piped exit.
+    assert _proven_scripts("false || { printf -v PATH /bad; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("false || { PATH=/bad; echo x; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("false || { echo evil > a.sh; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts('false || { echo "${X:=bad}"; }; bash a.sh', repo, bash_exit=0) == []
+    assert _proven_scripts("false || { exit 1 | true; }; bash a.sh", repo, bash_exit=0) == []
+    assert _proven_scripts("set -e; false || { false; }; bash a.sh", repo, bash_exit=1) == []
 
 
 # ---------------------------------------------------------------------------
@@ -984,3 +1032,433 @@ def test_background_detector_still_blocks_unsafe_scilintr_and_var_redir_attacks(
     command: str,
 ) -> None:
     assert io.starts_background_job(command)
+
+
+# ---------------------------------------------------------------------------
+# Round-1 Codex review regression tests (P1 #1-#4, P2 #10-#11)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_producer_with_two_dir_outputs_catches_drift_and_nested_dvcignore_in_both_orders(
+    tmp_path: Path, reverse_order: bool
+) -> None:
+    """R1 P1 #1: Producer P outputs A/ and B/; consumer depends on A/x.csv and B/y.csv.
+    Adding B/extra.txt or nested B/.dvcignore must be caught identically in BOTH input orders."""
+    repo = _init_min_repo(tmp_path)
+    s1_bytes = b"# produce A and B\n"
+    s2_bytes = b"# consume A/x.csv and B/y.csv\n"
+    ax_bytes = b"a\n1\n"
+    by_bytes = b"b\n2\n"
+    final_bytes = b"r\n3\n"
+    (repo / "scripts/s1.py").write_bytes(s1_bytes)
+    (repo / "scripts/s2.py").write_bytes(s2_bytes)
+    (repo / "outputs/A").mkdir(parents=True)
+    (repo / "outputs/B").mkdir(parents=True)
+    (repo / "outputs/A/x.csv").write_bytes(ax_bytes)
+    (repo / "outputs/B/y.csv").write_bytes(by_bytes)
+    (repo / "outputs/final.csv").write_bytes(final_bytes)
+    (repo / "params.yaml").write_text("alpha: 1\n", encoding="utf-8")
+
+    c_deps = ["scripts/s2.py", "outputs/A/x.csv", "outputs/B/y.csv"]
+    c_lock_deps = [
+        _dvc_lock_file_entry("scripts/s2.py", s2_bytes),
+        _dvc_lock_file_entry("outputs/A/x.csv", ax_bytes),
+        _dvc_lock_file_entry("outputs/B/y.csv", by_bytes),
+    ]
+    if reverse_order:
+        c_deps = ["scripts/s2.py", "outputs/B/y.csv", "outputs/A/x.csv"]
+        c_lock_deps = [
+            _dvc_lock_file_entry("scripts/s2.py", s2_bytes),
+            _dvc_lock_file_entry("outputs/B/y.csv", by_bytes),
+            _dvc_lock_file_entry("outputs/A/x.csv", ax_bytes),
+        ]
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={
+            "produce": {
+                "cmd": "python3 scripts/s1.py",
+                "deps": ["scripts/s1.py"],
+                "params": ["alpha"],
+                "outs": ["outputs/A", "outputs/B"],
+            },
+            "consume": {
+                "cmd": "python3 scripts/s2.py",
+                "deps": c_deps,
+                "outs": ["outputs/final.csv"],
+            },
+        },
+        stages_lock={
+            "produce": {
+                "cmd": "python3 scripts/s1.py",
+                "deps": [_dvc_lock_file_entry("scripts/s1.py", s1_bytes)],
+                "params": {"params.yaml": {"alpha": 1}},
+                "outs": [
+                    _dvc_lock_dir_entry("outputs/A", [("x.csv", ax_bytes)]),
+                    _dvc_lock_dir_entry("outputs/B", [("y.csv", by_bytes)]),
+                ],
+            },
+            "consume": {
+                "cmd": "python3 scripts/s2.py",
+                "deps": c_lock_deps,
+                "outs": [_dvc_lock_file_entry("outputs/final.csv", final_bytes)],
+            },
+        },
+    )
+    _export_dvc(repo)
+
+    res_clean = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+    assert res_clean["claims"]["C1"]["status"] == "verified", res_clean["claims"]["C1"]
+
+    # Adding B/extra.txt after export must produce contradiction regardless of input order.
+    extra = repo / "outputs/B/extra.txt"
+    extra.write_bytes(b"stray\n")
+    res_extra = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+    assert res_extra["claims"]["C1"]["status"] == "contradiction", res_extra["claims"]["C1"]
+    extra.unlink()
+
+    # Adding a nested `.dvcignore` inside B/ must fail closed (`unverified`) in BOTH orders.
+    nested_ign = repo / "outputs/B/.dvcignore"
+    nested_ign.write_text("*.tmp\n", encoding="utf-8")
+    res_ign = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+    assert res_ign["claims"]["C1"]["status"] == "unverified", res_ign["claims"]["C1"]
+
+
+def test_malformed_upstream_directory_records_fail_closed(tmp_path: Path) -> None:
+    """R1 P1 #2: Mutating upstream directory record's `hash_status` to `unverified`/`invalid`
+    or replacing `members` with `[]` while keeping a nonempty `.dir` MD5 must never verify."""
+    repo = _init_min_repo(tmp_path)
+    s1_bytes = b"# s1\n"
+    s2_bytes = b"# s2\n"
+    ev_bytes = b"k,v\n1,2\n"
+    final_bytes = b"r\n9\n"
+    (repo / "scripts/s1.py").write_bytes(s1_bytes)
+    (repo / "scripts/s2.py").write_bytes(s2_bytes)
+    (repo / "outputs/atlas").mkdir(parents=True)
+    (repo / "outputs/atlas/ev.csv").write_bytes(ev_bytes)
+    (repo / "outputs/final.csv").write_bytes(final_bytes)
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={
+            "rebuild": {
+                "cmd": "python3 scripts/s1.py",
+                "deps": ["scripts/s1.py"],
+                "outs": ["outputs/atlas"],
+            },
+            "assess": {
+                "cmd": "python3 scripts/s2.py",
+                "deps": ["scripts/s2.py", "outputs/atlas/ev.csv"],
+                "outs": ["outputs/final.csv"],
+            },
+        },
+        stages_lock={
+            "rebuild": {
+                "cmd": "python3 scripts/s1.py",
+                "deps": [_dvc_lock_file_entry("scripts/s1.py", s1_bytes)],
+                "outs": [_dvc_lock_dir_entry("outputs/atlas", [("ev.csv", ev_bytes)])],
+            },
+            "assess": {
+                "cmd": "python3 scripts/s2.py",
+                "deps": [
+                    _dvc_lock_file_entry("scripts/s2.py", s2_bytes),
+                    _dvc_lock_file_entry("outputs/atlas/ev.csv", ev_bytes),
+                ],
+                "outs": [_dvc_lock_file_entry("outputs/final.csv", final_bytes)],
+            },
+        },
+    )
+    _export_dvc(repo)
+    assert _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))["claims"]["C1"][
+        "status"
+    ] == "verified"
+
+    exp_path = repo / ".living/log/declared-steps/dvc/dvc.yaml.json"
+    orig_doc = json.loads(exp_path.read_text(encoding="utf-8"))
+
+    for bad_status in ("unverified", "invalid"):
+        mutated = json.loads(json.dumps(orig_doc))
+        for st in mutated["steps"]:
+            if st["step"] == "rebuild":
+                st["outputs"][0]["hash_status"] = bad_status
+        _write_json(exp_path, mutated)
+        res = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+        assert res["claims"]["C1"]["status"] == "unverified", (bad_status, res["claims"]["C1"])
+
+    # Empty `members: []` with nonempty `.dir` MD5 must keep the prefix edge and fail closed.
+    mutated_empty = json.loads(json.dumps(orig_doc))
+    for st in mutated_empty["steps"]:
+        if st["step"] == "rebuild":
+            st["outputs"][0]["members"] = []
+    _write_json(exp_path, mutated_empty)
+    res_empty = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+    assert res_empty["claims"]["C1"]["status"] == "unverified", res_empty["claims"]["C1"]
+
+
+def test_ancestor_dvcignore_mutation_mid_claim_fails_snapshot_consistency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1 P1 #3: Editing (or creating) an ancestor `.dvcignore` right after it is loaded and
+    before directory hashing completes must be caught by snapshot consistency."""
+    repo = _init_min_repo(tmp_path)
+    dvcign = repo / ".dvcignore"
+    dvcign.write_text("*.tmp\n", encoding="utf-8")
+    (repo / "pkg").mkdir(parents=True)
+    mod_bytes = b"x = 1\n"
+    (repo / "pkg/mod.py").write_bytes(mod_bytes)
+    (repo / "pkg/foo.tmp").write_bytes(b"ignored\n")
+    s_bytes = b"# run\n"
+    t_bytes = b"v\n1\n"
+    (repo / "scripts/run.py").write_bytes(s_bytes)
+    (repo / "outputs/out.csv").write_bytes(t_bytes)
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={
+            "run": {
+                "cmd": "python3 scripts/run.py",
+                "deps": ["pkg", "scripts/run.py"],
+                "outs": ["outputs/out.csv"],
+            }
+        },
+        stages_lock={
+            "run": {
+                "cmd": "python3 scripts/run.py",
+                "deps": [
+                    _dvc_lock_dir_entry("pkg", [("mod.py", mod_bytes)]),
+                    _dvc_lock_file_entry("scripts/run.py", s_bytes),
+                ],
+                "outs": [_dvc_lock_file_entry("outputs/out.csv", t_bytes)],
+            }
+        },
+    )
+    _export_dvc(repo)
+    assert _verify(repo, _claim_doc("outputs/out.csv"))["claims"]["C1"]["status"] == "verified"
+
+    real_loader = eds.load_dvcignore_for_dir_with_probes
+    fired = False
+
+    def _mutating_loader(root: Path, dir_rel: str):
+        nonlocal fired
+        res = real_loader(root, dir_rel)
+        if not fired:
+            fired = True
+            # Remove the `*.tmp` rule immediately after load, before directory hashing finishes.
+            dvcign.write_text("# cleared\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(eds, "load_dvcignore_for_dir_with_probes", _mutating_loader)
+    res_race = _verify(repo, _claim_doc("outputs/out.csv"))
+    assert fired
+    assert res_race["claims"]["C1"]["status"] != "verified", res_race["claims"]["C1"]
+
+    # Also test creating a brand-new `.dvcignore` mid-claim when none existed at load time.
+    dvcign.unlink()
+    (repo / "pkg/foo.tmp").unlink()
+    fired_create = False
+
+    def _creating_loader(root: Path, dir_rel: str):
+        nonlocal fired_create
+        res = real_loader(root, dir_rel)
+        if not fired_create:
+            fired_create = True
+            dvcign.write_text("*.tmp\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(eds, "load_dvcignore_for_dir_with_probes", _creating_loader)
+    res_create = _verify(repo, _claim_doc("outputs/out.csv"))
+    assert fired_create
+    assert res_create["claims"]["C1"]["status"] != "verified", res_create["claims"]["C1"]
+
+
+def test_dvcignore_trailing_doublestar_does_not_exclude_regular_file(tmp_path: Path) -> None:
+    """R1 P1 #4: `outputs/A/extra.txt/**` must NOT match regular file `outputs/A/extra.txt`,
+    while `outputs/A/ignored_dir/**` DOES exclude children inside `outputs/A/ignored_dir/`."""
+    repo = _init_min_repo(tmp_path)
+    (repo / ".dvcignore").write_text(
+        "outputs/A/extra.txt/**\noutputs/A/ignored_dir/**\n", encoding="utf-8"
+    )
+    (repo / "outputs/A/ignored_dir").mkdir(parents=True)
+    x_bytes = b"a\n1\n"
+    (repo / "outputs/A/x.csv").write_bytes(x_bytes)
+    (repo / "outputs/A/ignored_dir/child.txt").write_bytes(b"ignored child\n")
+    s_bytes = b"# run\n"
+    t_bytes = b"r\n1\n"
+    (repo / "scripts/run.py").write_bytes(s_bytes)
+    (repo / "outputs/out.csv").write_bytes(t_bytes)
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={
+            "run": {
+                "cmd": "python3 scripts/run.py",
+                "deps": ["outputs/A", "scripts/run.py"],
+                "outs": ["outputs/out.csv"],
+            }
+        },
+        stages_lock={
+            "run": {
+                "cmd": "python3 scripts/run.py",
+                "deps": [
+                    _dvc_lock_dir_entry("outputs/A", [("x.csv", x_bytes)]),
+                    _dvc_lock_file_entry("scripts/run.py", s_bytes),
+                ],
+                "outs": [_dvc_lock_file_entry("outputs/out.csv", t_bytes)],
+            }
+        },
+    )
+    _export_dvc(repo)
+
+    # Positive: `outputs/A/ignored_dir/child.txt` is inside `ignored_dir/**` -> verified.
+    res_ok = _verify(repo, _claim_doc("outputs/out.csv"))
+    assert res_ok["claims"]["C1"]["status"] == "verified", res_ok["claims"]["C1"]
+
+    # Negative: regular file `outputs/A/extra.txt` must NOT be excluded by `outputs/A/extra.txt/**`.
+    (repo / "outputs/A/extra.txt").write_bytes(b"sneaky\n")
+    res_bad = _verify(repo, _claim_doc("outputs/out.csv"))
+    assert res_bad["claims"]["C1"]["status"] == "contradiction", res_bad["claims"]["C1"]
+
+
+def test_cached_chain_findings_preserve_per_table_hop_and_via(tmp_path: Path) -> None:
+    """R1 P2 #10: With T1 -> P (hop 2) and T2 -> Q -> P (hop 3) in one claim, cached
+    sub-findings of P must materialize with hop 2 for T1 and hop 3 (with Q's via) for T2."""
+    repo = _init_min_repo(tmp_path)
+    (repo / "data").mkdir(parents=True)
+    raw_bytes = b"raw\n1\n"
+    sp_bytes = b"# P\n"
+    sq_bytes = b"# Q\n"
+    st1_bytes = b"# T1\n"
+    st2_bytes = b"# T2\n"
+    p_out = b"p\n1\n"
+    q_out = b"q\n1\n"
+    t1_out = b"t1\n1\n"
+    t2_out = b"t2\n1\n"
+    for rel, content in [
+        ("data/raw.csv", raw_bytes),
+        ("scripts/p.py", sp_bytes),
+        ("scripts/q.py", sq_bytes),
+        ("scripts/t1.py", st1_bytes),
+        ("scripts/t2.py", st2_bytes),
+        ("outputs/p.csv", p_out),
+        ("outputs/q.csv", q_out),
+        ("outputs/t1.csv", t1_out),
+        ("outputs/t2.csv", t2_out),
+    ]:
+        (repo / rel).write_bytes(content)
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={
+            "P": {"cmd": "python3 scripts/p.py", "deps": ["scripts/p.py", "data/raw.csv"], "outs": ["outputs/p.csv"]},
+            "Q": {"cmd": "python3 scripts/q.py", "deps": ["scripts/q.py", "outputs/p.csv"], "outs": ["outputs/q.csv"]},
+            "T1": {"cmd": "python3 scripts/t1.py", "deps": ["scripts/t1.py", "outputs/p.csv"], "outs": ["outputs/t1.csv"]},
+            "T2": {"cmd": "python3 scripts/t2.py", "deps": ["scripts/t2.py", "outputs/q.csv"], "outs": ["outputs/t2.csv"]},
+        },
+        stages_lock={
+            "P": {
+                "cmd": "python3 scripts/p.py",
+                "deps": [_dvc_lock_file_entry("scripts/p.py", sp_bytes), _dvc_lock_file_entry("data/raw.csv", raw_bytes)],
+                "outs": [_dvc_lock_file_entry("outputs/p.csv", p_out)],
+            },
+            "Q": {
+                "cmd": "python3 scripts/q.py",
+                "deps": [_dvc_lock_file_entry("scripts/q.py", sq_bytes), _dvc_lock_file_entry("outputs/p.csv", p_out)],
+                "outs": [_dvc_lock_file_entry("outputs/q.csv", q_out)],
+            },
+            "T1": {
+                "cmd": "python3 scripts/t1.py",
+                "deps": [_dvc_lock_file_entry("scripts/t1.py", st1_bytes), _dvc_lock_file_entry("outputs/p.csv", p_out)],
+                "outs": [_dvc_lock_file_entry("outputs/t1.csv", t1_out)],
+            },
+            "T2": {
+                "cmd": "python3 scripts/t2.py",
+                "deps": [_dvc_lock_file_entry("scripts/t2.py", st2_bytes), _dvc_lock_file_entry("outputs/q.csv", q_out)],
+                "outs": [_dvc_lock_file_entry("outputs/t2.csv", t2_out)],
+            },
+        },
+    )
+    _export_dvc(repo)
+    # Drift P's raw input after export.
+    (repo / "data/raw.csv").write_bytes(b"raw\n999\n")
+
+    res_both = _verify(repo, _claim_doc(["outputs/t1.csv", "outputs/t2.csv"], script="scripts/t1.py"))
+    res_t2_only = _verify(repo, _claim_doc(["outputs/t2.csv"], script="scripts/t2.py"))
+    assert res_both["claims"]["C1"]["status"] == "contradiction"
+    assert res_t2_only["claims"]["C1"]["status"] == "contradiction"
+
+    t1_contras = [c for c in res_both["claims"]["C1"]["contradictions"] if c.get("target") == "outputs/t1.csv"]
+    t2_contras = [c for c in res_both["claims"]["C1"]["contradictions"] if c.get("target") == "outputs/t2.csv"]
+    t2_solo = [c for c in res_t2_only["claims"]["C1"]["contradictions"] if c.get("target") == "outputs/t2.csv"]
+    assert t1_contras and t2_contras and t2_solo
+    assert "[hop 2 via" in t1_contras[0]["message"], t1_contras
+    assert "[hop 3 via" in t2_contras[0]["message"], t2_contras
+    assert t2_contras[0]["message"] == t2_solo[0]["message"]
+
+
+def test_many_single_member_handoffs_from_dir_parse_manifest_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1 P2 #11: Consuming 200 individual member files from one upstream `.dir` output
+    must parse/verify the manifest O(1) times rather than O(N^2)."""
+    repo = _init_min_repo(tmp_path)
+    (repo / "outputs/bigdir").mkdir(parents=True)
+    s1_bytes = b"# produce bigdir\n"
+    s2_bytes = b"# consume 200 members\n"
+    final_bytes = b"done\n1\n"
+    (repo / "scripts/s1.py").write_bytes(s1_bytes)
+    (repo / "scripts/s2.py").write_bytes(s2_bytes)
+    (repo / "outputs/final.csv").write_bytes(final_bytes)
+
+    n_members = 200
+    dir_entries: list[tuple[str, bytes]] = []
+    c_deps = ["scripts/s2.py"]
+    c_lock_deps = [_dvc_lock_file_entry("scripts/s2.py", s2_bytes)]
+    for idx in range(n_members):
+        rel = f"m_{idx:03d}.csv"
+        data = f"v\n{idx}\n".encode("utf-8")
+        (repo / "outputs/bigdir" / rel).write_bytes(data)
+        dir_entries.append((rel, data))
+        full = f"outputs/bigdir/{rel}"
+        c_deps.append(full)
+        c_lock_deps.append(_dvc_lock_file_entry(full, data))
+
+    _seed_dvc_stage(
+        repo,
+        dvc_yaml_rel="dvc.yaml",
+        stages_yaml={
+            "produce": {"cmd": "python3 scripts/s1.py", "deps": ["scripts/s1.py"], "outs": ["outputs/bigdir"]},
+            "consume": {"cmd": "python3 scripts/s2.py", "deps": c_deps, "outs": ["outputs/final.csv"]},
+        },
+        stages_lock={
+            "produce": {
+                "cmd": "python3 scripts/s1.py",
+                "deps": [_dvc_lock_file_entry("scripts/s1.py", s1_bytes)],
+                "outs": [_dvc_lock_dir_entry("outputs/bigdir", dir_entries)],
+            },
+            "consume": {
+                "cmd": "python3 scripts/s2.py",
+                "deps": c_lock_deps,
+                "outs": [_dvc_lock_file_entry("outputs/final.csv", final_bytes)],
+            },
+        },
+    )
+    _export_dvc(repo)
+
+    real_parse = cpv._parse_verified_dvc_dir_manifest
+    parse_calls = 0
+
+    def _counting_parse(inp: dict[str, Any]):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(inp)
+
+    monkeypatch.setattr(cpv, "_parse_verified_dvc_dir_manifest", _counting_parse)
+    res = _verify(repo, _claim_doc("outputs/final.csv", script="scripts/s2.py"))
+    assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
+    assert parse_calls <= 3, f"expected O(1) manifest parses, got {parse_calls}"

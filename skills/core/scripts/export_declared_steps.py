@@ -766,8 +766,110 @@ def _parse_dvcignore_text(
                 if s == "**" and norm_segs and norm_segs[-1] == "**":
                     continue
                 norm_segs.append(s)
+            # In gitwildmatch/gitignore, a trailing `/**` (e.g. `foo/bar/**`)
+            # matches everything *inside* `foo/bar` (at least one child segment),
+            # never `foo/bar` itself (especially not a regular file `foo/bar`).
+            if len(norm_segs) >= 2 and norm_segs[-1] == "**":
+                norm_segs[-1] = "*"
+                norm_segs.append("**")
         rules.append((base_rel, tuple(norm_segs), dir_only))
     return rules, None
+
+
+def _read_regular_bounded_with_identity(
+    path: Path, max_bytes: int
+) -> tuple[bytes, tuple[int, int, int, int, int], str] | None:
+    """Atomically read a non-symlink regular file up to ``max_bytes`` with stable identity + SHA-256."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        on_path = os.lstat(path)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    ident = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    after_ident = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    path_ident = (
+        on_path.st_dev,
+        on_path.st_ino,
+        on_path.st_size,
+        on_path.st_mtime_ns,
+        on_path.st_ctime_ns,
+    )
+    if not stat.S_ISREG(on_path.st_mode) or ident != after_ident or ident != path_ident:
+        return None
+    raw = b"".join(chunks)
+    return raw, ident, hashlib.sha256(raw).hexdigest()
+
+
+def load_dvcignore_for_dir_with_probes(
+    root: Path, dir_rel: str
+) -> tuple[
+    DvcIgnoreSpec | None,
+    str | None,
+    list[tuple[str, str, tuple[int, int, int, int, int] | None, str | None]],
+]:
+    """Load ancestor `.dvcignore` files strictly above ``dir_rel`` and return snapshot probes.
+
+    Each probe is ``(ign_rel, "absent", None, None)`` or
+    ``(ign_rel, "regular", ident_tuple, sha256_hex)`` so callers with a
+    ``SnapshotRegistry`` can bind every consulted `.dvcignore` (present or
+    absent) to the claim's snapshot consistency check.
+    """
+    parts = [p for p in dir_rel.split("/") if p]
+    ancestors = [""] + ["/".join(parts[:i]) for i in range(1, len(parts))]
+    all_rules: list[tuple[str, tuple[str, ...], bool]] = []
+    probes: list[tuple[str, str, tuple[int, int, int, int, int] | None, str | None]] = []
+    for base_rel in ancestors:
+        ign_rel = f"{base_rel}/.dvcignore" if base_rel else ".dvcignore"
+        if _linked(root, ign_rel):
+            return None, "dvcignore-linked", probes
+        ign_path = root / ign_rel
+        try:
+            st = os.lstat(ign_path)
+        except FileNotFoundError:
+            probes.append((ign_rel, "absent", None, None))
+            continue
+        except OSError:
+            return None, "dvcignore-unreadable", probes
+        if stat.S_ISLNK(st.st_mode):
+            return None, "dvcignore-linked", probes
+        if not stat.S_ISREG(st.st_mode):
+            return None, "dvcignore-unreadable", probes
+        read_res = _read_regular_bounded_with_identity(ign_path, _MAX_DVCIGNORE_BYTES)
+        if read_res is None:
+            return None, "dvcignore-unreadable", probes
+        raw, ident, sha_hex = read_res
+        probes.append((ign_rel, "regular", ident, sha_hex))
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "dvcignore-invalid", probes
+        parsed, err = _parse_dvcignore_text(
+            text, base_rel, remaining_budget=_MAX_DVCIGNORE_RULES - len(all_rules)
+        )
+        if err is not None or parsed is None:
+            return None, err or "dvcignore-unsupported", probes
+        all_rules.extend(parsed)
+    return (DvcIgnoreSpec(tuple(all_rules)) if all_rules else _EMPTY_DVCIGNORE), None, probes
 
 
 def load_dvcignore_for_dir(
@@ -779,38 +881,8 @@ def load_dvcignore_for_dir(
     `.dvcignore` exists), or ``(None, err_reason)`` fail-closed on symlinks,
     irregular/unreadable/oversized files, or unsupported patterns.
     """
-    parts = [p for p in dir_rel.split("/") if p]
-    ancestors = [""] + ["/".join(parts[:i]) for i in range(1, len(parts))]
-    all_rules: list[tuple[str, tuple[str, ...], bool]] = []
-    for base_rel in ancestors:
-        ign_rel = f"{base_rel}/.dvcignore" if base_rel else ".dvcignore"
-        if _linked(root, ign_rel):
-            return None, "dvcignore-linked"
-        ign_path = root / ign_rel
-        try:
-            st = os.lstat(ign_path)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return None, "dvcignore-unreadable"
-        if stat.S_ISLNK(st.st_mode):
-            return None, "dvcignore-linked"
-        if not stat.S_ISREG(st.st_mode):
-            return None, "dvcignore-unreadable"
-        raw = _read_regular_bounded(ign_path, _MAX_DVCIGNORE_BYTES)
-        if raw is None:
-            return None, "dvcignore-unreadable"
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None, "dvcignore-invalid"
-        parsed, err = _parse_dvcignore_text(
-            text, base_rel, remaining_budget=_MAX_DVCIGNORE_RULES - len(all_rules)
-        )
-        if err is not None or parsed is None:
-            return None, err or "dvcignore-unsupported"
-        all_rules.extend(parsed)
-    return (DvcIgnoreSpec(tuple(all_rules)) if all_rules else _EMPTY_DVCIGNORE), None
+    spec, err, _probes = load_dvcignore_for_dir_with_probes(root, dir_rel)
+    return spec, err
 
 
 def _verify_live_dvc_dir_members(

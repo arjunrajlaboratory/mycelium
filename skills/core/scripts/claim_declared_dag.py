@@ -670,6 +670,51 @@ class DeclaredStepGraph:
         return out
 
 
+def _dir_members_match_digest(rec: dict[str, Any], norm_dir: str) -> bool:
+    """Return True iff ``rec`` is a valid `hash_status=='directory'` DVC record
+    whose exported ``members`` list cryptographically matches its `.dir` MD5."""
+    if rec.get("hash_status") != "directory" or isinstance(rec.get("recorded"), dict):
+        return False
+    if "tool_hash_comparable" in rec:
+        dir_comp = rec["tool_hash_comparable"]
+        if type(dir_comp) is not bool or dir_comp is False:
+            return False
+    members = rec.get("members")
+    if not isinstance(members, list) or len(members) > eds._MAX_DIR_MEMBERS:
+        return False
+    th = rec.get("tool_hash")
+    if not isinstance(th, dict) or len(th) != 1 or not isinstance(th.get("md5"), str):
+        return False
+    md5_val = th["md5"]
+    if not md5_val.endswith(".dir") or not eds._valid_tool_digest("md5", md5_val, allow_dir=True):
+        return False
+    dir_prefix = norm_dir + "/"
+    seen_subs: set[str] = set()
+    entries: list[dict[str, str]] = []
+    for m in members:
+        if not isinstance(m, dict):
+            return False
+        if "tool_hash_comparable" in m:
+            m_comp = m["tool_hash_comparable"]
+            if type(m_comp) is not bool or m_comp is False:
+                return False
+        m_path = _normalize_repo_rel_posix(m.get("path"))
+        if m_path is None or not m_path.startswith(dir_prefix):
+            return False
+        sub_rel = m_path[len(dir_prefix):]
+        if eds._safe_member_relpath(sub_rel) != sub_rel or sub_rel in seen_subs:
+            return False
+        m_th = m.get("tool_hash")
+        if not isinstance(m_th, dict) or len(m_th) != 1 or not isinstance(m_th.get("md5"), str):
+            return False
+        m_md5 = m_th["md5"]
+        if not eds._valid_tool_digest("md5", m_md5, allow_dir=False):
+            return False
+        seen_subs.add(sub_rel)
+        entries.append({"md5": m_md5.lower(), "relpath": sub_rel})
+    return eds._dvc_dir_digest_matches(entries, md5_val[:-4].lower())
+
+
 def build_declared_step_graph(
     declared_steps_meta: dict[str, dict[str, Any]],
     repo_root: Path,
@@ -778,11 +823,12 @@ def build_declared_step_graph(
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
                 if _is_dir_record(rec):
-                    members = rec.get("members") if not isinstance(rec.get("recorded"), dict) else None
-                    if isinstance(members, list):
-                        # Verified directory membership: register the directory itself and ONLY
-                        # its exact verified members (not broad prefix containment), so stray files
-                        # inside the directory are never falsely credited as declared outputs.
+                    if norm_p is not None and _dir_members_match_digest(rec, norm_p):
+                        # Cryptographically verified directory membership: register the
+                        # directory itself and ONLY its exact verified members (not broad
+                        # prefix containment), so stray files inside the directory are never
+                        # falsely credited as declared outputs.
+                        members = rec["members"]
                         _add_unique(producers_by_output, canon_p, event_id)
                         dir_prefix = canon_p + "/"
                         for member in members:
@@ -799,6 +845,9 @@ def build_declared_step_graph(
                             canonical_to_display.setdefault(m_canon_p, m_norm_p or m_canon_p)
                             _add_unique(producers_by_output, m_canon_p, event_id)
                     else:
+                        # Unverified, missing, empty-vs-nonempty, or malformed `members`:
+                        # keep prefix producer edge so the verifier always inspects and
+                        # rejects inconsistent directory manifests rather than dropping edges.
                         _add_unique(dir_producers_by_prefix, canon_p, event_id)
                 else:
                     _add_unique(producers_by_output, canon_p, event_id)
