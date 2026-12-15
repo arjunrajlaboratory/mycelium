@@ -274,8 +274,8 @@ def compute_claim_hash(
             up: up_ev.get(up) for up in sorted(set(claim.depends_on_claims))
         },
     }
-    # Omit `"checks"`, `"check_configs"`, and `"value_files"` when empty so existing
-    # ledgers without them keep byte-identical evidence_hash and cleared_hash values.
+    # Omit `"checks"`, `"check_configs"`, `"value_files"`, and `"access_checks"` when empty so
+    # existing ledgers without them keep byte-identical evidence_hash and cleared_hash values.
     if check_hashes:
         evidence_payload["checks"] = check_hashes
         check_cfg_hashes = (
@@ -287,6 +287,8 @@ def compute_claim_hash(
             evidence_payload["check_configs"] = check_cfg_hashes
     if value_file_hashes:
         evidence_payload["value_files"] = value_file_hashes
+    if claim.access_checks:
+        evidence_payload["access_checks"] = claim.access_checks
     evidence_hash = _sha256_text(_canonical_json(evidence_payload))
     if non_prose_hashes_out is not None:
         up_np = upstream_non_prose_hashes if upstream_non_prose_hashes is not None else {}

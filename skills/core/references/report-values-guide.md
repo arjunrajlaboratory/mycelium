@@ -247,7 +247,7 @@ record_ids("test_cells", test.obs_names, axis="row", role="used", ordered=False)
 - `ids` is a collection. A bare string (or bytes) is refused, since it would be read one character at a time; to record one id, pass `["cell_1"]`.
 - Ids must be non-empty strings. Convert numbers deliberately (`str(x)`, or in R `format(x, scientific = FALSE)`), because R and Python print numbers differently and the fingerprints would not match.
 
-Only a count, a distinct count, and a fingerprint of the id set are stored, never the ids. The fingerprint is the sha256 of the sorted distinct ids, so order does not matter; with `ordered=True`, an order fingerprint is kept too. Records go to `analysis/<name>/outputs/access.json`, one per name, and re-recording a name replaces it. The file carries the format marker `"schema": "mycelium.access.v1"`. If an `access.json` already exists without that marker, or with top-level keys other than `schema`, `namespace` and `records` (a QC audit file of your own, for example), `record_ids` refuses to touch it. It writes nothing, and the command line and the R helper fail too. Move the file aside or rename it. (`numbers.json` has no marker and is updated as before, so fragments from 0.9.7 keep working.)
+Only a count, a distinct count, and a fingerprint of the id set are stored, never the ids. The fingerprint is the sha256 of the sorted distinct ids, so order does not matter; with `ordered=True`, an order fingerprint is kept too. Records go to `analysis/<name>/outputs/access.json`, one per name, and re-recording a name replaces it. The file carries the format marker `"schema": "mycelium.access.v1"`. If an `access.json` already exists without that marker, or with top-level keys other than `schema`, `namespace`, `records`, and `disjoint` (a QC audit file of your own, for example), `record_ids` and `record_disjoint` refuse to touch it. They write nothing, and the command line and the R helper fail too. Move the file aside or rename it. (`numbers.json` has no marker and is updated as before, so fragments from 0.9.7 keep working.)
 
 With these records, a reader such as Warrant can catch:
 
@@ -264,7 +264,15 @@ ACCESS NOTE: 1 script(s) this session wrote a table and recorded no row or featu
 
 A record covers the script's last run when its process started inside that run's window: after the previous call ended (or the session started) and before the run ended. A run whose call overlapped another is never named. The note is advice: it never appears in a block, never blocks Stop, and names a script at a given content only once. A script that only summarizes, plots or exports needs no record.
 
-Fingerprints show only whether two sets are *equal*. A train set `{a, b}` and test set `{b, c}` give different fingerprints, exactly as two disjoint sets do. Overlap detection needs a separate check that sees the ids, inside the analysis.
+Fingerprints alone show only whether two sets are *equal*. A train set `{a, b}` and test set `{b, c}` give different fingerprints, exactly as two disjoint sets do. To certify disjointness without writing raw ids to disk, call `record_disjoint` at split time:
+
+```python
+from register_value import record_disjoint
+
+record_disjoint("train_cells", train.obs_names, "test_cells", test.obs_names, axis="row")
+```
+
+`record_disjoint` computes NFC-normalized id-set digests and the exact `overlap_count` in-process, writing only counts and digests under the optional `"disjoint"` list of `analysis/<name>/outputs/access.json`. Re-recording the same unordered pair replaces the prior attestation. Claims in `.living/claims.json` can verify these records and attestations mechanically via `access_checks` (see `skills/core/references/claim-ledger.md`).
 
 Record at filter, subset and split steps. Mycelium recommends it but does not require it.
 
@@ -273,6 +281,7 @@ Record at filter, subset and split steps. Mycelium recommends it but does not re
 ```r
 source("analysis/_lib/record_access.R")
 record_ids("cells_after_qc", colnames(sce), axis = "row", role = "used")
+record_disjoint("train_cells", train_ids, "test_cells", test_ids, axis = "row")
 ```
 
 It calls the Python helper's command line, so R and Python write identical records. The command line takes `--run-pid` and `--run-started-at` together, or neither; one without the other exits 2. It looks for the helper through `MYCELIUM_REGISTER_VALUE`, then `analysis/_lib/register_value.py`, then the plugin root. It uses Python from `MYCELIUM_PYTHON`, default `python3`.

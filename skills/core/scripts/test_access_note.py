@@ -98,6 +98,29 @@ def test_matching_access_record_suppresses_the_note(tmp_path, repo):
     assert _note(repo, _manifest(tmp_path, [_action(repo)])) == ""
 
 
+def test_matching_disjoint_attestation_suppresses_the_note(tmp_path, repo):
+    path = repo / "analysis" / "qc" / "outputs" / "access.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "schema": "mycelium.access.v1",
+        "namespace": "qc",
+        "records": [],
+        "disjoint": [{
+            "left": "train",
+            "right": "test",
+            "axis": "row",
+            "left_distinct": 2,
+            "right_distinct": 2,
+            "left_id_set_sha256": "0" * 64,
+            "right_id_set_sha256": "1" * 64,
+            "overlap_count": 0,
+            "computed_at": "scripts/filter.py:L15",
+            "run": {"pid": 4242, "process_started_at": "2026-11-23T12:00:05Z"},
+        }],
+    }))
+    assert _note(repo, _manifest(tmp_path, [_action(repo)])) == ""
+
+
 def test_r_record_without_a_line_number_joins_too(tmp_path, repo):
     _access(repo, [_record(computed_at="scripts/filter.py")])
     assert _note(repo, _manifest(tmp_path, [_action(repo)])) == ""

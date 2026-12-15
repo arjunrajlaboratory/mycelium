@@ -55,6 +55,7 @@ if str(HERE) not in sys.path:
 
 import check_md_report as cmr  # noqa: E402
 import check_report_values as crv  # noqa: E402
+import claim_access_binding as cab  # noqa: E402
 import claim_declared_dag  # noqa: E402
 import export_declared_steps as eds  # noqa: E402
 import io_observer  # noqa: E402
@@ -8939,10 +8940,22 @@ def discover_claim_value_files(
                 ):
                     discovered.add(cand)
 
+    base_value_files = set(discovered)
     for md_vf in _discover_markdown_value_files_for_claim(
         claim, ledger, root, already_discovered=discovered
     ):
         discovered.add(md_vf)
+
+    for acc_vf in cab.discover_access_check_files_for_claim(
+        claim,
+        ledger,
+        root,
+        base_value_files=base_value_files,
+        already_discovered=discovered,
+        open_contained_regular_fd_fn=_open_contained_regular_fd,
+        discover_value_file_candidates_fn=_discover_value_file_candidates,
+    ):
+        discovered.add(acc_vf)
 
     return sorted(discovered)
 
@@ -9372,6 +9385,7 @@ def _verify_markdown_bindings(
     snapshot_registry: Any | None = None,
     root_dev_ino: tuple[int, int] | None = None,
     md_params_cache: dict[str, tuple[Any, str | None, str | None]] | None = None,
+    crv_findings_by_file: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify inline ``<!-- val:/spec:/param: -->`` markers in a claim's anchored Markdown report.
 
@@ -9619,11 +9633,14 @@ def _verify_markdown_bindings(
             continue
         entries = raw_entries_by_file.get(vrel, [])
         if 0 <= entry_idx < len(entries):
+            checked_value_entries_by_file.setdefault(vrel, set()).add(entry_idx)
             to_check_by_file.setdefault(vrel, []).append(entries[entry_idx])
     for vrel, to_check in to_check_by_file.items():
         src_findings = crv.check_numbers(
             to_check, repo_root, explain=False, snapshot_registry=snapshot_registry
         )
+        if crv_findings_by_file is not None:
+            crv_findings_by_file.setdefault(vrel, []).extend(src_findings)
         c_src, u_src = _map_crv_findings(src_findings, value_file_label=vrel)
         contradictions.extend(c_src)
         unverified.extend(u_src)
@@ -9768,7 +9785,8 @@ def verify_ledger_provenance(
             ".md",
             ".markdown",
         )
-        if not raw_tables and not explicit_vfs and not has_md_report:
+        has_access_checks = bool(getattr(claim, "access_checks", ()))
+        if not raw_tables and not explicit_vfs and not has_md_report and not has_access_checks:
             claims_out[cid] = {
                 "claim_id": cid,
                 "mode": eff_mode,
@@ -9776,6 +9794,7 @@ def verify_ledger_provenance(
                 "tables": [],
                 "value_bindings": [],
                 "markdown_bindings": [],
+                "access_bindings": [],
                 "value_file_hashes": {},
                 "contradictions": [],
                 "unverified": [],
@@ -9861,6 +9880,14 @@ def verify_ledger_provenance(
             for b in value_bindings
             if isinstance(b, dict) and isinstance(b.get("path"), str)
         }
+        verified_vfiles_hashed = {p for p in verified_vfiles if p in value_file_hashes}
+
+        prior_crv_findings_by_file: dict[str, list[dict[str, Any]]] = {}
+        for vb in value_bindings:
+            if isinstance(vb, dict) and isinstance(vb.get("path"), str):
+                vfs = vb.get("findings")
+                if isinstance(vfs, list) and vfs:
+                    prior_crv_findings_by_file.setdefault(vb["path"], []).extend(vfs)
 
         md_params_cache: dict[str, tuple[Any, str | None, str | None]] = {}
         markdown_bindings, md_hashes, m_contra, m_unv = _verify_markdown_bindings(
@@ -9874,15 +9901,35 @@ def verify_ledger_provenance(
             snapshot_registry=claim_snapshot_registry,
             root_dev_ino=claim_root_dev_ino,
             md_params_cache=md_params_cache,
+            crv_findings_by_file=prior_crv_findings_by_file,
         )
         for hk, hv in md_hashes.items():
             value_file_hashes.setdefault(hk, hv)
         contradictions.extend(m_contra)
         unverified.extend(m_unv)
 
+        access_bindings, acc_hashes, a_contra, a_unv = cab.verify_access_bindings(
+            claim,
+            ledger,
+            explicit_value_files=explicit_vfs,
+            verified_value_files=verified_vfiles_hashed,
+            checked_value_entries_by_file=checked_idxs_by_file,
+            failed_explicit_value_files=failed_explicit_vfs,
+            repo_root=root,
+            discover_value_file_candidates_fn=_discover_value_file_candidates,
+            map_crv_findings_fn=_map_crv_findings,
+            prior_crv_findings_by_file=prior_crv_findings_by_file,
+            snapshot_registry=claim_snapshot_registry,
+            root_dev_ino=claim_root_dev_ino,
+        )
+        for hk, hv in acc_hashes.items():
+            value_file_hashes.setdefault(hk, hv)
+        contradictions.extend(a_contra)
+        unverified.extend(a_unv)
+
         # Final cross-binding consistency re-check across all source files touched
-        # during this claim's table verification, value bindings, and Markdown checks
-        # (catches mid-verdict swaps including atomic os.replace across case/Unicode aliases).
+        # during this claim's table verification, value bindings, Markdown checks, and
+        # access checks (catches mid-verdict swaps including atomic os.replace).
         for changed_rel in claim_snapshot_registry.changed_observed_paths(root):
             already_flagged = any(
                 c.get("source_path") == changed_rel or c.get("target") == changed_rel
@@ -9899,9 +9946,16 @@ def verify_ledger_provenance(
                     )
                 )
 
-        # If a claim had no tables, no explicit value_files, and no Markdown markers (nor
-        # Markdown report issues), treat it as `not_applicable` for backward compatibility.
-        if not raw_tables and not explicit_vfs and not markdown_bindings and not contradictions and not unverified:
+        # If a claim had no tables, no explicit value_files, no Markdown markers (nor
+        # Markdown report issues), and no access_checks, treat it as `not_applicable`.
+        if (
+            not raw_tables
+            and not explicit_vfs
+            and not markdown_bindings
+            and not access_bindings
+            and not contradictions
+            and not unverified
+        ):
             claims_out[cid] = {
                 "claim_id": cid,
                 "mode": eff_mode,
@@ -9909,6 +9963,7 @@ def verify_ledger_provenance(
                 "tables": [],
                 "value_bindings": [],
                 "markdown_bindings": [],
+                "access_bindings": [],
                 "value_file_hashes": {},
                 "contradictions": [],
                 "unverified": [],
@@ -9945,6 +10000,7 @@ def verify_ledger_provenance(
             "tables": table_records,
             "value_bindings": value_bindings,
             "markdown_bindings": markdown_bindings,
+            "access_bindings": access_bindings,
             "value_file_hashes": dict(sorted(value_file_hashes.items())),
             "contradictions": contradictions,
             "unverified": unverified,
@@ -10004,15 +10060,17 @@ def format_provenance_report(result: dict[str, Any]) -> str:
         tables = c.get("tables") or []
         vbinds = c.get("value_bindings") or []
         mbinds = c.get("markdown_bindings") or []
+        abinds = c.get("access_bindings") or []
 
         if status == "not_applicable":
             lines.append(f"  [{tag}] {cid} (mode: {mode}) — no declared tables or value files")
             continue
         if status == "verified":
             md_note = f", {len(mbinds)} markdown binding(s) checked" if mbinds else ""
+            acc_note = f", {len(abinds)} access check(s) verified" if abinds else ""
             lines.append(
                 f"  [{tag}] {cid} (mode: {mode}) — "
-                f"{len(tables)} table(s) verified, {len(vbinds)} value binding(s) checked{md_note}"
+                f"{len(tables)} table(s) verified, {len(vbinds)} value binding(s) checked{md_note}{acc_note}"
             )
             continue
 

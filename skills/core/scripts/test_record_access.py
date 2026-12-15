@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -547,3 +548,308 @@ def test_file_planted_during_creation_is_refused(monkeypatch, analysis: Path) ->
     _race(monkeypatch, lambda path, real_mkdir: path.write_text("x"))
     with pytest.raises(rv.ValueRegistrationError, match="not a directory"):
         rv._outputs_file(analysis, "numbers.json")
+
+
+# -- record_disjoint (Python API, CLI, and R twin) ---------------------------
+
+
+def test_record_disjoint_writes_only_digests_and_overlap_count(project: Path) -> None:
+    script = project / "analysis" / "qc" / "scripts" / "split.py"
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {str(HERE)!r})\n"
+        "from register_value import record_ids, record_disjoint\n"
+        "train = ['AAAC-1', 'AAAG-1', 'cafe\\u0301']\n"
+        "test = ['AACT-1', 'caf\\u00e9']\n"
+        "record_ids('train_cells', train, axis='row', role='used')\n"
+        "record_ids('test_cells', test, axis='row', role='used')\n"
+        "record_disjoint('train_cells', train, 'test_cells', test, axis='row')\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                            cwd=project / "analysis" / "qc")
+    assert result.returncode == 0, result.stderr
+    doc = access(project)
+    assert "AAAC-1" not in json.dumps(doc)
+    assert "AACT-1" not in json.dumps(doc)
+    assert len(doc["records"]) == 2
+    (att,) = doc["disjoint"]
+    assert att["left"] == "train_cells" and att["right"] == "test_cells"
+    assert att["axis"] == "row"
+    assert att["left_distinct"] == 3 and att["right_distinct"] == 2
+    # NFC normalization catches that 'cafe\u0301' == 'caf\u00e9'!
+    assert att["overlap_count"] == 1
+    assert att["left_id_set_sha256"] == rv.id_set_fingerprint(["AAAC-1", "AAAG-1", "caf\u00e9"])[0]
+    assert att["right_id_set_sha256"] == rv.id_set_fingerprint(["AACT-1", "caf\u00e9"])[0]
+    assert att["computed_at"].startswith("scripts/split.py:L")
+
+
+def test_record_disjoint_symmetric_upsert_and_record_ids_preservation(project: Path) -> None:
+    script = project / "analysis" / "qc" / "scripts" / "split.py"
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {str(HERE)!r})\n"
+        "from register_value import record_ids, record_disjoint\n"
+        "record_ids('train', ['c1', 'c2'], axis='row', role='used')\n"
+        "record_disjoint('train', ['c1', 'c2'], 'test', ['c2', 'c3'], axis='row')\n"
+        "# Re-recording reversed pair replaces the prior attestation\n"
+        "record_disjoint('test', ['c3', 'c4'], 'train', ['c1', 'c2'], axis='row')\n"
+        "# Subsequent record_ids must preserve existing disjoint attestations\n"
+        "record_ids('test', ['c3', 'c4'], axis='row', role='used')\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                            cwd=project / "analysis" / "qc")
+    assert result.returncode == 0, result.stderr
+    doc = access(project)
+    assert [r["name"] for r in doc["records"]] == ["test", "train"]
+    (att,) = doc["disjoint"]
+    assert att["left"] == "test" and att["right"] == "train"
+    assert att["overlap_count"] == 0
+
+
+def test_record_ids_alone_omits_disjoint_key_for_byte_compatibility(project: Path) -> None:
+    result = run_py(project, "record_ids('cells', ['c1'], axis='row', role='used')")
+    assert result.returncode == 0, result.stderr
+    assert "disjoint" not in access(project)
+
+
+def test_record_disjoint_refuses_identical_names_and_foreign_access_json(project: Path) -> None:
+    script = project / "analysis" / "qc" / "scripts" / "bad.py"
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {str(HERE)!r})\n"
+        "from register_value import record_disjoint, AccessRecordError\n"
+        "try:\n"
+        "    record_disjoint('same', ['c1'], 'same', ['c2'], axis='row')\n"
+        "except AccessRecordError as e:\n"
+        "    print(e); raise SystemExit(3)\n",
+        encoding="utf-8",
+    )
+    bad = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                         cwd=project / "analysis" / "qc")
+    assert bad.returncode == 3 and "distinct" in bad.stdout
+
+    path = project / "analysis" / "qc" / "outputs" / "access.json"
+    path.write_text(json.dumps(USER_AUDIT), encoding="utf-8")
+    before = path.read_bytes()
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {str(HERE)!r})\n"
+        "from register_value import record_disjoint, AccessRecordError\n"
+        "try:\n"
+        "    record_disjoint('a', ['c1'], 'b', ['c2'], axis='row')\n"
+        "except AccessRecordError as e:\n"
+        "    print(e); raise SystemExit(3)\n",
+        encoding="utf-8",
+    )
+    foreign = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                             cwd=project / "analysis" / "qc")
+    assert foreign.returncode == 3 and "refusing to overwrite" in foreign.stdout
+    assert path.read_bytes() == before
+
+
+def test_record_disjoint_cli_subcommand(project: Path, tmp_path: Path) -> None:
+    left_f = tmp_path / "left.txt"
+    right_f = tmp_path / "right.txt"
+    left_f.write_text("c1\nc2\n", encoding="utf-8")
+    right_f.write_text("c3\nc4\n", encoding="utf-8")
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(project / "analysis" / "qc"),
+            "--left-name",
+            "train",
+            "--left-ids-file",
+            str(left_f),
+            "--right-name",
+            "test",
+            "--right-ids-file",
+            str(right_f),
+            "--axis",
+            "row",
+            "--computed-at",
+            "scripts/split.R",
+            "--run-pid",
+            "77",
+            "--run-started-at",
+            "2026-12-14T10:00:00Z",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    (att,) = access(project)["disjoint"]
+    assert att["overlap_count"] == 0
+    assert att["run"] == {"pid": 77, "process_started_at": "2026-12-14T10:00:00Z"}
+
+
+@pytest.mark.skipif(shutil.which("Rscript") is None, reason="R is not installed")
+def test_the_r_record_disjoint_helper_writes_identical_attestation(tmp_path: Path) -> None:
+    project = _r_project(tmp_path)
+    script = project / "analysis" / "qc" / "scripts" / "split.R"
+    script.write_text(
+        f'Sys.setenv(MYCELIUM_PYTHON = "{sys.executable}")\n'
+        'source("../_lib/record_access.R")\n'
+        'record_ids("train_cells", c("AAAC-1", "AAAG-1"), axis = "row", role = "used")\n'
+        'record_ids("test_cells", c("AACT-1", "AATT-1"), axis = "row", role = "used")\n'
+        'record_disjoint("train_cells", c("AAAC-1", "AAAG-1"), "test_cells", c("AACT-1", "AATT-1"), axis = "row")\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["Rscript", "scripts/split.R"],
+        capture_output=True,
+        text=True,
+        cwd=project / "analysis" / "qc",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    doc = json.loads((project / "analysis" / "qc" / "outputs" / "access.json").read_text())
+    assert "AAAC-1" not in json.dumps(doc)
+    (att,) = doc["disjoint"]
+    assert att["left"] == "train_cells" and att["right"] == "test_cells"
+    assert att["overlap_count"] == 0
+    assert att["left_id_set_sha256"] == rv.id_set_fingerprint(["AAAC-1", "AAAG-1"])[0]
+    assert att["right_id_set_sha256"] == rv.id_set_fingerprint(["AACT-1", "AATT-1"])[0]
+    assert att["computed_at"] == "scripts/split.R"
+
+
+def _frame_stream(lines: list[str]) -> bytes:
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    return f"{len(body)}\n".encode("ascii") + body
+
+
+def test_cli_ids_stdin_for_record_ids_and_record_disjoint(project: Path) -> None:
+    root = project / "analysis" / "qc"
+    r1 = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-ids",
+            "--analysis-root",
+            str(root),
+            "--name",
+            "stream_cells",
+            "--axis",
+            "row",
+            "--role",
+            "used",
+            "--ids-stdin",
+        ],
+        input=_frame_stream(["2", "c1", "caf\u00e9"]),
+        capture_output=True,
+    )
+    assert r1.returncode == 0, r1.stderr.decode("utf-8", "replace")
+    r2 = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(root),
+            "--left-name",
+            "stream_cells",
+            "--right-name",
+            "other_cells",
+            "--axis",
+            "row",
+            "--ids-stdin",
+        ],
+        input=_frame_stream(["2", "c1", "caf\u00e9", "0"]),
+        capture_output=True,
+    )
+    assert r2.returncode == 0, r2.stderr.decode("utf-8", "replace")
+    doc = access(project)
+    assert doc["records"][0]["distinct"] == 2
+    assert doc["disjoint"][0]["left_distinct"] == 2
+    assert doc["disjoint"][0]["right_distinct"] == 0
+    assert doc["disjoint"][0]["overlap_count"] == 0
+
+    # Short write truncating the final ID ("abc\n" -> "ab") must fail closed (never record overlap=0!)
+    full_identical = _frame_stream(["1", "abc", "1", "abc"])
+    truncated = full_identical[:-2]  # drops "c\n", leaving same line count with "ab"
+    short_res = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(root),
+            "--left-name",
+            "same_l",
+            "--right-name",
+            "same_r",
+            "--axis",
+            "row",
+            "--ids-stdin",
+        ],
+        input=truncated,
+        capture_output=True,
+    )
+    assert short_res.returncode == 1
+
+    # Undercounted left header where a raw ID lands in right_hdr position must NOT echo raw ID!
+    undercounted = _frame_stream(["1", "ID_ONE", "SECRET_RAW_ID_999", "0"])
+    bad_hdr = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(root),
+            "--left-name",
+            "a",
+            "--right-name",
+            "b",
+            "--axis",
+            "row",
+            "--ids-stdin",
+        ],
+        input=undercounted,
+        capture_output=True,
+    )
+    assert bad_hdr.returncode == 1
+    assert b"SECRET_RAW_ID_999" not in bad_hdr.stderr
+    assert b"SECRET_RAW_ID_999" not in bad_hdr.stdout
+
+
+@pytest.mark.skipif(shutil.which("Rscript") is None, reason="R is not installed")
+def test_r_helper_streams_ids_over_pipe_never_writing_ids_to_temp_files(tmp_path: Path) -> None:
+    project = _r_project(tmp_path)
+    # Replace register_value.py with a spy wrapper that checks TMPDIR contains NO raw IDs
+    # while Python is executing, then delegates to the real register_value.py.
+    real_rv = HERE / "register_value.py"
+    spy_dir = tmp_path / "r_tmpdir"
+    spy_dir.mkdir()
+    spy_rv = project / "analysis" / "_lib" / "register_value.py"
+    spy_rv.write_text(
+        "import os, pathlib, runpy, sys\n"
+        f"tdir = pathlib.Path({str(spy_dir)!r})\n"
+        "for p in tdir.rglob('*'):\n"
+        "    if p.is_file():\n"
+        "        data = p.read_bytes()\n"
+        "        assert b'SECRET_BARCODE_' not in data, f'raw ID leaked to temp file {p}'\n"
+        f"runpy.run_path({str(real_rv)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    script = project / "analysis" / "qc" / "scripts" / "pipe_check.R"
+    script.write_text(
+        f'Sys.setenv(MYCELIUM_PYTHON = "{sys.executable}")\n'
+        'source("../_lib/record_access.R")\n'
+        'record_ids("empty_set", character(0), axis = "row", role = "used")\n'
+        'record_ids("train", c("SECRET_BARCODE_1", "SECRET_BARCODE_2"), axis = "row", role = "used")\n'
+        'record_disjoint("train", c("SECRET_BARCODE_1", "SECRET_BARCODE_2"), '
+        '"test", c("SECRET_BARCODE_3"), axis = "row")\n',
+        encoding="utf-8",
+    )
+    env = dict(os.environ, TMPDIR=str(spy_dir))
+    result = subprocess.run(
+        ["Rscript", "scripts/pipe_check.R"],
+        capture_output=True,
+        text=True,
+        cwd=project / "analysis" / "qc",
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    doc = json.loads((project / "analysis" / "qc" / "outputs" / "access.json").read_text())
+    assert "SECRET_BARCODE_" not in json.dumps(doc)
+    assert doc["disjoint"][0]["overlap_count"] == 0
+    assert any(r["name"] == "empty_set" and r["count"] == 0 for r in doc["records"])

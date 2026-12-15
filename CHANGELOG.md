@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Privacy-preserving split disjointness attestations (`record_disjoint`) and
+  claim-level `access_checks` verification (`register_value.py`,
+  `record_access.R`, `claim_access_binding.py`, `claim_model.py`,
+  `claim_provenance_verifier.py`).** Analysis scripts in Python and R can now
+  call `record_disjoint(left_name, left_ids, right_name, right_ids, axis=...)`
+  to compute NFC-normalized ID-set fingerprints and exact `overlap_count`
+  in-process and store only counts and SHA-256 digests under the optional
+  `"disjoint"` list of `analysis/<ns>/outputs/access.json` (`mycelium.access.v1`,
+  never raw IDs). Claims in `.living/claims.json` may declare opt-in
+  `access_checks` (`same_set`, `same_order`, `count_equals_value`,
+  `disjoint_certified`) verified during `claim_ledger.py verify` and bound into
+  evidence hashes and review snapshots under enforcing provenance modes.
+
 ## [0.12.2] - 2026-12-14
 
 ### Added
