@@ -4218,6 +4218,7 @@ def _dvc_lock_binds_dir_dep(
     yaml_cache: dict[str, tuple[Any, str | None]],
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
     dir_manifest_cache: dict[int, Any] | None = None,
     verify_table_output: bool = True,
 ) -> tuple[bool, str | None]:
@@ -4272,23 +4273,35 @@ def _dvc_lock_binds_dir_dep(
 
     if verify_table_output:
         canon_table = _canonical_repo_rel(norm_table, root_real, dir_cache=dir_cache) or norm_table
-        found_out = False
-        lock_dir_outs: dict[str, dict[str, str]] = {}
-        for item in raw_outs:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                continue
-            rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
-            if rel_p is None or st is not None:
-                continue
-            out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
-            if out_canon == canon_table:
-                found_out = True
-                break
-            out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
-            if out_is_dir and out_comp and out_th is not None:
-                if out_canon in lock_dir_outs and lock_dir_outs[out_canon] != out_th:
-                    return False, "dvc-lock-output-duplicate"
-                lock_dir_outs[out_canon] = out_th
+        outs_idx_key = ("lock_dir_dep_outs_idx", id(lock_stage), base)
+        cached_outs_idx = (
+            stage_binding_cache.get(outs_idx_key) if stage_binding_cache is not None else None
+        )
+        if cached_outs_idx is None:
+            out_canons: set[str] = set()
+            lock_dir_outs_map: dict[str, dict[str, str]] = {}
+            dup_dir_out = False
+            for item in raw_outs:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    continue
+                rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
+                if rel_p is None or st is not None:
+                    continue
+                out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
+                out_canons.add(out_canon)
+                out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
+                if out_is_dir and out_comp and out_th is not None:
+                    if out_canon in lock_dir_outs_map and lock_dir_outs_map[out_canon] != out_th:
+                        dup_dir_out = True
+                        break
+                    lock_dir_outs_map[out_canon] = out_th
+            cached_outs_idx = (out_canons, lock_dir_outs_map, dup_dir_out)
+            if stage_binding_cache is not None:
+                stage_binding_cache[outs_idx_key] = cached_outs_idx
+        out_canons, lock_dir_outs, dup_dir_out = cached_outs_idx
+        found_out = canon_table in out_canons
+        if not found_out and dup_dir_out:
+            return False, "dvc-lock-output-duplicate"
         if not found_out and lock_dir_outs:
             _dir_out, _m_md5, dir_err = _resolve_verified_dvc_dir_output_member(
                 raw_step,
@@ -4307,15 +4320,22 @@ def _dvc_lock_binds_dir_dep(
     elif not raw_outs:
         return False, "dvc-lock-output-missing"
 
-    matched_deps: list[tuple[dict[str, str] | None, bool, bool]] = []
-    for item in raw_deps:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            continue
-        rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
-        if rel_p is None or st is not None:
-            continue
-        if (_canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p) == canon_dep:
-            matched_deps.append(_dvc_lock_item_hash(item))
+    deps_idx_key = ("lock_dir_deps_idx", id(lock_stage), base)
+    deps_idx = stage_binding_cache.get(deps_idx_key) if stage_binding_cache is not None else None
+    if deps_idx is None:
+        deps_idx_map: dict[str, list[tuple[dict[str, str] | None, bool, bool]]] = defaultdict(list)
+        for item in raw_deps:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                continue
+            rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
+            if rel_p is None or st is not None:
+                continue
+            dep_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
+            deps_idx_map[dep_canon].append(_dvc_lock_item_hash(item))
+        deps_idx = dict(deps_idx_map)
+        if stage_binding_cache is not None:
+            stage_binding_cache[deps_idx_key] = deps_idx
+    matched_deps = deps_idx.get(canon_dep, ())
     if len(matched_deps) != 1:
         return False, "dvc-lock-dep-unmatched"
     lock_th, lock_comp, lock_is_dir = matched_deps[0]
@@ -5064,6 +5084,7 @@ def _check_declared_step_inputs(
                     repo_root,
                     yaml_cache,
                     dir_cache=dir_cache,
+                    stage_binding_cache=stage_binding_cache,
                     dir_manifest_cache=dir_manifest_cache,
                     verify_table_output=verify_table_output,
                 )
@@ -5720,6 +5741,7 @@ def _dvc_lock_binds_output_record(
     yaml_cache: dict[str, tuple[Any, str | None]],
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
     allow_dir: bool = False,
 ) -> bool:
     """Return True iff live ``dvc.lock`` still binds ``raw_step``'s ``canon_out`` to ``out_rec``'s tool_hash."""
@@ -5753,22 +5775,32 @@ def _dvc_lock_binds_output_record(
     raw_outs = lock_stage.get("outs")
     if not isinstance(raw_outs, list):
         return False
-    for item in raw_outs:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            continue
-        rel_p, st = eds._repo_path(repo_root, base, item["path"])
-        if rel_p is None or st is not None:
-            continue
-        if (_canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p) != canon_out:
-            continue
-        th, comparable, is_dir = eds._lock_hash(item)
-        return (
-            (is_dir if allow_dir else not is_dir)
-            and comparable
-            and th is not None
-            and _normalize_tool_hash(th, allow_dir=allow_dir) == exp_th
-        )
-    return False
+    outs_idx_key = ("lock_bind_outs_idx", id(lock_stage), base)
+    outs_idx = stage_binding_cache.get(outs_idx_key) if stage_binding_cache is not None else None
+    if outs_idx is None:
+        outs_map: dict[str, tuple[dict[str, str] | None, bool, bool]] = {}
+        for item in raw_outs:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                continue
+            rel_p, st = eds._repo_path(repo_root, base, item["path"])
+            if rel_p is None or st is not None:
+                continue
+            out_c = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
+            if out_c not in outs_map:
+                outs_map[out_c] = eds._lock_hash(item)
+        outs_idx = outs_map
+        if stage_binding_cache is not None:
+            stage_binding_cache[outs_idx_key] = outs_idx
+    entry = outs_idx.get(canon_out)
+    if entry is None:
+        return False
+    th, comparable, is_dir = entry
+    return (
+        (is_dir if allow_dir else not is_dir)
+        and comparable
+        and th is not None
+        and _normalize_tool_hash(th, allow_dir=allow_dir) == exp_th
+    )
 
 
 def _annotate_declared_chain_item(
@@ -6027,6 +6059,7 @@ def _check_declared_step_chain(
                             repo_root,
                             yaml_cache,
                             dir_cache=dir_cache,
+                            stage_binding_cache=stage_binding_cache,
                             dir_manifest_cache=dir_manifest_cache,
                             verify_table_output=(hop == 2),
                         )
@@ -6424,6 +6457,7 @@ def _check_declared_step_chain(
                             repo_root,
                             yaml_cache,
                             dir_cache=dir_cache,
+                            stage_binding_cache=stage_binding_cache,
                             allow_dir=True,
                         ):
                             up_drifted.append({
@@ -6473,6 +6507,7 @@ def _check_declared_step_chain(
                                     repo_root,
                                     yaml_cache,
                                     dir_cache=dir_cache,
+                                    stage_binding_cache=stage_binding_cache,
                                     allow_dir=True,
                                 ):
                                     up_drifted.append({
@@ -6542,6 +6577,7 @@ def _check_declared_step_chain(
                                 repo_root,
                                 yaml_cache,
                                 dir_cache=dir_cache,
+                                stage_binding_cache=stage_binding_cache,
                                 allow_dir=True,
                             ):
                                 up_drifted.append({
@@ -6623,6 +6659,7 @@ def _check_declared_step_chain(
                                             repo_root,
                                             yaml_cache,
                                             dir_cache=dir_cache,
+                                            stage_binding_cache=stage_binding_cache,
                                             allow_dir=True,
                                         ):
                                             up_drifted.append({
@@ -6757,7 +6794,13 @@ def _check_declared_step_chain(
                             err_k is None and cur_sha is not None and cur_sha != out_sha_live
                         ):
                             if _dvc_lock_binds_output_record(
-                                up_step, out_rec, canon_in, repo_root, yaml_cache
+                                up_step,
+                                out_rec,
+                                canon_in,
+                                repo_root,
+                                yaml_cache,
+                                dir_cache=dir_cache,
+                                stage_binding_cache=stage_binding_cache,
                             ):
                                 up_drifted.append({
                                     "path": canon_in,
@@ -6842,6 +6885,7 @@ def _check_declared_step_chain(
                                 repo_root,
                                 yaml_cache,
                                 dir_cache=dir_cache,
+                                stage_binding_cache=stage_binding_cache,
                             )
                         )
                         if proven_handoff_mismatch:

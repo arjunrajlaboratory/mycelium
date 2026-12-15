@@ -117,7 +117,12 @@ def _normalize_repo_rel_posix(raw: Any) -> str | None:
     parts = [p for p in norm.split("/") if p and p != "."]
     if not parts or any(p == ".." for p in parts):
         return None
-    return "/".join(parts)
+    joined = "/".join(parts)
+    try:
+        joined.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return joined
 
 
 def _path_has_symlink_component(
@@ -141,7 +146,7 @@ def _path_has_symlink_component(
                 st = os.lstat(cur)
             except (FileNotFoundError, NotADirectoryError):
                 kind = "missing"
-            except OSError:
+            except (OSError, UnicodeEncodeError):
                 kind = "error"
             else:
                 if stat.S_ISLNK(st.st_mode):

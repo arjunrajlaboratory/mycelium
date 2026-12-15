@@ -5182,6 +5182,7 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
     out = list(text)
     did_blank = False
     has_trap_word: bool | None = None
+    has_pipe_in_list = False
     quote: str | None = None
     at_word_start = True
     i = 0
@@ -5202,11 +5203,22 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
                 while i < n and text[i] != "\n":
                     i += 1
                 continue
+            if ch in (";", "\n"):
+                has_pipe_in_list = False
+                at_word_start = True
+                i += 1
+                continue
             if ch == "|" and i + 1 < n and text[i + 1] == "|":
                 p = i + 2
                 while p < n and text[p] in " \t":
                     p += 1
-                if p < n and text[p] == "{" and p + 1 < n and text[p + 1] in " \t":
+                if (
+                    not has_pipe_in_list
+                    and p < n
+                    and text[p] == "{"
+                    and p + 1 < n
+                    and text[p + 1] in " \t"
+                ):
                     brace_start = p
                     q: str | None = None
                     j = brace_start + 1
@@ -5303,6 +5315,11 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
                                     continue
                 i += 2
                 at_word_start = True
+                continue
+            if ch == "|":
+                has_pipe_in_list = True
+                at_word_start = True
+                i += 1
                 continue
             at_word_start = ch in " \t\n;|&()"
             i += 1

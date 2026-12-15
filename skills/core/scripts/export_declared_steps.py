@@ -745,10 +745,10 @@ def _parse_dvcignore_text(
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if not line or not line.strip() or line.startswith("#"):
             continue
-        # Fail closed on leading or trailing whitespace (DVC's DvcIgnorePatterns
-        # strips leading whitespace, so indented `!negation` or `#comment` lines
-        # have different semantics from raw literals), negation, and escapes.
-        if line != line.strip(" \t") or line.startswith("!") or "\\" in line:
+        # Fail closed on ANY leading or trailing whitespace (including Unicode
+        # whitespace like U+00A0, since Python/DVC's `str.strip()` strips all
+        # Unicode whitespace and honors indented `!negation`), negation, and escapes.
+        if line != line.strip() or line.startswith("!") or "\\" in line:
             return None, "dvcignore-unsupported"
         if len(rules) >= remaining_budget:
             return None, "dvcignore-too-large"
@@ -860,6 +860,14 @@ def load_dvcignore_for_dir_with_probes(
             return None, "dvcignore-linked", probes
         if not stat.S_ISREG(st.st_mode):
             return None, "dvcignore-unreadable", probes
+        if base_rel and all_rules:
+            higher_spec = DvcIgnoreSpec(tuple(all_rules))
+            base_parts = base_rel.split("/")
+            if higher_spec.is_ignored(ign_rel, is_dir=False) or any(
+                higher_spec.is_ignored("/".join(base_parts[:k]), is_dir=True)
+                for k in range(1, len(base_parts) + 1)
+            ):
+                return None, "dvcignore-shadowed", probes
         read_res = _read_regular_bounded_with_identity(ign_path, _MAX_DVCIGNORE_BYTES)
         if read_res is None:
             return None, "dvcignore-unreadable", probes

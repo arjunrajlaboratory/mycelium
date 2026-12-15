@@ -2490,6 +2490,8 @@ class Index:
             or not (w_post <= o_snap_after < o_post)
         ):
             return False
+        if not isinstance(later_write.get("sha256"), str) or not later_write["sha256"]:
+            return False
         if self._call_is_background(deleted_write) or self._call_is_background(later_write):
             return False
         return True
