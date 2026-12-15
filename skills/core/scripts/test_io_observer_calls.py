@@ -1659,6 +1659,12 @@ def test_background_detector_allows_safe_multi_heredoc_and_dot_sh_runner(command
             "conda run -n env python3 -c \"open('run.sh','w').write('bash tasks.txt')\"\n"
             "bash run.sh"
         ),
+        # Codex review round 2 P2: option-writing utilities (`sort -o`), shell startup env
+        # assignments (`BASH_ENV=`), and brace expansion (`bash -n {+n,tasks.txt}`) must fail closed.
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\nsort -u -o run.sh tasks.txt && bash run.sh",
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\nBASH_ENV=tasks.txt bash run.sh",
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\nexport BASH_ENV=tasks.txt\nbash run.sh",
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\nbash -n {+n,tasks.txt}",
     ],
 )
 def test_background_detector_blocks_adversarial_multi_heredoc_and_dot_sh_runner(command: str) -> None:

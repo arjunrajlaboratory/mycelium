@@ -13211,6 +13211,7 @@ def test_joined_declared_step_verifies_when_observed_write_has_repo_gap(repo: Pa
     c1 = res["claims"]["C1"]
     assert c1["status"] == "verified", c1
     assert c1["tables"][0]["code"] == "declared_tool_verified", c1
+    assert "sole observed current write" not in c1["tables"][0]["message"], c1["tables"][0]
 
     # Negative 1: mutating a declared input MUST still emit `contradiction`!
     write_file(repo, "analysis/ef/scripts/prepare.py", "print('mutated')\n")
@@ -13307,6 +13308,7 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
     res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
+    assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
 
     # Negative: if the overlapping call ALSO wrote conflicting bytes (or deleted), MUST stay unverified!
     shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
@@ -13438,6 +13440,7 @@ def test_superseded_unverified_observed_write_does_not_block_declared_tool_verif
     res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
+    assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
 
     # Negative 1: if the LATER write itself has sha256=None (unhashed), MUST stay unverified!
     shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
@@ -13741,3 +13744,62 @@ def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path,
         res_multi = cpv.verify_ledger_provenance(ledger, r_multi, default_mode="strict")["claims"]["C1"]
         assert res_multi["status"] == "contradiction", (layer, swap, res_multi)
         assert res_multi["tables"][0]["code"] == "declared_input_drifted", (layer, swap, res_multi)
+
+
+def test_unfinished_background_workflow_call_stays_unverified_even_with_joined_dvc(repo: Path) -> None:
+    """Codex review P1: an unfinished/background workflow observation (`status='background'`,
+    `post_seq=None`) must NOT verify via its joined DVC step because its own launch snapshot
+    cannot prove the workflow completed."""
+    table = "analysis/ef/outputs/clean.csv"
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, out_sha = write_file(repo, table, "G\n")
+
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_bg",
+                created=[(table, out_sha)],
+                pre=1,
+                post=None,
+                status="background",
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[
+            make_action(
+                repo,
+                "e_bg",
+                "c_bg",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Unfinished background DVC", tables=[table])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert res["status"] == "unverified", res
+    assert res["tables"][0]["code"] == "observed_write_record_incomplete", res
+
+    # If a declared input drifted on disk, the contradiction must still surface.
+    write_file(repo, "analysis/ef/scripts/prepare.py", "print('drifted')\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert res_drift["status"] == "contradiction", res_drift
+    assert res_drift["tables"][0]["code"] == "declared_input_drifted", res_drift

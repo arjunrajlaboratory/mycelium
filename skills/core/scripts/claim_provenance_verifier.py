@@ -6834,13 +6834,20 @@ def _evaluate_joined_declared_steps(
                 "message": f"workflow call producing {table_rel} exited non-zero / failed",
                 "declared_step": step_id,
             }
+        if allow_script_fallback:
+            verified_msg = (
+                f"sole observed current write to {table_rel} verified by workflow step {step_id} "
+                "(declared-tool-verified)"
+            )
+        else:
+            verified_msg = (
+                f"table {table_rel} verified by declared workflow step {step_id} "
+                "(declared-tool-verified, matches disk)"
+            )
         return {
             "verdict": "verified",
             "code": "declared_tool_verified",
-            "message": (
-                f"sole observed current write to {table_rel} verified by workflow step {step_id} "
-                "(declared-tool-verified)"
-            ),
+            "message": verified_msg,
             "declared_step": step_id,
         }
 
@@ -6917,6 +6924,34 @@ def _evaluate_joined_declared_steps(
             f"workflow output {table_rel} is not cryptographically tool-verified"
         ),
     }
+
+
+def _is_unfinished_or_background_observed_write(
+    write: dict[str, Any], index: li.Index
+) -> bool:
+    """True when an observed write belongs to an unfinished or background call
+    (`status == 'background'`, `post_seq is None`, or `incomplete == True`),
+    so its launch snapshot cannot establish that the workflow finished."""
+    if write.get("incomplete"):
+        return True
+    journal = write.get("journal")
+    if isinstance(journal, dict) and journal.get("post_seq") is None:
+        return True
+    call_key = write.get("call")
+    if isinstance(call_key, str):
+        obs_item = index.observations.get(call_key)
+        if isinstance(obs_item, dict):
+            obs_rec = obs_item.get("record")
+            if isinstance(obs_rec, dict):
+                if obs_rec.get("status") == "background":
+                    return True
+                rec_j = obs_rec.get("journal")
+                if isinstance(rec_j, dict) and rec_j.get("post_seq") is None:
+                    return True
+    for ev in write.get("events") or []:
+        if isinstance(ev, dict) and ev.get("observation_status") == "background":
+            return True
+    return False
 
 
 def _filter_active_joined_steps(
@@ -7317,33 +7352,48 @@ def _verify_table(
                         )
                     )
                 elif outcome["verdict"] == "verified":
-                    all_observed_ns = [ow for ow in writes if ow.get("evidence") == "observed"]
-                    conflicting_ns = [
-                        ow
-                        for ow in all_observed_ns
-                        if (ow.get("record") or {}).get("status")
-                        not in ("superseded", "superseded-unverified")
-                        and (
-                            ow.get("action") == "deleted"
-                            or ow.get("sha256") != disk_sha256
-                            or _is_direct_edit_write(ow, index)
-                        )
-                    ]
-                    if conflicting_ns:
-                        msg = (
-                            f"declared-tool-verified output {norm_table} matches disk, but an "
-                            "unordered observed write with different bytes also exists; order is unproven"
-                        )
+                    if _is_unfinished_or_background_observed_write(w, index):
                         unverified.append(
                             _issue(
                                 "unverified",
-                                "declared_write_order_unproven_vs_observed",
+                                "observed_write_record_incomplete",
                                 norm_table,
-                                msg,
+                                (
+                                    f"observed workflow call {w.get('call') or '?'} writing {norm_table} "
+                                    "is unfinished or running in the background; cannot certify completion"
+                                ),
+                                call=w.get("call"),
+                                declared_step=outcome.get("declared_step"),
                             )
                         )
                     else:
-                        verified_info = {**outcome, "call": w.get("call")}
+                        all_observed_ns = [ow for ow in writes if ow.get("evidence") == "observed"]
+                        conflicting_ns = [
+                            ow
+                            for ow in all_observed_ns
+                            if (ow.get("record") or {}).get("status")
+                            not in ("superseded", "superseded-unverified")
+                            and (
+                                ow.get("action") == "deleted"
+                                or ow.get("sha256") != disk_sha256
+                                or _is_direct_edit_write(ow, index)
+                            )
+                        ]
+                        if conflicting_ns:
+                            msg = (
+                                f"declared-tool-verified output {norm_table} matches disk, but an "
+                                "unordered observed write with different bytes also exists; order is unproven"
+                            )
+                            unverified.append(
+                                _issue(
+                                    "unverified",
+                                    "declared_write_order_unproven_vs_observed",
+                                    norm_table,
+                                    msg,
+                                )
+                            )
+                        else:
+                            verified_info = {**outcome, "call": w.get("call")}
                 else:
                     unverified.append(
                         _issue(
@@ -7812,7 +7862,20 @@ def _verify_table(
                     )
                 )
             elif outcome["verdict"] == "verified":
-                if joined_verified_info is None:
+                if _is_unfinished_or_background_observed_write(ow, index):
+                    if joined_unverified_issue is None:
+                        joined_unverified_issue = _issue(
+                            "unverified",
+                            "observed_write_record_incomplete",
+                            norm_table,
+                            (
+                                f"observed workflow call {ow.get('call') or '?'} writing {norm_table} "
+                                "is unfinished or running in the background; cannot certify completion"
+                            ),
+                            call=ow.get("call"),
+                            declared_step=outcome.get("declared_step"),
+                        )
+                elif joined_verified_info is None:
                     joined_verified_info = {**outcome, "call": ow.get("call")}
             elif joined_unverified_issue is None:
                 joined_unverified_issue = _issue(

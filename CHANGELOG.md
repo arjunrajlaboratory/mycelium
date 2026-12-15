@@ -56,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expansion occurs; `sh`/`bash`/`dash`/`ksh`/`zsh -n <path>` syntax checks no
   longer act as shell executions; and allowlisted non-shell data/code heredocs
   (`.py`, `.yaml`, `.json`, etc.) are exempted from a later plain `bash *.sh`
-  call when no `.sh`/script heredoc, file-aliasing command, or non-allowlisted
-  redirection appears in the same command.
+  call when every other command segment in the call matches a strict positive
+  allowlist of non-writing / read-only commands and safe redirections.
 - **`export PATH="$PWD/.venv/bin:$PATH"` no longer voids managed Mycelium helper
   variables (`extract_data_lineage_event.py`).** `_inspect_root_var_command_start`
   now reuses `_export_targets_explicit_names` for unquoted `export` statements
