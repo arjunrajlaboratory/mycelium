@@ -5166,22 +5166,27 @@ def _validate_or_error_brace_body(inner: str) -> bool:
     return True
 
 
-def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
+def _blank_safe_or_error_brace_groups(
+    text: str,
+) -> tuple[str, tuple[tuple[int, int], ...] | None]:
     """Replace validated single-line ``|| { <safe body>; exit <1..255>; }``
     fallback brace groups with a same-length POSIX no-op ``" :   ..."`` while
     preserving exact byte offsets.
 
-    Returns ``(rewritten_text, did_blank)``. Unrecognized or malformed brace
+    Returns ``(rewritten_text, guarded_spans)`` where ``guarded_spans`` is
+    ``None`` when no fallback group was blanked, or a tuple of ``(seg_start,
+    or_start)`` character ranges naming each simple command (containing no
+    unquoted ``|``, ``&&``, or earlier ``||``) directly guarded by a blanked
+    ``|| { ...; exit <1..255>; }`` fallback. Unrecognized or malformed brace
     groups are left untouched so downstream structural checks fail closed.
-    Whenever ``did_blank`` is True, callers MUST audit the entire command with
-    ``_audit_heredoc_line_commands`` and require ``bash_exit == 0``.
     """
     if "||" not in text or "{" not in text:
-        return text, False
+        return text, None
     n = len(text)
     out = list(text)
-    did_blank = False
-    saw_other_pipe_or_or = False
+    guarded_spans: list[tuple[int, int]] = []
+    seg_start = 0
+    seg_has_ctrl = False
     has_trap_word: bool | None = None
     quote: str | None = None
     at_word_start = True
@@ -5203,12 +5208,31 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
                 while i < n and text[i] != "\n":
                     i += 1
                 continue
+            if ch in (";", "\n"):
+                seg_start = i + 1
+                seg_has_ctrl = False
+                at_word_start = True
+                i += 1
+                continue
+            if ch == "&":
+                if i + 1 < n and text[i + 1] == "&":
+                    seg_has_ctrl = True
+                    at_word_start = True
+                    i += 2
+                    continue
+                prev_c = text[i - 1] if i > 0 else ""
+                next_c = text[i + 1] if i + 1 < n else ""
+                if prev_c not in (">", "<") and next_c != ">":
+                    seg_has_ctrl = True
+                    at_word_start = True
+                i += 1
+                continue
             if ch == "|" and i + 1 < n and text[i + 1] == "|":
                 p = i + 2
                 while p < n and text[p] in " \t":
                     p += 1
                 if (
-                    not saw_other_pipe_or_or
+                    not seg_has_ctrl
                     and p < n
                     and text[p] == "{"
                     and p + 1 < n
@@ -5304,16 +5328,17 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
                                     out[brace_start : brace_end + 1] = list(
                                         " :" + " " * (span_len - 2)
                                     )
-                                    did_blank = True
+                                    guarded_spans.append((seg_start, i))
+                                    seg_has_ctrl = True
                                     i = brace_end + 1
                                     at_word_start = True
                                     continue
-                saw_other_pipe_or_or = True
+                seg_has_ctrl = True
                 i += 2
                 at_word_start = True
                 continue
             if ch == "|":
-                saw_other_pipe_or_or = True
+                seg_has_ctrl = True
                 at_word_start = True
                 i += 1
                 continue
@@ -5330,9 +5355,9 @@ def _blank_safe_or_error_brace_groups(text: str) -> tuple[str, bool]:
             if ch == '"':
                 quote = None
             i += 1
-    if quote is not None or (did_blank and saw_other_pipe_or_or):
-        return text, False
-    return "".join(out), did_blank
+    if quote is not None or not guarded_spans:
+        return text, None
+    return "".join(out), tuple(guarded_spans)
 _PARAM_ERROR_EXPANSION_RX = re.compile(
     r"\$\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-]):?\?"
 )
@@ -5522,16 +5547,19 @@ def _line_has_disallowed_shell_command(top_line: str, raw_line: str) -> bool:
     return disallowed
 
 
-def _audit_non_heredoc_blanked_command(rewritten: str) -> tuple[str | None, int | None]:
+def _audit_non_heredoc_blanked_command(
+    rewritten: str, guarded_spans: tuple[tuple[int, int], ...]
+) -> tuple[str | None, int | None, tuple[tuple[int, int], ...] | None]:
     """Audit a non-heredoc command in which a ``|| { ...; exit <1..255>; }``
     group was blanked, using the same whole-command structural and builtin
     audit as heredoc-containing commands (catching ``exit``, ``set -n``,
-    shell-word-concatenated ``tr""ap``, ``eval``, ``source``, etc.) and
-    requiring ``bash_exit == 0`` across the entire command (``min_abort_offset = -1``)."""
+    shell-word-concatenated ``tr""ap``, ``eval``, ``source``, etc.), requiring
+    ``bash_exit == 0`` (``min_abort_offset = -1``), and restricting execution
+    credit strictly to matches inside ``guarded_spans``."""
     import io_observer
 
     if "\r" in rewritten:
-        return None, None
+        return None, None, None
     reading = io_observer.read_shell(rewritten)
     if (
         reading.uncertain
@@ -5539,106 +5567,108 @@ def _audit_non_heredoc_blanked_command(rewritten: str) -> tuple[str | None, int 
         or reading.bodies
         or any(reading.open_at_start)
     ):
-        return None, None
+        return None, None, None
     unquoted = _unquoted_shell_text(rewritten)
     no_comments = _command_without_comments(rewritten)
     if unquoted is None or no_comments is None:
-        return None, None
+        return None, None, None
     unquoted_lines = unquoted.split("\n")
     no_comments_lines = no_comments.split("\n")
     if len(unquoted_lines) != len(reading.lines) or len(no_comments_lines) != len(reading.lines):
-        return None, None
+        return None, None, None
     for ln, raw_line in enumerate(reading.lines):
         masked_line = reading.masked[ln]
         top_line = reading.top[ln]
         if masked_line is None or top_line is None:
-            return None, None
+            return None, None, None
         if raw_line.endswith("\\"):
-            return None, None
+            return None, None, None
         u_line = unquoted_lines[ln]
         nc_line = no_comments_lines[ln]
         if any(ch == "#" and masked_line[idx] != "#" for idx, ch in enumerate(u_line)):
-            return None, None
+            return None, None, None
         if (
             masked_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
             or u_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
             or nc_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
         ):
-            return None, None
+            return None, None, None
         if "<<<" in u_line or "<<<" in masked_line:
-            return None, None
+            return None, None, None
         if _HEREDOC_UNSUPPORTED_BRACE_OR_KEYWORD_RX.search(u_line):
-            return None, None
+            return None, None, None
         if _line_has_param_error_expansion(nc_line):
-            return None, None
+            return None, None, None
         disallowed, _ = _audit_heredoc_line_commands(top_line, nc_line)
         if disallowed:
-            return None, None
-    return rewritten, -1
+            return None, None, None
+    return rewritten, -1, guarded_spans
 
 
 @functools.lru_cache(maxsize=4)
-def _execution_proof_shell_view(bash_cmd: str) -> tuple[str | None, int | None]:
-    """Return ``(shell_text, min_abort_offset)`` for execution-proof analysis.
+def _execution_proof_shell_view(
+    bash_cmd: str,
+) -> tuple[str | None, int | None, tuple[tuple[int, int], ...] | None]:
+    """Return ``(shell_text, min_abort_offset, guarded_spans)`` for execution-proof analysis.
 
     Blanks proven-safe heredoc bodies AND validated single-line
     ``|| { <safe body>; exit <1..255>; }`` error-logging fallback brace groups
-    while preserving exact character offsets. ``min_abort_offset`` is:
-      - ``-1`` (whole command requires ``bash_exit == 0``) whenever any
-        ``|| { ...; exit <1..255>; }`` fallback group was blanked,
-      - the earliest byte offset of a supported ``set`` invocation in a
-        heredoc-containing command (matches after it require ``bash_exit == 0``),
-      - ``None`` otherwise.
+    while preserving exact character offsets. When any fallback group is blanked:
+      - ``min_abort_offset = -1`` requires ``bash_exit == 0`` for the whole command,
+      - ``guarded_spans`` restricts execution credit strictly to simple commands
+        directly guarded by a blanked ``|| { ...; exit <1..255>; }`` fallback
+        (preventing unguarded earlier/later commands whose redirections failed
+        from receiving false execution credit).
     """
     if "<<" not in bash_cmd:
-        rewritten, did_blank = _blank_safe_or_error_brace_groups(bash_cmd)
-        if not did_blank:
-            return rewritten, None
-        return _audit_non_heredoc_blanked_command(rewritten)
+        rewritten, guarded_spans = _blank_safe_or_error_brace_groups(bash_cmd)
+        if guarded_spans is None:
+            return rewritten, None, None
+        return _audit_non_heredoc_blanked_command(rewritten, guarded_spans)
     import io_observer
 
     reading = io_observer.read_shell(bash_cmd)
     if reading.uncertain or reading.unterminated:
-        return None, None
+        return None, None, None
     if not reading.bodies:
         unquoted_raw = _unquoted_shell_text(bash_cmd)
         if unquoted_raw is None or "<<" in unquoted_raw:
-            return None, None
-        rewritten, did_blank = _blank_safe_or_error_brace_groups(bash_cmd)
-        if not did_blank:
-            return rewritten, None
-        return _audit_non_heredoc_blanked_command(rewritten)
+            return None, None, None
+        rewritten, guarded_spans = _blank_safe_or_error_brace_groups(bash_cmd)
+        if guarded_spans is None:
+            return rewritten, None, None
+        return _audit_non_heredoc_blanked_command(rewritten, guarded_spans)
     if "\r" in bash_cmd or any(reading.open_at_start):
-        return None, None
+        return None, None, None
     bodies_per_line: dict[int, int] = {}
     for body in reading.bodies:
         if not body.closed or body.context or not body.clean_line:
-            return None, None
+            return None, None, None
         bodies_per_line[body.opener_line] = bodies_per_line.get(body.opener_line, 0) + 1
         if not body.quoted:
             for body_line in reading.lines[body.first : body.last]:
                 if "$" in body_line or "`" in body_line or body_line.endswith("\\"):
-                    return None, None
+                    return None, None, None
     lines = list(reading.lines)
     for body in reading.bodies:
         for line_no in range(body.first, body.last + 1):
             lines[line_no] = " " * len(lines[line_no])
     blanked = "\n".join(lines)
     if len(blanked) != len(bash_cmd):
-        return None, None
-    blanked, did_blank = _blank_safe_or_error_brace_groups(blanked)
+        return None, None, None
+    blanked, guarded_spans = _blank_safe_or_error_brace_groups(blanked)
     if len(blanked) != len(bash_cmd):
-        return None, None
+        return None, None, None
     blanked_lines = blanked.split("\n")
     unquoted_blanked = _unquoted_shell_text(blanked)
     no_comments_blanked = _command_without_comments(blanked)
     if unquoted_blanked is None or no_comments_blanked is None:
-        return None, None
+        return None, None, None
     unquoted_lines = unquoted_blanked.split("\n")
     no_comments_lines = no_comments_blanked.split("\n")
     if len(unquoted_lines) != len(reading.lines) or len(no_comments_lines) != len(reading.lines):
-        return None, None
-    min_abort_offset: int | None = -1 if did_blank else None
+        return None, None, None
+    min_abort_offset: int | None = -1 if guarded_spans is not None else None
     line_offset = 0
     for ln, raw_line in enumerate(reading.lines):
         cur_line_offset = line_offset
@@ -5647,29 +5677,29 @@ def _execution_proof_shell_view(bash_cmd: str) -> tuple[str | None, int | None]:
         top_line = reading.top[ln]
         if masked_line is None or top_line is None:
             if unquoted_lines[ln].strip():
-                return None, None
+                return None, None, None
             continue
         if raw_line.endswith("\\"):
-            return None, None
+            return None, None, None
         u_line = unquoted_lines[ln]
         nc_line = no_comments_lines[ln]
         b_line = blanked_lines[ln]
         # Fail closed when `read_shell` treated a `#` after escaped whitespace
         # (`report\ #1; exit 0`) as a comment while POSIX comment stripping did not.
         if any(ch == "#" and masked_line[idx] != "#" for idx, ch in enumerate(u_line)):
-            return None, None
+            return None, None, None
         if (
             masked_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
             or u_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
             or nc_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
         ):
-            return None, None
+            return None, None, None
         if "<<<" in u_line or "<<<" in masked_line:
-            return None, None
+            return None, None, None
         if _HEREDOC_UNSUPPORTED_BRACE_OR_KEYWORD_RX.search(u_line):
-            return None, None
+            return None, None, None
         if _line_has_param_error_expansion(nc_line):
-            return None, None
+            return None, None, None
         u_matches = list(_HEREDOC_OP_RX.finditer(u_line))
         expected = bodies_per_line.get(ln, 0)
         if (
@@ -5677,25 +5707,25 @@ def _execution_proof_shell_view(bash_cmd: str) -> tuple[str | None, int | None]:
             or len(_HEREDOC_OP_RX.findall(masked_line)) != expected
             or len(_HEREDOC_OP_RX.findall(top_line)) != expected
         ):
-            return None, None
+            return None, None, None
         for match in u_matches:
             if not _heredoc_op_has_valid_prefix(raw_line, match.start()):
-                return None, None
+                return None, None, None
             pos = match.end()
             while pos < len(raw_line) and raw_line[pos] in " \t":
                 pos += 1
             if pos >= len(raw_line) or raw_line[pos] == "#":
-                return None, None
+                return None, None, None
         # When a safe `|| { ...; }` fallback group on this line was blanked, pass
         # the updated top-line view so `_audit_heredoc_line_commands` sees `:` instead
         # of the already-validated brace group.
         eff_top = u_line if b_line != raw_line else top_line
         disallowed, enables_abort = _audit_heredoc_line_commands(eff_top, nc_line)
         if disallowed:
-            return None, None
+            return None, None, None
         if enables_abort and (min_abort_offset is None or cur_line_offset < min_abort_offset):
             min_abort_offset = cur_line_offset
-    return blanked, min_abort_offset
+    return blanked, min_abort_offset, guarded_spans
 
 
 def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
@@ -5730,10 +5760,14 @@ def _match_is_proven_executed(
     bash_cmd: str, offset: int, bash_exit: int | None, initial_cwd: Path
 ) -> bool:
     """Conservatively decide whether a textual script match actually ran."""
-    shell_text, min_abort_offset = _execution_proof_shell_view(bash_cmd)
+    shell_text, min_abort_offset, guarded_spans = _execution_proof_shell_view(bash_cmd)
     if shell_text is None:
         return False
     if min_abort_offset is not None and offset > min_abort_offset and bash_exit != 0:
+        return False
+    if guarded_spans is not None and not any(
+        start <= offset < end for start, end in guarded_spans
+    ):
         return False
     if shell_text[offset : offset + 1] != bash_cmd[offset : offset + 1]:
         return False

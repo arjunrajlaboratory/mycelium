@@ -789,19 +789,21 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
         _proven_scripts("bash a.sh || { tail -12 /tmp/out.log; exit 1; }; bash b.sh", repo, bash_exit=1)
         == []
     )
-    # On exit 0, `|| { ...; exit 1; }` did not exit -> both `a.sh` and `b.sh` proven.
+    # On exit 0, ONLY commands directly guarded by `|| { ...; exit <1..255>; }` are credited
+    # (unguarded sibling commands whose redirection could have failed without triggering `exit 1`
+    # are withheld).
     assert (
         _proven_scripts("bash a.sh || { tail -12 /tmp/out.log; exit 1; }; bash b.sh", repo, bash_exit=0)
-        == [a_sh, b_sh]
+        == [a_sh]
     )
     # Safe diagnostic pipelines & stderr redirections inside `|| { ...; exit 1; }` stay supported.
     assert (
         _proven_scripts(
-            'bash a.sh || { echo "failed" >&2; cat /tmp/out.log | head -n 5; exit 1; }; bash b.sh',
+            'bash a.sh || { echo "failed" >&2; cat /tmp/out.log | head -n 5; exit 1; }; tail -5 /tmp/out.log',
             repo,
             bash_exit=0,
         )
-        == [a_sh, b_sh]
+        == [a_sh]
     )
     # Whitespace-separated comment after `}` is valid POSIX; adjacent `}#comment` is a syntax error!
     assert (
@@ -835,26 +837,30 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
     )
     assert _proven_scripts("bash a.sh > logs/out.log || { echo failed; }", repo, bash_exit=0) == []
 
-    # R3 P1 #1: Pipeline before `|| { exit 1; }` can mask a failed redirection via tail/cat -> fail closed.
+    # R3/R4/R5/R6 P1 #1: Pipelines, chained `||`, and unguarded `;`/`&&` lists never get false credit.
     assert _proven_scripts("bash a.sh < missing.csv | tail -12 || { exit 1; }", repo, bash_exit=0) == []
     assert _proven_scripts("bash a.sh < missing.csv |& tail -12 || { exit 1; }", repo, bash_exit=0) == []
     assert (
         _proven_scripts("bash a.sh < missing.csv | cat && true || { exit 1; }", repo, bash_exit=0)
         == []
     )
-    # R4 P1 #1 & R5 P1 #1: Any unblanked `||` or outer `|` anywhere in the command
-    # (even in an earlier `;`-list) can mask a failed redirection -> fail closed.
     assert (
         _proven_scripts("bash a.sh < missing.csv || bash b.sh || { exit 1; }", repo, bash_exit=0)
         == []
     )
+    assert (
+        _proven_scripts("bash a.sh < missing.csv & bash b.sh || { exit 1; }", repo, bash_exit=0)
+        == []
+    )
+    # Earlier unguarded commands (whether `||`, `|`, `&&`, or bare `;`) are NEVER credited when
+    # a later command has `|| { exit 1; }`; ONLY the guarded `b.sh` (which provably succeeded) is.
     assert (
         _proven_scripts(
             "set -e; bash a.sh < missing.csv || echo skipped; bash b.sh || { exit 1; }",
             repo,
             bash_exit=0,
         )
-        == []
+        == [b_sh]
     )
     assert (
         _proven_scripts(
@@ -862,7 +868,23 @@ def test_set_e_and_or_brace_group_adversarial_cases_fail_closed(tmp_path: Path) 
             repo,
             bash_exit=0,
         )
-        == []
+        == [b_sh]
+    )
+    assert (
+        _proven_scripts(
+            "set -e; bash a.sh < missing.csv && echo OK; bash b.sh || { exit 1; }",
+            repo,
+            bash_exit=0,
+        )
+        == [b_sh]
+    )
+    assert (
+        _proven_scripts(
+            "bash a.sh < missing.csv; bash b.sh || { exit 1; }",
+            repo,
+            bash_exit=0,
+        )
+        == [b_sh]
     )
     assert (
         _proven_scripts(
