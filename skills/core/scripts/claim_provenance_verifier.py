@@ -3174,6 +3174,7 @@ def _resolve_verified_dvc_dir_output_member(
     root_real: str,
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve ``canon_table`` as a cryptographically `.dir`-verified member of a DVC directory output.
 
@@ -3209,12 +3210,19 @@ def _resolve_verified_dvc_dir_output_member(
     if exp_th is None or exp_th != lock_th:
         return None, None, "dvc-lock-output-superseded"
 
-    norm_dir, expected_members, manifest_err = _parse_verified_dvc_dir_manifest(dir_rec)
+    norm_dir, expected_members, by_fold, manifest_err = (
+        _get_verified_dvc_dir_manifest_indexed(dir_rec, dir_manifest_cache)
+    )
     if manifest_err is not None or norm_dir is None or expected_members is None:
         return None, None, "dvc-lock-output-missing"
 
     found = _lookup_verified_dvc_dir_member(
-        norm_dir, expected_members, canon_table, root_real, dir_cache=dir_cache
+        norm_dir,
+        expected_members,
+        canon_table,
+        root_real,
+        dir_cache=dir_cache,
+        by_fold=by_fold,
     )
     if found is None:
         return None, None, "dvc-lock-output-missing"
@@ -3231,11 +3239,15 @@ def _verify_dvc_lock_outs_and_deps(
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
     stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
+    verify_table_output: bool = True,
 ) -> tuple[str, str | None, str | None]:
     """Verify ALL ``dvc.lock`` ``outs`` and ``deps`` match ``raw_step`` and live ``norm_table``.
 
     Checks BOTH ``outs`` AND ``deps`` binding (and raw-byte ``comparable=True`` on every entry)
-    before comparing live disk bytes of ``norm_table`` against ``dvc.lock``.
+    before comparing live disk bytes of ``norm_table`` against ``dvc.lock`` (when
+    ``verify_table_output`` is True; upstream chain hops set ``verify_table_output=False``
+    because per-output verification already ran before reusable stage-wide input checks).
     Returns ``("ok", None, None)``, ``("drifted", reason, code)``, or ``("unverifiable", reason, code)``.
     """
     root_real = os.path.realpath(repo_root)
@@ -3252,6 +3264,8 @@ def _verify_dvc_lock_outs_and_deps(
     b_status, b_reason, b_code, lock_outs, dir_outs = cached_bind
     if b_status != "ok" or lock_outs is None or dir_outs is None:
         return b_status, b_reason, b_code
+    if not verify_table_output:
+        return "ok", None, None
 
     if canon_table in dir_outs:
         lock_out_hash = lock_outs.get(canon_table)
@@ -3280,7 +3294,12 @@ def _verify_dvc_lock_outs_and_deps(
     if canon_table not in lock_outs:
         lock_dir_outs = {d: lock_outs[d] for d in dir_outs if d in lock_outs}
         _dir_out, member_md5, dir_err = _resolve_verified_dvc_dir_output_member(
-            raw_step, canon_table, lock_dir_outs, root_real, dir_cache=dir_cache
+            raw_step,
+            canon_table,
+            lock_dir_outs,
+            root_real,
+            dir_cache=dir_cache,
+            dir_manifest_cache=dir_manifest_cache,
         )
         if dir_err is not None or member_md5 is None:
             return "unverifiable", dir_err or "dvc-lock-output-missing", "declared_param_lock_mismatch"
@@ -3535,6 +3554,8 @@ def _verify_dvc_params_live(
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
     stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
+    verify_table_output: bool = True,
 ) -> tuple[str, str | None, str | None]:
     """Live read-only verification of a DVC ``params-match``/``params-changed`` input against ``dvc.lock`` + param file.
 
@@ -3599,6 +3620,8 @@ def _verify_dvc_params_live(
         hash_cache,
         dir_cache=dir_cache,
         stage_binding_cache=stage_binding_cache,
+        dir_manifest_cache=dir_manifest_cache,
+        verify_table_output=verify_table_output,
     )
     if od_verdict != "ok":
         return od_verdict, od_reason, od_code
@@ -3988,6 +4011,8 @@ def _dvc_lock_check_zero_params(
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
     stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
+    verify_table_output: bool = True,
 ) -> tuple[str, str | None, str | None]:
     """For a DVC step whose export listed ZERO param inputs, validate live ``dvc.lock`` when present.
 
@@ -4046,6 +4071,8 @@ def _dvc_lock_check_zero_params(
         hash_cache,
         dir_cache=dir_cache,
         stage_binding_cache=stage_binding_cache,
+        dir_manifest_cache=dir_manifest_cache,
+        verify_table_output=verify_table_output,
     )
     if od_verdict != "ok":
         return od_verdict, od_reason, od_code
@@ -4130,6 +4157,10 @@ def _parse_verified_dvc_dir_manifest(
             or sub_rel in expected_members
         ):
             return None, None, "directory-member-path-invalid"
+        try:
+            sub_rel.encode("utf-8")
+        except UnicodeEncodeError:
+            return None, None, "directory-member-path-invalid"
 
         m_th = _normalize_tool_hash(member.get("tool_hash"), allow_dir=False)
         if m_th is None or len(m_th) != 1 or "md5" not in m_th:
@@ -4187,6 +4218,8 @@ def _dvc_lock_binds_dir_dep(
     yaml_cache: dict[str, tuple[Any, str | None]],
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
+    verify_table_output: bool = True,
 ) -> tuple[bool, str | None]:
     """Return ``(still_bound, unverified_reason)`` for a DVC `.dir` dep before attributing drift.
 
@@ -4235,35 +4268,43 @@ def _dvc_lock_binds_dir_dep(
         return False, "dvc-lock-stage-invalid"
 
     root_real = os.path.realpath(repo_root)
-    canon_table = _canonical_repo_rel(norm_table, root_real, dir_cache=dir_cache) or norm_table
     canon_dep = _canonical_repo_rel(norm_dep, root_real, dir_cache=dir_cache) or norm_dep
 
-    found_out = False
-    lock_dir_outs: dict[str, dict[str, str]] = {}
-    for item in raw_outs:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            continue
-        rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
-        if rel_p is None or st is not None:
-            continue
-        out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
-        if out_canon == canon_table:
-            found_out = True
-            break
-        out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
-        if out_is_dir and out_comp and out_th is not None:
-            if out_canon in lock_dir_outs and lock_dir_outs[out_canon] != out_th:
-                return False, "dvc-lock-output-duplicate"
-            lock_dir_outs[out_canon] = out_th
-    if not found_out and lock_dir_outs:
-        _dir_out, _m_md5, dir_err = _resolve_verified_dvc_dir_output_member(
-            raw_step, canon_table, lock_dir_outs, root_real, dir_cache=dir_cache
-        )
-        if dir_err is None:
-            found_out = True
-        else:
-            return False, dir_err
-    if not found_out:
+    if verify_table_output:
+        canon_table = _canonical_repo_rel(norm_table, root_real, dir_cache=dir_cache) or norm_table
+        found_out = False
+        lock_dir_outs: dict[str, dict[str, str]] = {}
+        for item in raw_outs:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                continue
+            rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
+            if rel_p is None or st is not None:
+                continue
+            out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
+            if out_canon == canon_table:
+                found_out = True
+                break
+            out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
+            if out_is_dir and out_comp and out_th is not None:
+                if out_canon in lock_dir_outs and lock_dir_outs[out_canon] != out_th:
+                    return False, "dvc-lock-output-duplicate"
+                lock_dir_outs[out_canon] = out_th
+        if not found_out and lock_dir_outs:
+            _dir_out, _m_md5, dir_err = _resolve_verified_dvc_dir_output_member(
+                raw_step,
+                canon_table,
+                lock_dir_outs,
+                root_real,
+                dir_cache=dir_cache,
+                dir_manifest_cache=dir_manifest_cache,
+            )
+            if dir_err is None:
+                found_out = True
+            else:
+                return False, dir_err
+        if not found_out:
+            return False, "dvc-lock-output-missing"
+    elif not raw_outs:
         return False, "dvc-lock-output-missing"
 
     matched_deps: list[tuple[dict[str, str] | None, bool, bool]] = []
@@ -4746,6 +4787,8 @@ def _check_declared_step_inputs(
     stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
     dir_verify_cache: dict[tuple[str, int, str], dict[str, Any]] | None = None,
     dir_raw_cache: dict[tuple[str, str, int], tuple[str, str | None, str | None]] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
+    verify_table_output: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Live-verify EVERY declared input/param of ``step_event_id``.
 
@@ -4834,6 +4877,8 @@ def _check_declared_step_inputs(
                 yaml_cache,
                 dir_cache=dir_cache,
                 stage_binding_cache=stage_binding_cache,
+                dir_manifest_cache=dir_manifest_cache,
+                verify_table_output=verify_table_output,
             )
             if p_verdict == "drifted":
                 drifted.append({
@@ -5019,9 +5064,12 @@ def _check_declared_step_inputs(
                     repo_root,
                     yaml_cache,
                     dir_cache=dir_cache,
+                    dir_manifest_cache=dir_manifest_cache,
+                    verify_table_output=verify_table_output,
                 )
             if dir_verify_cache is not None:
-                dir_verify_cache[(step_event_id, id(inp), table_rel)] = {
+                dv_scope = table_rel if verify_table_output else ""
+                dir_verify_cache[(step_event_id, id(inp), dv_scope)] = {
                     "verdict": d_verdict if still_bound else "unverified",
                     "superseded": not still_bound,
                     "expand_upstream": d_verdict in ("verified", "drifted") and still_bound,
@@ -5077,6 +5125,8 @@ def _check_declared_step_inputs(
             yaml_cache,
             dir_cache=dir_cache,
             stage_binding_cache=stage_binding_cache,
+            dir_manifest_cache=dir_manifest_cache,
+            verify_table_output=verify_table_output,
         )
         if zp_verdict == "drifted":
             drifted.append({
@@ -5188,6 +5238,7 @@ def _inspect_live_dvc_lock_stage(
     *,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
     stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
+    dir_manifest_cache: dict[int, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare live ``dvc.lock`` for ``raw_step`` against both the exported record and live disk.
 
@@ -5253,6 +5304,7 @@ def _inspect_live_dvc_lock_stage(
             hash_cache,
             dir_cache=dir_cache,
             stage_binding_cache=stage_binding_cache,
+            dir_manifest_cache=dir_manifest_cache,
         )
     lock_params = lock_stage.get("params")
     params_key = ("params_diff", raw_step.get("event_id") or id(raw_step), id(lock_stage), base)
@@ -5810,6 +5862,7 @@ def _check_declared_step_chain(
         stage_binding_cache=stage_binding_cache,
         dir_verify_cache=dir_verify_cache,
         dir_raw_cache=dir_raw_cache,
+        dir_manifest_cache=dir_manifest_cache,
     )
     records_incomplete = has_declared_gap or (
         declared_graph is not None and declared_graph.has_gaps
@@ -5837,7 +5890,6 @@ def _check_declared_step_chain(
             int,
         ],
     ] = {}
-    emitted_live_stage_drift: set[tuple[str, int]] = set()
 
     def _indexed_outputs(
         sid: str,
@@ -5956,7 +6008,8 @@ def _check_declared_step_chain(
                 # live `dvc.lock` binding, and alias-collision-free live scan): when superseded by
                 # live `dvc.lock`, suppress BOTH the directory record itself and member expansion;
                 # when alias-colliding or unverified, keep the directory record without expanding members.
-                dv_key = (cur_step_id, id(raw_inp), cur_out_rel)
+                dv_scope = cur_out_rel if hop == 2 else ""
+                dv_key = (cur_step_id, id(raw_inp), dv_scope)
                 dv_res = dir_verify_cache.get(dv_key)
                 if dv_res is None:
                     d_verdict, _d_reason, _d_code = _verify_dvc_dir_input_cached(
@@ -5974,6 +6027,8 @@ def _check_declared_step_chain(
                             repo_root,
                             yaml_cache,
                             dir_cache=dir_cache,
+                            dir_manifest_cache=dir_manifest_cache,
+                            verify_table_output=(hop == 2),
                         )
                     dv_res = {
                         "verdict": d_verdict if bound else "unverified",
@@ -6035,6 +6090,7 @@ def _check_declared_step_chain(
         hit_depth_limit = False
         max_subdepth = 0
         emitted_stage_findings: set[tuple[Any, ...]] = set()
+        emitted_live_stage_drift: set[tuple[str, int]] = set()
 
         for inp in walk_inputs:
             if not isinstance(inp, dict):
@@ -6251,6 +6307,7 @@ def _check_declared_step_chain(
                         yaml_cache,
                         dir_cache=dir_cache,
                         stage_binding_cache=stage_binding_cache,
+                        dir_manifest_cache=dir_manifest_cache,
                     )
                     live_lock_memo[lk_key] = lk_res
                 lock_state, live_items, live_input_recs = lk_res
@@ -6808,17 +6865,15 @@ def _check_declared_step_chain(
                                 "via": next_via,
                             })
 
-            # Check `chosen_up`'s own inputs/params + recurse further upstream.
-            # Complete cycle-free, depth-limit-free subgraphs are cached per stage
-            # `(chosen_up, is_dir_match, dir_scope)` (with `dir_scope = matched_out_canon`
-            # when `is_dir_match` so producers outputting two distinct dirs `A/` and `B/`
-            # verify both independently regardless of input order) using relative hop/via
-            # offsets and exact height `sub_height` so multi-output producers and diamond
-            # DAGs stay linear while preserving exact hop/via attribution and depth checks.
-            dir_scope = matched_out_canon if is_dir_match else None
-            comp_key = (chosen_up, is_dir_match, dir_scope)
+            # Check `chosen_up`'s own stage-wide inputs/params + recurse further upstream.
+            # Per-output verification for `out_rec` / `canon_in` (including live `.dir`
+            # checks for every distinct directory output) has already run above, so stage-wide
+            # input verification (`verify_table_output=False`) is independent of which output
+            # was consumed and is memoized once per `chosen_up` using relative hop/via offsets
+            # and exact height `sub_height`.
+            comp_key = (chosen_up,)
             rem_depth = max(0, claim_declared_dag.MAX_WALK_DEPTH - hop)
-            memo_key = (chosen_up, is_dir_match, dir_scope, rem_depth)
+            memo_key = (chosen_up, rem_depth)
             if comp_key in emitted_stage_findings or memo_key in emitted_stage_findings:
                 continue
             cached_comp = complete_memo.get(comp_key)
@@ -6862,6 +6917,8 @@ def _check_declared_step_chain(
                 stage_binding_cache=stage_binding_cache,
                 dir_verify_cache=dir_verify_cache,
                 dir_raw_cache=dir_raw_cache,
+                dir_manifest_cache=dir_manifest_cache,
+                verify_table_output=False,
             )
             rec_dr, rec_uv, rec_cycle, rec_dl, rec_h = _walk_upstream(
                 chosen_up,

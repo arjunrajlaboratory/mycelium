@@ -490,12 +490,15 @@ def _dvc_dir_digest_matches(entries: list[dict[str, str]], expected_md5: str) ->
     for ordered in orders:
         for ensure_ascii in ascii_modes:
             for separators in (None, (",", ":")):
-                payload = json.dumps(
-                    ordered,
-                    sort_keys=True,
-                    ensure_ascii=ensure_ascii,
-                    separators=separators,
-                ).encode("utf-8")
+                try:
+                    payload = json.dumps(
+                        ordered,
+                        sort_keys=True,
+                        ensure_ascii=ensure_ascii,
+                        separators=separators,
+                    ).encode("utf-8")
+                except UnicodeEncodeError:
+                    return False
                 if hashlib.md5(payload).hexdigest() == expected_md5:
                     return True
     return False
@@ -742,7 +745,10 @@ def _parse_dvcignore_text(
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if not line or not line.strip() or line.startswith("#"):
             continue
-        if line != line.rstrip(" \t") or line.startswith("!") or "\\" in line:
+        # Fail closed on leading or trailing whitespace (DVC's DvcIgnorePatterns
+        # strips leading whitespace, so indented `!negation` or `#comment` lines
+        # have different semantics from raw literals), negation, and escapes.
+        if line != line.strip(" \t") or line.startswith("!") or "\\" in line:
             return None, "dvcignore-unsupported"
         if len(rules) >= remaining_budget:
             return None, "dvcignore-too-large"

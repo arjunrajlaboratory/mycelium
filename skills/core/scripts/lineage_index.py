@@ -2457,14 +2457,17 @@ class Index:
     def _deletion_superseded_by_later_snapshot(
         self, deleted_write: dict[str, Any], later_write: dict[str, Any]
     ) -> bool:
-        """True iff a confirmed non-background deletion ended strictly before a
-        confirmed non-background non-deleted observation's post-call snapshot in
-        the same monotonic journal.
+        """True iff a confirmed non-background deletion closed strictly before a
+        confirmed non-background non-deleted observation *began* its post-call
+        filesystem snapshot in the same monotonic journal.
 
-        Even when the two calls overlapped (e.g., a concurrent read-only call
-        observing DVC's pre-run unlink while ``dvc repro`` was still running),
-        ``deleted.post_seq < later.post_seq`` in the same journal proves the
-        file existed on disk after the deleting call had already exited.
+        Requires ``deleted.post_seq <= later.snap_after_seq < later.post_seq``,
+        where ``snap_after_seq`` is the journal head read by ``io_observer.post``
+        before walking/hashing the checkout. This establishes the linearizable
+        happens-before chain
+        ``deleted.post_snap < deleted.post_seq <= later.snap_after_seq < later.post_snap``
+        and avoids false supersession when a concurrent deletion closes between
+        ``later``'s snapshot and ``later``'s journal close.
         """
         w_j = deleted_write.get("journal")
         o_j = later_write.get("journal")
@@ -2477,8 +2480,15 @@ class Index:
             or o_j.get("expired")
         ):
             return False
-        w_post, o_post = w_j.get("post_seq"), o_j.get("post_seq")
-        if type(w_post) is not int or type(o_post) is not int or not (w_post < o_post):
+        w_post = w_j.get("post_seq")
+        o_snap_after = o_j.get("snap_after_seq")
+        o_post = o_j.get("post_seq")
+        if (
+            type(w_post) is not int
+            or type(o_snap_after) is not int
+            or type(o_post) is not int
+            or not (w_post <= o_snap_after < o_post)
+        ):
             return False
         if self._call_is_background(deleted_write) or self._call_is_background(later_write):
             return False

@@ -554,6 +554,8 @@ def _is_dir_record(rec: dict[str, Any]) -> bool:
         md5 = th.get("md5")
         if isinstance(md5, str) and md5.endswith(".dir"):
             return True
+    if isinstance(rec.get("members"), list):
+        return True
     return False
 
 
@@ -694,6 +696,13 @@ def _dir_members_match_digest(rec: dict[str, Any], norm_dir: str) -> bool:
     for m in members:
         if not isinstance(m, dict):
             return False
+        m_status = m.get("hash_status")
+        if (
+            not isinstance(m_status, str)
+            or m_status in _DECLARED_NO_PATH
+            or m_status not in ("matches-run", "changed-since-run", "missing", "directory")
+        ):
+            return False
         if "tool_hash_comparable" in m:
             m_comp = m["tool_hash_comparable"]
             if type(m_comp) is not bool or m_comp is False:
@@ -702,7 +711,16 @@ def _dir_members_match_digest(rec: dict[str, Any], norm_dir: str) -> bool:
         if m_path is None or not m_path.startswith(dir_prefix):
             return False
         sub_rel = m_path[len(dir_prefix):]
-        if eds._safe_member_relpath(sub_rel) != sub_rel or sub_rel in seen_subs:
+        if (
+            "\n" in sub_rel
+            or "\r" in sub_rel
+            or eds._safe_member_relpath(sub_rel) != sub_rel
+            or sub_rel in seen_subs
+        ):
+            return False
+        try:
+            sub_rel.encode("utf-8")
+        except UnicodeEncodeError:
             return False
         m_th = m.get("tool_hash")
         if not isinstance(m_th, dict) or len(m_th) != 1 or not isinstance(m_th.get("md5"), str):
@@ -814,7 +832,11 @@ def build_declared_step_graph(
                 if not isinstance(rec, dict):
                     continue
                 status = rec.get("hash_status")
-                if not isinstance(status, str) or status in _DECLARED_NO_PATH:
+                is_dir_rec = _is_dir_record(rec)
+                # Preserve repo-relative directory output edges even when `hash_status`
+                # was corrupted to None/external/unresolved so the verifier inspects and
+                # rejects malformed directory manifests rather than silently dropping them.
+                if (not isinstance(status, str) or status in _DECLARED_NO_PATH) and not is_dir_rec:
                     continue
                 raw_p = rec.get("path")
                 norm_p = _normalize_repo_rel_posix(raw_p)
@@ -822,7 +844,7 @@ def build_declared_step_graph(
                 if canon_p is None:
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
-                if _is_dir_record(rec):
+                if is_dir_rec:
                     if norm_p is not None and _dir_members_match_digest(rec, norm_p):
                         # Cryptographically verified directory membership: register the
                         # directory itself and ONLY its exact verified members (not broad
