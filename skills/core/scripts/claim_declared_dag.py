@@ -117,24 +117,51 @@ def _normalize_repo_rel_posix(raw: Any) -> str | None:
     parts = [p for p in norm.split("/") if p and p != "."]
     if not parts or any(p == ".." for p in parts):
         return None
-    return "/".join(parts)
+    joined = "/".join(parts)
+    try:
+        joined.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return joined
 
 
-def _path_has_symlink_component(root: str | Path, rel_posix: str) -> bool:
+def _path_has_symlink_component(
+    root: str | Path,
+    rel_posix: str,
+    *,
+    symlink_cache: dict[str, str] | None = None,
+) -> bool:
     """Return True if any existing component of ``rel_posix`` under ``root`` is a symlink."""
-    cur = Path(os.path.abspath(root))
+    base = os.path.abspath(root)
     parts = [p for p in rel_posix.split("/") if p]
+    cur = base
+    rel_prefix = ""
+    last_idx = len(parts) - 1
     for idx, part in enumerate(parts):
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except (FileNotFoundError, NotADirectoryError):
+        cur = os.path.join(cur, part)
+        rel_prefix = part if not rel_prefix else f"{rel_prefix}/{part}"
+        kind = symlink_cache.get(rel_prefix) if symlink_cache is not None else None
+        if kind is None:
+            try:
+                st = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                kind = "missing"
+            except (OSError, UnicodeEncodeError):
+                kind = "error"
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    kind = "link"
+                elif stat.S_ISDIR(st.st_mode):
+                    kind = "dir"
+                else:
+                    kind = "other"
+            if symlink_cache is not None:
+                symlink_cache[rel_prefix] = kind
+        if kind == "missing":
             return False
-        except OSError:
+        if kind in ("link", "error"):
             return True
-        if stat.S_ISLNK(st.st_mode):
-            return True
-        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+        if idx < last_idx and kind != "dir":
             return False
     return False
 
@@ -262,6 +289,7 @@ def _canonical_repo_rel(
     *,
     allow_linked_lexical: bool = False,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    symlink_cache: dict[str, str] | None = None,
 ) -> str | None:
     """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked.
 
@@ -274,7 +302,7 @@ def _canonical_repo_rel(
     if norm is None:
         return None
     if repo_root_real:
-        if _path_has_symlink_component(repo_root_real, norm):
+        if _path_has_symlink_component(repo_root_real, norm, symlink_cache=symlink_cache):
             if not allow_linked_lexical:
                 return None
             spelled_link = _canonical_spelling_through_symlink(repo_root_real, norm)
@@ -531,6 +559,8 @@ def _is_dir_record(rec: dict[str, Any]) -> bool:
         md5 = th.get("md5")
         if isinstance(md5, str) and md5.endswith(".dir"):
             return True
+    if isinstance(rec.get("members"), list):
+        return True
     return False
 
 
@@ -647,6 +677,67 @@ class DeclaredStepGraph:
         return out
 
 
+def _dir_members_match_digest(rec: dict[str, Any], norm_dir: str) -> bool:
+    """Return True iff ``rec`` is a valid `hash_status=='directory'` DVC record
+    whose exported ``members`` list cryptographically matches its `.dir` MD5."""
+    if rec.get("hash_status") != "directory" or isinstance(rec.get("recorded"), dict):
+        return False
+    if "tool_hash_comparable" in rec:
+        dir_comp = rec["tool_hash_comparable"]
+        if type(dir_comp) is not bool or dir_comp is False:
+            return False
+    members = rec.get("members")
+    if not isinstance(members, list) or len(members) > eds._MAX_DIR_MEMBERS:
+        return False
+    th = rec.get("tool_hash")
+    if not isinstance(th, dict) or len(th) != 1 or not isinstance(th.get("md5"), str):
+        return False
+    md5_val = th["md5"]
+    if not md5_val.endswith(".dir") or not eds._valid_tool_digest("md5", md5_val, allow_dir=True):
+        return False
+    dir_prefix = norm_dir + "/"
+    seen_subs: set[str] = set()
+    entries: list[dict[str, str]] = []
+    for m in members:
+        if not isinstance(m, dict):
+            return False
+        m_status = m.get("hash_status")
+        if (
+            not isinstance(m_status, str)
+            or m_status in _DECLARED_NO_PATH
+            or m_status not in ("matches-run", "changed-since-run", "missing", "directory")
+        ):
+            return False
+        if "tool_hash_comparable" in m:
+            m_comp = m["tool_hash_comparable"]
+            if type(m_comp) is not bool or m_comp is False:
+                return False
+        m_path = _normalize_repo_rel_posix(m.get("path"))
+        if m_path is None or not m_path.startswith(dir_prefix):
+            return False
+        sub_rel = m_path[len(dir_prefix):]
+        if (
+            "\n" in sub_rel
+            or "\r" in sub_rel
+            or eds._safe_member_relpath(sub_rel) != sub_rel
+            or sub_rel in seen_subs
+        ):
+            return False
+        try:
+            sub_rel.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        m_th = m.get("tool_hash")
+        if not isinstance(m_th, dict) or len(m_th) != 1 or not isinstance(m_th.get("md5"), str):
+            return False
+        m_md5 = m_th["md5"]
+        if not eds._valid_tool_digest("md5", m_md5, allow_dir=False):
+            return False
+        seen_subs.add(sub_rel)
+        entries.append({"md5": m_md5.lower(), "relpath": sub_rel})
+    return eds._dvc_dir_digest_matches(entries, md5_val[:-4].lower())
+
+
 def build_declared_step_graph(
     declared_steps_meta: dict[str, dict[str, Any]],
     repo_root: Path,
@@ -667,6 +758,7 @@ def build_declared_step_graph(
     canonical_to_display: dict[str, str] = {}
     graph_gaps: list[dict[str, Any]] = list(gaps or ())
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] = {}
+    symlink_cache: dict[str, str] = {}
     canon_cache: dict[str, str | None] = {}
 
     def _canon_build(raw_p: Any, *, allow_linked_lexical: bool = False) -> str | None:
@@ -679,6 +771,7 @@ def build_declared_step_graph(
             root_real,
             allow_linked_lexical=allow_linked_lexical,
             dir_cache=dir_cache,
+            symlink_cache=symlink_cache,
         )
         if not allow_linked_lexical:
             canon_cache[raw_p] = res
@@ -743,21 +836,46 @@ def build_declared_step_graph(
             for rec in raw_outputs:
                 if not isinstance(rec, dict):
                     continue
-                status = rec.get("hash_status")
-                if not isinstance(status, str) or status in _DECLARED_NO_PATH:
-                    continue
                 raw_p = rec.get("path")
+                if isinstance(raw_p, str):
+                    try:
+                        raw_p.encode("utf-8")
+                    except UnicodeEncodeError:
+                        graph_gaps.append({
+                            "kind": "declared_output_path_invalid",
+                            "step_id": event_id,
+                            "message": f"malformed non-UTF-8 output path in {event_id}",
+                        })
+                        continue
+                status = rec.get("hash_status")
+                is_dir_rec = _is_dir_record(rec)
+                # Preserve repo-relative directory output edges even when `hash_status`
+                # was corrupted to None/external/unresolved so the verifier inspects and
+                # rejects malformed directory manifests rather than silently dropping them.
+                if (not isinstance(status, str) or status in _DECLARED_NO_PATH) and not is_dir_rec:
+                    continue
                 norm_p = _normalize_repo_rel_posix(raw_p)
                 canon_p = _canon_build(raw_p)
                 if canon_p is None:
+                    if is_dir_rec and (
+                        not isinstance(status, str)
+                        or status not in _DECLARED_NO_PATH
+                        or isinstance(rec.get("members"), list)
+                    ):
+                        graph_gaps.append({
+                            "kind": "declared_output_path_invalid",
+                            "step_id": event_id,
+                            "message": f"malformed directory output path in {event_id}",
+                        })
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
-                if _is_dir_record(rec):
-                    members = rec.get("members") if not isinstance(rec.get("recorded"), dict) else None
-                    if isinstance(members, list):
-                        # Verified directory membership: register the directory itself and ONLY
-                        # its exact verified members (not broad prefix containment), so stray files
-                        # inside the directory are never falsely credited as declared outputs.
+                if is_dir_rec:
+                    if norm_p is not None and _dir_members_match_digest(rec, norm_p):
+                        # Cryptographically verified directory membership: register the
+                        # directory itself and ONLY its exact verified members (not broad
+                        # prefix containment), so stray files inside the directory are never
+                        # falsely credited as declared outputs.
+                        members = rec["members"]
                         _add_unique(producers_by_output, canon_p, event_id)
                         dir_prefix = canon_p + "/"
                         for member in members:
@@ -774,6 +892,9 @@ def build_declared_step_graph(
                             canonical_to_display.setdefault(m_canon_p, m_norm_p or m_canon_p)
                             _add_unique(producers_by_output, m_canon_p, event_id)
                     else:
+                        # Unverified, missing, empty-vs-nonempty, or malformed `members`:
+                        # keep prefix producer edge so the verifier always inspects and
+                        # rejects inconsistent directory manifests rather than dropping edges.
                         _add_unique(dir_producers_by_prefix, canon_p, event_id)
                 else:
                     _add_unique(producers_by_output, canon_p, event_id)

@@ -490,12 +490,15 @@ def _dvc_dir_digest_matches(entries: list[dict[str, str]], expected_md5: str) ->
     for ordered in orders:
         for ensure_ascii in ascii_modes:
             for separators in (None, (",", ":")):
-                payload = json.dumps(
-                    ordered,
-                    sort_keys=True,
-                    ensure_ascii=ensure_ascii,
-                    separators=separators,
-                ).encode("utf-8")
+                try:
+                    payload = json.dumps(
+                        ordered,
+                        sort_keys=True,
+                        ensure_ascii=ensure_ascii,
+                        separators=separators,
+                    ).encode("utf-8")
+                except UnicodeEncodeError:
+                    return False
                 if hashlib.md5(payload).hexdigest() == expected_md5:
                     return True
     return False
@@ -569,6 +572,333 @@ def _read_verified_dvc_dir_cache(root: Path, expected_md5: str) -> list[tuple[st
     return None
 
 
+_MAX_DVCIGNORE_BYTES = 64 * 1024
+_MAX_DVCIGNORE_RULES = 500
+
+
+def _validate_glob_segment(seg: str) -> bool:
+    """Validate one supported `.dvcignore` path segment (no nested/unclosed `[`)."""
+    if not seg or "\x00" in seg or "\\" in seg:
+        return False
+    if "**" in seg and seg != "**":
+        return False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch == "[":
+            j = i + 1
+            if j < n and seg[j] in ("!", "^"):
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            while j < n and seg[j] != "]":
+                if seg[j] == "[":
+                    return False
+                j += 1
+            if j >= n:
+                return False
+            i = j + 1
+        elif ch == "]":
+            return False
+        else:
+            i += 1
+    return True
+
+
+def _match_char_class(pat: str, start: int, ch: str) -> tuple[bool, int]:
+    """Match a validated `[...]` class starting at ``start`` against ``ch``."""
+    j = start + 1
+    negate = False
+    if j < len(pat) and pat[j] in ("!", "^"):
+        negate = True
+        j += 1
+    matched = False
+    first = True
+    while j < len(pat) and (first or pat[j] != "]"):
+        first = False
+        c = pat[j]
+        if j + 2 < len(pat) and pat[j + 1] == "-" and pat[j + 2] != "]":
+            lo, hi = c, pat[j + 2]
+            if lo <= ch <= hi:
+                matched = True
+            j += 3
+        else:
+            if ch == c:
+                matched = True
+            j += 1
+    return (not matched if negate else matched), j + 1
+
+
+def _glob_match_segment(pat: str, text: str) -> bool:
+    """Linear-space, worst-case O(|pat| * |text|) single-segment glob matcher."""
+    pi = 0
+    ti = 0
+    star_pi = -1
+    star_ti = -1
+    pn = len(pat)
+    tn = len(text)
+    while ti < tn:
+        if pi < pn and pat[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif pi < pn and pat[pi] == "?":
+            pi += 1
+            ti += 1
+        elif pi < pn and pat[pi] == "[":
+            ok, next_pi = _match_char_class(pat, pi, text[ti])
+            if ok:
+                pi = next_pi
+                ti += 1
+            elif star_pi != -1:
+                star_ti += 1
+                ti = star_ti
+                pi = star_pi + 1
+            else:
+                return False
+        elif pi < pn and pat[pi] == text[ti]:
+            pi += 1
+            ti += 1
+        elif star_pi != -1:
+            star_ti += 1
+            ti = star_ti
+            pi = star_pi + 1
+        else:
+            return False
+    while pi < pn and pat[pi] == "*":
+        pi += 1
+    return pi == pn
+
+
+def _glob_match_segments(pat_segs: tuple[str, ...], path_segs: tuple[str, ...]) -> bool:
+    """Two-pointer segment matcher supporting whole-segment ``**`` wildcards."""
+    pi = 0
+    si = 0
+    dstar_pi = -1
+    dstar_si = -1
+    pn = len(pat_segs)
+    sn = len(path_segs)
+    while si < sn:
+        if pi < pn and pat_segs[pi] == "**":
+            dstar_pi = pi
+            dstar_si = si
+            pi += 1
+        elif pi < pn and _glob_match_segment(pat_segs[pi], path_segs[si]):
+            pi += 1
+            si += 1
+        elif dstar_pi != -1:
+            dstar_si += 1
+            si = dstar_si
+            pi = dstar_pi + 1
+        else:
+            return False
+    while pi < pn and pat_segs[pi] == "**":
+        pi += 1
+    return pi == pn
+
+
+class DvcIgnoreSpec:
+    """Compiled ancestor `.dvcignore` rules for a directory walk.
+
+    Supports standard gitwildmatch ignore patterns (comments, blank lines,
+    trailing `/` for directory-only rules, leading `/` anchoring, whole-segment
+    `**`, and `*`/`?`/`[...]` segment globs). Unsupported constructs (such as
+    `!` negation or backslash escapes) fail closed at load time.
+    """
+
+    def __init__(self, rules: tuple[tuple[str, tuple[str, ...], bool], ...]) -> None:
+        # Each rule is `(base_rel, normalized_pat_segs, dir_only)`.
+        self._rules = rules
+
+    def is_ignored(self, repo_rel: str, *, is_dir: bool) -> bool:
+        """Return True iff ``repo_rel`` (POSIX repo-relative path) is ignored."""
+        if not self._rules:
+            return False
+        for base_rel, pat_segs, dir_only in self._rules:
+            if dir_only and not is_dir:
+                continue
+            if base_rel:
+                prefix = base_rel + "/"
+                if not repo_rel.startswith(prefix):
+                    continue
+                rel = repo_rel[len(prefix):]
+            else:
+                rel = repo_rel
+            if not rel:
+                continue
+            if _glob_match_segments(pat_segs, tuple(rel.split("/"))):
+                return True
+        return False
+
+
+_EMPTY_DVCIGNORE = DvcIgnoreSpec(())
+
+
+def _parse_dvcignore_text(
+    text: str, base_rel: str, *, remaining_budget: int
+) -> tuple[list[tuple[str, tuple[str, ...], bool]] | None, str | None]:
+    if "\x00" in text:
+        return None, "dvcignore-invalid"
+    rules: list[tuple[str, tuple[str, ...], bool]] = []
+    for raw_line in text.splitlines():
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if not line or not line.strip() or line.startswith("#"):
+            continue
+        # Fail closed on ANY leading or trailing whitespace (including Unicode
+        # whitespace like U+00A0, since Python/DVC's `str.strip()` strips all
+        # Unicode whitespace and honors indented `!negation`), negation, and escapes.
+        if line != line.strip() or line.startswith("!") or "\\" in line:
+            return None, "dvcignore-unsupported"
+        if len(rules) >= remaining_budget:
+            return None, "dvcignore-too-large"
+        dir_only = line.endswith("/")
+        body = line[:-1] if dir_only else line
+        if not body:
+            return None, "dvcignore-unsupported"
+        anchored = body.startswith("/")
+        if anchored:
+            body = body[1:]
+        if not body or "//" in body or body.endswith("/"):
+            return None, "dvcignore-unsupported"
+        raw_segs = body.split("/")
+        if any(s in (".", "..") or not _validate_glob_segment(s) for s in raw_segs):
+            return None, "dvcignore-unsupported"
+        if len(raw_segs) == 1 and not anchored and raw_segs[0] != "**":
+            norm_segs: list[str] = ["**", raw_segs[0]]
+        else:
+            norm_segs = []
+            for s in raw_segs:
+                if s == "**" and norm_segs and norm_segs[-1] == "**":
+                    continue
+                norm_segs.append(s)
+            # In gitwildmatch/gitignore, a trailing `/**` (e.g. `foo/bar/**`)
+            # matches everything *inside* `foo/bar` (at least one child segment),
+            # never `foo/bar` itself (especially not a regular file `foo/bar`).
+            if len(norm_segs) >= 2 and norm_segs[-1] == "**":
+                norm_segs[-1] = "*"
+                norm_segs.append("**")
+        rules.append((base_rel, tuple(norm_segs), dir_only))
+    return rules, None
+
+
+def _read_regular_bounded_with_identity(
+    path: Path, max_bytes: int
+) -> tuple[bytes, tuple[int, int, int, int, int], str] | None:
+    """Atomically read a non-symlink regular file up to ``max_bytes`` with stable identity + SHA-256."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        on_path = os.lstat(path)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    ident = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    after_ident = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    path_ident = (
+        on_path.st_dev,
+        on_path.st_ino,
+        on_path.st_size,
+        on_path.st_mtime_ns,
+        on_path.st_ctime_ns,
+    )
+    if not stat.S_ISREG(on_path.st_mode) or ident != after_ident or ident != path_ident:
+        return None
+    raw = b"".join(chunks)
+    return raw, ident, hashlib.sha256(raw).hexdigest()
+
+
+def load_dvcignore_for_dir_with_probes(
+    root: Path, dir_rel: str
+) -> tuple[
+    DvcIgnoreSpec | None,
+    str | None,
+    list[tuple[str, str, tuple[int, int, int, int, int] | None, str | None]],
+]:
+    """Load ancestor `.dvcignore` files strictly above ``dir_rel`` and return snapshot probes.
+
+    Each probe is ``(ign_rel, "absent", None, None)`` or
+    ``(ign_rel, "regular", ident_tuple, sha256_hex)`` so callers with a
+    ``SnapshotRegistry`` can bind every consulted `.dvcignore` (present or
+    absent) to the claim's snapshot consistency check.
+    """
+    parts = [p for p in dir_rel.split("/") if p]
+    ancestors = [""] + ["/".join(parts[:i]) for i in range(1, len(parts))]
+    all_rules: list[tuple[str, tuple[str, ...], bool]] = []
+    probes: list[tuple[str, str, tuple[int, int, int, int, int] | None, str | None]] = []
+    for base_rel in ancestors:
+        ign_rel = f"{base_rel}/.dvcignore" if base_rel else ".dvcignore"
+        if _linked(root, ign_rel):
+            return None, "dvcignore-linked", probes
+        ign_path = root / ign_rel
+        try:
+            st = os.lstat(ign_path)
+        except FileNotFoundError:
+            probes.append((ign_rel, "absent", None, None))
+            continue
+        except OSError:
+            return None, "dvcignore-unreadable", probes
+        if stat.S_ISLNK(st.st_mode):
+            return None, "dvcignore-linked", probes
+        if not stat.S_ISREG(st.st_mode):
+            return None, "dvcignore-unreadable", probes
+        if base_rel and all_rules:
+            higher_spec = DvcIgnoreSpec(tuple(all_rules))
+            base_parts = base_rel.split("/")
+            if higher_spec.is_ignored(ign_rel, is_dir=False) or any(
+                higher_spec.is_ignored("/".join(base_parts[:k]), is_dir=True)
+                for k in range(1, len(base_parts) + 1)
+            ):
+                return None, "dvcignore-shadowed", probes
+        read_res = _read_regular_bounded_with_identity(ign_path, _MAX_DVCIGNORE_BYTES)
+        if read_res is None:
+            return None, "dvcignore-unreadable", probes
+        raw, ident, sha_hex = read_res
+        probes.append((ign_rel, "regular", ident, sha_hex))
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "dvcignore-invalid", probes
+        parsed, err = _parse_dvcignore_text(
+            text, base_rel, remaining_budget=_MAX_DVCIGNORE_RULES - len(all_rules)
+        )
+        if err is not None or parsed is None:
+            return None, err or "dvcignore-unsupported", probes
+        all_rules.extend(parsed)
+    return (DvcIgnoreSpec(tuple(all_rules)) if all_rules else _EMPTY_DVCIGNORE), None, probes
+
+
+def load_dvcignore_for_dir(
+    root: Path, dir_rel: str
+) -> tuple[DvcIgnoreSpec | None, str | None]:
+    """Load ancestor `.dvcignore` files strictly above ``dir_rel``.
+
+    Returns ``(DvcIgnoreSpec, None)`` on success (empty spec when no ancestor
+    `.dvcignore` exists), or ``(None, err_reason)`` fail-closed on symlinks,
+    irregular/unreadable/oversized files, or unsupported patterns.
+    """
+    spec, err, _probes = load_dvcignore_for_dir_with_probes(root, dir_rel)
+    return spec, err
+
+
 def _verify_live_dvc_dir_members(
     root: Path,
     hasher: Hasher,
@@ -579,6 +909,9 @@ def _verify_live_dvc_dir_members(
     """Hash a non-linked live directory and return verified members iff its .dir MD5 matches."""
     dir_path = _real_dir(root, rel)
     if dir_path is None:
+        return None
+    ignore_spec, ignore_err = load_dvcignore_for_dir(root, rel)
+    if ignore_err is not None or ignore_spec is None:
         return None
     walk_failed = False
 
@@ -591,21 +924,36 @@ def _verify_live_dvc_dir_members(
     for dirpath, dirnames, filenames in os.walk(dir_path, followlinks=False, onerror=_on_error):
         if walk_failed:
             return None
-        dirs_queued += len(dirnames)
-        if dirs_queued > _MAX_DIR_MEMBERS:
-            return None
-        if len(collected) + len(filenames) > _MAX_DIR_MEMBERS:
+        if not ignore_spec._rules:
+            if dirs_queued + len(dirnames) > _MAX_DIR_MEMBERS:
+                return None
+            if len(collected) + len(filenames) > _MAX_DIR_MEMBERS:
+                return None
+        elif len(dirnames) > _MAX_DIR_MEMBERS * 4:
             return None
         dirnames.sort()
         filenames.sort()
         base_dir = Path(dirpath)
+        kept_dirs: list[str] = []
         for dname in dirnames:
+            full_d = base_dir / dname
             try:
-                if stat.S_ISLNK(os.lstat(base_dir / dname).st_mode):
-                    return None
+                st_d = os.lstat(full_d)
             except OSError:
                 return None
+            if stat.S_ISLNK(st_d.st_mode):
+                return None
+            sub_d = full_d.relative_to(dir_path).as_posix()
+            if ignore_spec.is_ignored(f"{rel}/{sub_d}", is_dir=True):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        dirs_queued += len(kept_dirs)
+        if dirs_queued > _MAX_DIR_MEMBERS:
+            return None
         for fname in filenames:
+            if fname == ".dvcignore":
+                return None
             full = base_dir / fname
             try:
                 if not stat.S_ISREG(os.lstat(full).st_mode):
@@ -615,7 +963,12 @@ def _verify_live_dvc_dir_members(
             sub_rel = full.relative_to(dir_path).as_posix()
             if _safe_member_relpath(sub_rel) is None:
                 return None
-            collected.append((sub_rel, f"{rel}/{sub_rel}"))
+            repo_rel = f"{rel}/{sub_rel}"
+            if ignore_spec.is_ignored(repo_rel, is_dir=False):
+                continue
+            if len(collected) >= _MAX_DIR_MEMBERS:
+                return None
+            collected.append((sub_rel, repo_rel))
     if walk_failed:
         return None
     if expected_nfiles is not None and len(collected) != expected_nfiles:

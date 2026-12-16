@@ -2436,6 +2436,66 @@ class Index:
     def writes_at(self, path: str) -> list[dict[str, Any]]:
         return sorted((w for w in self.writes if w["path"] == path), key=_clock)
 
+    def _call_is_background(self, write: dict[str, Any]) -> bool:
+        """True if ``write``'s call is known to have launched a background job."""
+        journal = write.get("journal")
+        if isinstance(journal, dict) and journal.get("background"):
+            return True
+        call = write.get("call")
+        obs_entry = self.observations.get(call) if isinstance(call, str) else None
+        obs = obs_entry.get("record") if isinstance(obs_entry, dict) else None
+        if isinstance(obs, dict) and obs.get("status") == "background":
+            return True
+        if isinstance(obs, dict) and isinstance(journal, dict) and journal.get("id") == self.journal_id:
+            host, _, raw_call = str(obs.get("observation_id") or "").partition(":")
+            now = self.journal_now.get(io_observer.interval_key(
+                host, str(obs.get("host_session_id") or ""), raw_call))
+            if isinstance(now, dict) and now.get("background"):
+                return True
+        return False
+
+    def _deletion_superseded_by_later_snapshot(
+        self, deleted_write: dict[str, Any], later_write: dict[str, Any]
+    ) -> bool:
+        """True iff a confirmed non-background deletion closed strictly before a
+        confirmed non-background non-deleted observation *began* its post-call
+        filesystem snapshot in the same monotonic journal.
+
+        Requires ``deleted.post_seq <= later.snap_after_seq < later.post_seq``,
+        where ``snap_after_seq`` is the journal head read by ``io_observer.post``
+        before walking/hashing the checkout. This establishes the linearizable
+        happens-before chain
+        ``deleted.post_snap < deleted.post_seq <= later.snap_after_seq < later.post_snap``
+        and avoids false supersession when a concurrent deletion closes between
+        ``later``'s snapshot and ``later``'s journal close.
+        """
+        w_j = deleted_write.get("journal")
+        o_j = later_write.get("journal")
+        if (
+            not isinstance(w_j, dict)
+            or not isinstance(o_j, dict)
+            or not w_j.get("id")
+            or w_j.get("id") != o_j.get("id")
+            or w_j.get("expired")
+            or o_j.get("expired")
+        ):
+            return False
+        w_post = w_j.get("post_seq")
+        o_snap_after = o_j.get("snap_after_seq")
+        o_post = o_j.get("post_seq")
+        if (
+            type(w_post) is not int
+            or type(o_snap_after) is not int
+            or type(o_post) is not int
+            or not (w_post <= o_snap_after < o_post)
+        ):
+            return False
+        if not isinstance(later_write.get("sha256"), str) or not later_write["sha256"]:
+            return False
+        if self._call_is_background(deleted_write) or self._call_is_background(later_write):
+            return False
+        return True
+
     def record_status(self, write: dict[str, Any]) -> dict[str, Any]:
         """The lineage verdict for one write, from the record alone."""
         path = write["path"]
@@ -2461,6 +2521,13 @@ class Index:
             if order is False:
                 continue
             if order is None:
+                if (
+                    deleted
+                    and not other_deleted
+                    and self._deletion_superseded_by_later_snapshot(write, other)
+                ):
+                    later_diff.append(other)
+                    continue
                 # Unordered, even with the same bytes: which call left the
                 # current content is then unproven.
                 unordered.append(other)

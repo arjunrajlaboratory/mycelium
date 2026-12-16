@@ -462,16 +462,17 @@ def lock_deadline(deadline: float) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Iterator[None]:
+def _locked(path: Path, *, wait_seconds: float | None = None) -> Iterator[None]:
     """Hold the stable `<path>.lock` (never through a symlink), waiting at
-    most LOCK_WAIT_SECONDS (and never past `lock_deadline`): a hook must not
-    stall behind another hook."""
+    most ``wait_seconds`` (default ``LOCK_WAIT_SECONDS``, never past
+    `lock_deadline`): a hook must not stall behind another hook."""
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(f"{path}.lock", flags, 0o644)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("lock is not a regular file")
-        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        budget = LOCK_WAIT_SECONDS if wait_seconds is None else max(0.0, wait_seconds)
+        deadline = time.monotonic() + budget
         if _LOCK_DEADLINE is not None:
             deadline = min(deadline, _LOCK_DEADLINE)
         while True:
@@ -479,7 +480,7 @@ def _locked(path: Path) -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() > deadline:
+                if budget <= 0.0 or time.monotonic() > deadline:
                     raise LockTimeout(f"lock busy: {path}.lock") from None
                 time.sleep(0.005)
         yield
@@ -736,6 +737,41 @@ def _rewrite(path: Path, records: list[dict[str, Any]]) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temp)
         raise
+
+
+def _read_journal_head(state_dir: Path) -> tuple[str | None, int | None]:
+    """Return ``(journal_id, max_seq)`` observed strictly before post-call snapshotting.
+
+    Recording this watermark before ``walk()`` / ``_edit_changes()`` lets
+    ``lineage_index`` prove that a concurrent call whose ``post_seq`` is at or
+    before ``snap_after_seq`` finished and closed before this call observed the
+    filesystem state.
+    """
+    path = journal_path(state_dir)
+    try:
+        if not _io_dir_chain_safe(state_dir / "io", path.parent):
+            return None, None
+        with _locked(path, wait_seconds=0.0):
+            records = _journal_records(path)
+            if not records:
+                return None, None
+            jid = next(
+                (r["jid"] for r in reversed(records) if isinstance(r.get("jid"), str)),
+                None,
+            )
+            if jid is None:
+                return None, None
+            max_seq = max(
+                (
+                    r["seq"]
+                    for r in records
+                    if type(r.get("seq")) is int
+                ),
+                default=None,
+            )
+            return jid, max_seq
+    except (OSError, LockTimeout):
+        return None, None
 
 
 def journal_event(
@@ -2770,6 +2806,9 @@ def post(
     if bash_cmd and starts_background_job(bash_cmd):
         background = True
     snap_file = snapshot_path(state_dir, host, session, call_id)
+    pre_walk_jid, pre_walk_seq = (
+        _read_journal_head(state_dir) if repo_root is not None else (None, None)
+    )
     # An edit's targets are hashed while its interval is still open: once it
     # closes, a later call may rewrite them, and those bytes must not be
     # claimed as this edit's. A later call that overlaps the hashing shows
@@ -2821,7 +2860,8 @@ def post(
                              edit_changes=edit_changes, intervals=intervals,
                              journal_meta=journal_meta, journal_error=journal_error,
                              outcome=outcome, single_path=single_path,
-                             unjournaled=filter_unjournaled(markers, intervals))
+                             unjournaled=filter_unjournaled(markers, intervals),
+                             pre_walk_journal=(pre_walk_jid, pre_walk_seq))
     if repo_root is None:
         return None
     with contextlib.suppress(OSError):
@@ -2856,7 +2896,7 @@ def post(
         # Where this call sits in the journal's order: a write by a call
         # whose post_seq precedes another call's pre_seq happened first,
         # with no clock involved. Comparable only under the same id.
-        observation["journal"] = {
+        obs_journal: dict[str, Any] = {
             "id": journal_meta["journal_id"],
             "pre_seq": own.pre_seq,
             "post_seq": own.post_seq,
@@ -2864,6 +2904,15 @@ def post(
             # no order is asserted from it.
             "expired": own.expired,
         }
+        if (
+            not own.expired
+            and pre_walk_jid == journal_meta["journal_id"]
+            and type(pre_walk_seq) is int
+            and type(own.post_seq) is int
+            and pre_walk_seq < own.post_seq
+        ):
+            obs_journal["snap_after_seq"] = pre_walk_seq
+        observation["journal"] = obs_journal
     if own is not None and own.background:
         background = True
     has_unresolved_stand_in = False
@@ -4349,8 +4398,11 @@ _ANY_SOURCE_CMD_RX = re.compile(r"(?<![^\s;&|()`])(?:source|\.)(?=[ \t<>])")
 _READONLY_BESIDE_DOT_SH_CMDS = frozenset({
     "ls", "pwd", "wc", "head", "tail", "cat", "grep", "egrep", "fgrep",
     "diff", "stat", "file", "du", "df", "echo", "date", "uname", "which",
-    "pytest",
+    "pytest", "scilintr",
 })
+_SAFE_SUBST_ASSIGN_RX = re.compile(
+    rf"^[A-Za-z_][A-Za-z0-9_]*=(?:{_SAFE_SUBST}|\"{_SAFE_SUBST}\")$"
+)
 _READONLY_GIT_SUBCMDS = frozenset({
     "status", "diff", "log", "rev-parse", "show", "branch",
 })
@@ -4659,6 +4711,11 @@ def _segment_is_safe_beside_dot_sh(
     """Strict positive allowlist for every non-heredoc-opener command segment
     when evaluating the `.sh`-runner exemption. Only commands proven not to
     create, modify, or alias shell scripts or mutate shell startup env pass."""
+    stripped_seg = raw_seg.strip(" \t")
+    if _SAFE_SUBST_ASSIGN_RX.fullmatch(stripped_seg) is not None:
+        name = stripped_seg.split("=", 1)[0]
+        if not _is_dangerous_env_var(name):
+            return True
     pairs = _split_top_token_spans(raw_seg, top_seg)
     if not pairs:
         return True
@@ -4870,7 +4927,7 @@ def _command_may_alias_or_write_shell_script(
                 raw_line[start : sep.start()],
                 top_line[start : sep.start()],
                 prev_sep=prev_sep,
-                allow_redir_vars=False,
+                allow_redir_vars=True,
             ):
                 return True
             prev_sep = sep.group()
@@ -4879,7 +4936,7 @@ def _command_may_alias_or_write_shell_script(
             raw_line[start:],
             top_line[start:],
             prev_sep=prev_sep,
-            allow_redir_vars=False,
+            allow_redir_vars=True,
         ):
             return True
     return False
@@ -6056,6 +6113,7 @@ def _publish_edit(
     outcome: str = "success",
     unjournaled: list[dict[str, Any]] | None = None,
     single_path: bool = False,
+    pre_walk_journal: tuple[str | None, int | None] = (None, None),
 ) -> dict[str, Any]:
     """Record the files an edit tool wrote, by path, with their hashes after
     the edit. No snapshot is involved: the tool names its own targets, so
@@ -6104,8 +6162,23 @@ def _publish_edit(
         },
         "input_proofs": [],
         "journal": (
-            {"id": journal_meta["journal_id"], "pre_seq": own.pre_seq,
-             "post_seq": own.post_seq, "expired": own.expired}
+            {
+                "id": journal_meta["journal_id"],
+                "pre_seq": own.pre_seq,
+                "post_seq": own.post_seq,
+                "expired": own.expired,
+                **(
+                    {"snap_after_seq": pre_walk_journal[1]}
+                    if (
+                        not own.expired
+                        and pre_walk_journal[0] == journal_meta["journal_id"]
+                        and type(pre_walk_journal[1]) is int
+                        and type(own.post_seq) is int
+                        and pre_walk_journal[1] < own.post_seq
+                    )
+                    else {}
+                ),
+            }
             if own is not None and journal_meta.get("journal_id") else None
         ),
         "repo_root": os.path.realpath(repo_root),

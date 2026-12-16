@@ -281,6 +281,13 @@ def test_multi_statement_opener_line_and_multiple_heredocs_are_proven(repo: Path
     assert [d[0] for d in _proven_scripts(cmd2, repo)] == [repo / "scripts/run.py"]
 
 
+def test_heredoc_with_safe_set_euo_pipefail_is_proven_only_on_zero_exit(repo: Path) -> None:
+    cmd = "set -euo pipefail\ncat > notes.md <<'EOF'\nit's ok\nEOF\npython3 a.py"
+    assert [d[0] for d in _proven_scripts(cmd, repo, bash_exit=0)] == [repo / "a.py"]
+    assert _proven_scripts(cmd, repo, bash_exit=1) == []
+    assert _proven_scripts(cmd, repo, bash_exit=None) == []
+
+
 def test_heredoc_on_and_chain_depends_on_exit_status(repo: Path) -> None:
     cmd = "cat <<'EOF' && python3 a.py\nhi\nEOF"
     assert [d[0] for d in _proven_scripts(cmd, repo, bash_exit=0)] == [repo / "a.py"]
@@ -431,7 +438,9 @@ def test_managed_helper_after_apostrophe_heredoc_stays_ignored(repo: Path) -> No
         ("cat <<'EOF' | source /dev/stdin\ncd sub\nEOF\npython3 a.py", 0),
         ("source venv/bin/activate && cat > a.txt <<'EOF'\nhi\nEOF\npython3 a.py", 0),
         ("set -euo pipefail\npython3 - <<'PY'\nraise SystemExit(1)\nPY\npython3 a.py", 1),
-        ("set -euo pipefail\ncat > notes.md <<'EOF'\nit's ok\nEOF\npython3 a.py", 0),
+        ("set -euo pipefail\ncat > notes.md <<'EOF'\nit's ok\nEOF\npython3 a.py", None),
+        ("set -n\ncat > notes.md <<'EOF'\nit's ok\nEOF\npython3 a.py", 0),
+        ("set -e\ntrap 'exit 0' EXIT\ncat > notes.md <<'EOF'\nit's ok\nEOF\npython3 a.py", 0),
         ("cat <<'EOF' && exit 0\nhi\nEOF\npython3 a.py", 0),
         ("exec 0<<'EOF'\nexit 0\nEOF\nsource /dev/stdin\npython3 a.py", 0),
         # Multiline continuations (`&&`, `||`, `|`, `|&`, `\`) across newlines
