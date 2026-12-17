@@ -529,11 +529,15 @@ fi
 LINEAGE_GAP_MSG=""
 if [[ -s "$STATE_DIR/mycelium-data-events.tmp" ]] \
   && grep -q '"kind": "skip"' "$STATE_DIR/mycelium-data-events.tmp" 2>/dev/null; then
-  LINEAGE_GAP_MSG=$(python3 - "$STATE_DIR/mycelium-data-events.tmp" "$HERE/../scripts" <<'PY' 2>/dev/null || true
+  LINEAGE_GAP_MSG=$(python3 - "$STATE_DIR/mycelium-data-events.tmp" "$HERE/../scripts" "$REPO_ROOT" "${MYCELIUM_SHARED_STATE_DIR:-}" <<'PY' 2>/dev/null || true
 import sys
 sys.path.insert(0, sys.argv[2])
 import extract_data_lineage
-msg = extract_data_lineage.format_lineage_gap_from_stream(sys.argv[1])
+msg = extract_data_lineage.format_lineage_gap_from_stream(
+    sys.argv[1],
+    repo_root=sys.argv[3] or None,
+    state_dir=sys.argv[4] or None,
+)
 if msg:
     print(msg)
 PY
