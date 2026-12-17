@@ -4514,7 +4514,7 @@ def _trusted_cmd_basename(cmd_raw: str, *, allow_venv: bool = False) -> str | No
 def _reader_words_use_trusted_bins(words: list[str]) -> bool:
     """True when the interpreter (and optional `env`/`uv`/`poetry`/`pixi`
     wrapper) in ``words`` resolves only to bare, system, or `.venv/bin/` paths
-    — never local relative executables like `./python3`."""
+    with no dangerous env overrides (`PATH=...`, `PYTHONPATH=...`, etc.)."""
     idx = 0
     if idx >= len(words):
         return False
@@ -4523,11 +4523,16 @@ def _reader_words_use_trusted_bins(words: list[str]) -> bool:
         if _trusted_cmd_basename(words[idx], allow_venv=False) != "env":
             return False
         idx += 1
+        if idx < len(words) and words[idx].startswith("-"):
+            return False
         while (
             idx < len(words)
             and _ASSIGNMENT_WORD_RX.match(words[idx])
             and ">" not in words[idx]
         ):
+            name = words[idx].split("=", 1)[0].rstrip("+")
+            if _is_dangerous_env_var(name):
+                return False
             idx += 1
     elif (
         idx + 1 < len(words)
@@ -4538,6 +4543,30 @@ def _reader_words_use_trusted_bins(words: list[str]) -> bool:
     if idx >= len(words):
         return False
     return _trusted_cmd_basename(words[idx], allow_venv=True) is not None
+
+
+def _final_opener_has_dangerous_env(final_raw: str, final_top: str) -> bool:
+    """True when any leading `NAME=...` assignment before the opener command
+    sets a dangerous environment variable (`PATH`, `PYTHONPATH`, `BASH_ENV`, etc.)."""
+    pairs = _split_top_token_spans(final_raw, final_top)
+    idx = 0
+    while idx < len(pairs):
+        _raw_tok, top_tok = pairs[idx]
+        out_kind, _ = _parse_output_redir_token(top_tok)
+        if out_kind == "op":
+            idx += 2
+            continue
+        if out_kind in ("dup", "attached"):
+            idx += 1
+            continue
+        if _SHELL_ASSIGNMENT_WORD_RX.match(top_tok):
+            name = top_tok.split("=", 1)[0].rstrip("+")
+            if _is_dangerous_env_var(name):
+                return True
+            idx += 1
+            continue
+        break
+    return False
 
 
 def _split_top_token_spans(raw_seg: str, top_seg: str) -> list[tuple[str, str]]:
@@ -4989,7 +5018,7 @@ def _segment_is_safe_beside_dot_sh(
             if deq.startswith("-") and deq not in _READONLY_GIT_ZERO_ARG_FLAGS:
                 saw_unknown_flag = True
         return True
-    py_base = _trusted_cmd_basename(cmd_raw, allow_venv=allow_test_runners)
+    py_base = _trusted_cmd_basename(cmd_raw, allow_venv=True)
     if py_base is not None and _SCRIPT_READER_RX.fullmatch(py_base) is not None and py_base.startswith("python"):
         if allow_test_runners and len(args) >= 2 and args[0] == "-m" and args[1] == "pytest":
             return True
@@ -5953,6 +5982,8 @@ def _heredoc_is_strict_script_interpreter(
     final = segments[-1]
     tail_raw = line[operator.end() :]
     tail_top = top[operator.end() :]
+    if _final_opener_has_dangerous_env(final.raw, final.top):
+        return False
     final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final.raw))
     words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
     if (

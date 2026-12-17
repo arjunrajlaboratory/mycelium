@@ -97,6 +97,8 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         # R9 P3-2 + R10 P3: attached input/output redirections `cat<f.py`, `true>/dev/null`
         "cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py",
         "cat > f.py <<'PY'\nx = a & b\nPY\ntrue>/dev/null",
+        # R12 P2: trusted `.venv/bin/python` allowed in trailing post-interpreter commands
+        "cd . || exit 1; .venv/bin/python - <<'PY'\nx = 1 & 2\nPY\n.venv/bin/python check.py",
     ],
 )
 def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
@@ -234,10 +236,13 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "cd . || { exit 1; }\npython3 - <<'PY'\nopen('.git/config','a').write('[core]\\nfsmonitor = (sleep 0.3) &\\n')\nPY\ngit status",
         "cd . || { exit 1; }\npython3 - <<'PY'\nopen('x.txt','w').write('(sleep 0.3) &')\nPY\nsed -e '1e ./worker' x.txt",
         "cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3) &')\nPY\necho ok | ./worker; python3 - <<'PY2'\nx = 1 & 2\nPY2",
-        # R11 P1-1: local relative executables matching trusted utility/interpreter basenames
+        # R11 P1-1 + R12 P1: local relative executables and PATH overrides on interpreter heredocs
         "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff",
         "cd . || { exit 1; }\npython3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff",
         "cd . || exit 1; ./python3 - <<'PY'\nsleep 2 &\nPY",
+        "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nenv PATH=. python3 - <<'PY'\npass\nPY",
+        "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nPATH=. python3 - <<'PY'\npass\nPY",
+        "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nenv PATH=.:$PATH python3 - <<'PY'\npass\nPY",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
