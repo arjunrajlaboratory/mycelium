@@ -750,6 +750,45 @@ def test_managed_helper_still_resolves_after_benign_line_continuation_and_test_f
     assert ev.detect_scripts(cmd_path_and_subst, sample_repo) == []
 
 
+def test_computed_runner_allows_own_argv_but_truncates_later_statements(
+    sample_repo: Path,
+) -> None:
+    root = str(ev._EXECUTING_PLUGIN_ROOT)
+    expected = (Path(root) / "skills" / "core" / "scripts" / "validate_structure.py").resolve()
+    # Own argv of `$PY` is expanded before `$PY` runs, including with trailing commands.
+    for cmd in (
+        'PY=/usr/bin/python3; R=$(cat .mycelium/plugin-root)/skills/core/scripts; $PY "$R/validate_structure.py" .',
+        'PY=/usr/bin/python3; R=$(cat .mycelium/plugin-root)/skills/core/scripts; $PY "$R/validate_structure.py";echo done',
+    ):
+        raw_word = '"$R/validate_structure.py"'
+        w_pos = cmd.index(raw_word)
+        assert (
+            ev._variable_script_path(
+                cmd,
+                cmd.index("$R/"),
+                "$R/validate_structure.py",
+                sample_repo,
+                raw_word=raw_word,
+                operand_end=w_pos + len(raw_word),
+            )
+            == expected
+        )
+    # Statements AFTER a computed command word remain truncated (fail closed).
+    for later_cmd in (
+        'PY=eval; R=$(cat .mycelium/plugin-root)/skills/core/scripts; $PY "R=/tmp/evil"; python3 "$R/validate_structure.py"',
+        'PY=eval; R=$(cat .mycelium/plugin-root)/skills/core/scripts; $PY "R=/tmp/evil";"$R/validate_structure.py"',
+    ):
+        assert (
+            ev._variable_script_path(
+                later_cmd,
+                later_cmd.index('"$R/'),
+                "$R/validate_structure.py",
+                sample_repo,
+            )
+            is None
+        )
+
+
 def test_assigning_expansion_scan_is_linear_on_adversarial_brackets(
     sample_repo: Path,
 ) -> None:

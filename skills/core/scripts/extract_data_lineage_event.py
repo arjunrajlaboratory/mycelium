@@ -2668,6 +2668,12 @@ def _inspect_root_var_command_start(
                         break
                 continue
             if any(ch in raw_tok for ch in "$`{<>"):
+                if (
+                    not saw_leading_redir
+                    and not saw_void_prefix
+                    and not any(ch in raw_tok for ch in "`<>")
+                ):
+                    return "untrackable_after"
                 return "untrackable"
             if dequoted in _ROOT_VOID_ALL_WORDS_SET:
                 return "void"
@@ -2808,6 +2814,19 @@ def _root_var_command_context(
             masked = masked[:safe_limit]
             starts = starts[:idx]
             start_offsets = start_offsets[:idx]
+            break
+        if verdict == "untrackable_after":
+            # A variable-expanded command word (e.g. `$PY "$R/lineage_index.py"`)
+            # cannot mutate shell variables until after its own argv words are
+            # expanded, so keep variables valid within `[s_off, seg_end)` and
+            # truncate strictly at the statement boundary `seg_end`.
+            if seg_end < safe_limit:
+                safe_limit = seg_end
+                truncated_at_safe_limit = True
+                safe_raw = without_heredocs[:safe_limit]
+                masked = masked[:safe_limit]
+                starts = starts[: idx + 1]
+                start_offsets = start_offsets[: idx + 1]
             break
         if verdict == "void":
             void_all.append(s_off)
