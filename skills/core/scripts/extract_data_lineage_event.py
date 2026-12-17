@@ -1492,7 +1492,6 @@ def _first_assigning_expansion_offset(
                     )
                     if braced_end is None:
                         return _cap(i)
-                    saw_dollar_in_word = False
                     i = braced_end
                     continue
                 saw_dollar_in_word = True
@@ -1561,7 +1560,6 @@ def _first_assigning_expansion_offset(
                 )
                 if braced_end is None:
                     return _cap(q_start)
-                saw_dollar_in_dq = False
                 i = braced_end
                 continue
             saw_dollar_in_dq = True
@@ -1863,43 +1861,22 @@ def _inspect_test_operand(raw_tok: str) -> tuple[bool, str | None]:
     return False, None
 
 
-def _classify_test_cmd(
-    dequoted_head: str,
-    safe_raw: str,
-    cmd_end: int,
-    seg_end: int,
-    *,
-    truncated_at_safe_limit: bool = False,
-    safe_limit: int | None = None,
-) -> tuple[str, tuple[str, ...]]:
-    """Classify a ``test`` / ``[`` command as ``("safe", ())``,
-    ``("check_vars", (var_names...))``, or ``("unsafe", ())``."""
-    if dequoted_head not in {"test", "["}:
-        return "safe", ()
-    spans, end_pos = _scan_simple_command_token_spans(safe_raw, cmd_end, seg_end)
-    if spans is None:
+def _classify_test_clause(clause: list[str]) -> tuple[str, tuple[str, ...]]:
+    """Classify one non-compound ``test`` / ``[`` clause."""
+    if clause and clause[0] == "!":
+        clause = clause[1:]
+    if not clause:
         return "unsafe", ()
-    if truncated_at_safe_limit and safe_limit is not None and end_pos >= safe_limit:
-        return "unsafe", ()
-    raw_args = [safe_raw[s:e] for s, e in spans]
-    if dequoted_head == "[":
-        if not raw_args or raw_args[-1] != "]":
-            return "unsafe", ()
-        raw_args = raw_args[:-1]
-    if raw_args and raw_args[0] == "!":
-        raw_args = raw_args[1:]
-    if not raw_args:
-        return "safe", ()
     check_operands: list[str]
-    if len(raw_args) == 1:
-        check_operands = [raw_args[0]]
-    elif len(raw_args) == 2:
-        op, operand = raw_args
+    if len(clause) == 1:
+        check_operands = [clause[0]]
+    elif len(clause) == 2:
+        op, operand = clause
         if op not in _SAFE_TEST_UNARY_OPS:
             return "unsafe", ()
         check_operands = [operand]
-    elif len(raw_args) == 3:
-        lhs, op, rhs = raw_args
+    elif len(clause) == 3:
+        lhs, op, rhs = clause
         if op in _SAFE_TEST_NUMERIC_OPS:
             if (
                 _SAFE_NUMERIC_TEST_OPERAND_RX.fullmatch(lhs) is not None
@@ -1921,6 +1898,58 @@ def _classify_test_cmd(
             unquoted_vars.append(var_name)
     if unquoted_vars:
         return "check_vars", tuple(unquoted_vars)
+    return "safe", ()
+
+
+def _classify_test_cmd(
+    dequoted_head: str,
+    safe_raw: str,
+    cmd_end: int,
+    seg_end: int,
+    *,
+    truncated_at_safe_limit: bool = False,
+    safe_limit: int | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Classify a ``test`` / ``[`` command (including compound ``-a`` / ``-o``
+    combinations of proven non-mutating clauses) as ``("safe", ())``,
+    ``("check_vars", (var_names...))``, or ``("unsafe", ())``."""
+    if dequoted_head not in {"test", "["}:
+        return "safe", ()
+    spans, end_pos = _scan_simple_command_token_spans(safe_raw, cmd_end, seg_end)
+    if spans is None:
+        return "unsafe", ()
+    if truncated_at_safe_limit and safe_limit is not None and end_pos >= safe_limit:
+        return "unsafe", ()
+    raw_args = [safe_raw[s:e] for s, e in spans]
+    if dequoted_head == "[":
+        if not raw_args or raw_args[-1] != "]":
+            return "unsafe", ()
+        raw_args = raw_args[:-1]
+    if not raw_args:
+        return "safe", ()
+    # Split compound expressions on literal `-a` / `-o` connectors; every
+    # resulting clause must be non-empty and independently safe.
+    clauses: list[list[str]] = []
+    cur: list[str] = []
+    for tok in raw_args:
+        if tok in ("-a", "-o"):
+            if not cur:
+                return "unsafe", ()
+            clauses.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    if not cur:
+        return "unsafe", ()
+    clauses.append(cur)
+    all_vars: list[str] = []
+    for clause in clauses:
+        status, vars_found = _classify_test_clause(clause)
+        if status == "unsafe":
+            return "unsafe", ()
+        all_vars.extend(vars_found)
+    if all_vars:
+        return "check_vars", tuple(all_vars)
     return "safe", ()
 
 

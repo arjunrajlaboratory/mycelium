@@ -81,7 +81,7 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         "cat > a/f.py <<'EOF'\nx = a & b\nEOF\ncd -- a\nbash run.sh >/tmp/out 2>&1",
         "cat > a/f.py <<'EOF'\nx = a & b\nEOF\nshasum -a 256 a/f.py | cut -d' ' -f1\nbash a/run.sh",
         "false || true; python3 - <<'PY'\nx = a & b\nPY",
-        "test -f missing || :; cat > notes.md <<'EOF'\nA & B\nEOF",
+        "test -f missing || :; python3 - <<'PY'\nx = a & b\nPY",
         # R1 P2-3 + R2 P2-1: closed brace group wrapping bash *.sh (single & multi-line, no redir on `}`)
         "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ true; bash run.sh; }",
         "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ bash run.sh; }",
@@ -212,11 +212,14 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         # R5 P1-2: git option argument masquerading as `--` terminator
         "cat > f.py <<'EOF'\n:; echo child &\nEOF\ngit diff --no-index -I -- --output=run.sh /dev/null f.py\nbash run.sh",
         'cat > f.py <<\'EOF\'\n:; echo child &\nEOF\ngit diff -I -- "$OPT" /dev/null f.py\nbash run.sh',
-        # R7 P1: `||` directly guarding a heredoc opener + wrapped `.` sourcing
+        # R7 P1 + R8 P1: leading `||` before data heredoc + wrapped `.` sourcing
         "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
         "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
         "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
+        "cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
+        "cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
+        "cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
     ],
 )
@@ -417,7 +420,7 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_qexe = ev._expand_script_variables(cmd_quoted_exe, sample_repo)
     assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_qexe
 
-    # R4 P2-3 + R5 P2-1 + R6 P2-1: safe quoted scalar special/positional & numeric status guards
+    # R4 P2-3 + R5 P2-1 + R6 P2-1 + R8 P2: safe quoted scalar, numeric status & compound file guards
     for test_guard in (
         'true; [ "$?" = 0 ]',
         'true; [ "$?" -eq 0 ]',
@@ -426,6 +429,8 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         '[ -z "${1}" ]',
         '[ "$#" = 0 ]',
         '[ "${?}" = 0 ]',
+        '[ -f "$S" -a -s "$S" ]',
+        '[ -f "$S" -o -d "$S" ]',
     ):
         cmd_scalar = (
             f'S=analysis/skeletal-imaging/scripts/fit.py; {test_guard} && python3 "$S"'
@@ -517,8 +522,10 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         # R6 P1-1: Unicode zsh parameter name with subscript (`$série[Y]`, `série[Y]=1`)
         "Y='D=1'; D=analysis/skeletal-imaging; echo \"$série[Y]\"; python3 \"$D/scripts/fit.py\"",
         "Y='D=1'; D=analysis/skeletal-imaging; série[Y]=1; python3 \"$D/scripts/fit.py\"",
-        # R6 P2-1 attack neighbor: non-numeric operand in `-eq` still rejected
+        # R6 P2-1 + R8 P2/P3 attack neighbors
         'X="S=5"; S=analysis/skeletal-imaging/scripts/fit.py; [ "$X" -eq 0 ] && python3 "$S"',
+        "Y='S=5'; S=analysis/skeletal-imaging/scripts/fit.py; [ -f \"$S\" -a -v 'x[Y]' ] && python3 \"$S\"",
+        'Y="D=1"; x=q; y=z; D=analysis/skeletal-imaging; echo "$x${y}[Y]"; python3 "$D/scripts/fit.py"',
         # R3 Sec-4: zsh clobber `>!` in `_scan_simple_command_token_spans` hiding `test -t`
         "S=a.py; test -t >! = 'S=5'; python \"$S\"",
         # R3 Sec-5: backtick quote-polarity inversion (double-quoted & unquoted)

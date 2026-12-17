@@ -3788,7 +3788,7 @@ _SOURCE_WORD_RX = re.compile(r"(?<![^\s()`])(?:source|\.)(?=[ \t<>])")
 # a file just written by `cat` or `tee` (even without a `.sh` suffix/shebang).
 _LATER_SHELL_RX = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:(?:ba|z|da|k|c|tc|fi)?sh|source|eval|exec)(?=[\s;&|()`<>]|$)"
-    r"|(?:^|[;&|()`]|(?<![^\s;&|()`])(?:if|while|until|then|do|else|elif|!|builtin|command|time|noglob|nocorrect|\{))[ \t]*\.(?=[ \t])"
+    r"|(?:^|[;&|()`]|(?<![^\s;&|()`])(?:if|while|until|then|do|else|elif|!|builtin|command|time|noglob|nocorrect|\{)(?:[ \t]+-[A-Za-z-]*)*)[ \t]*\.(?=[ \t])"
 )
 _REDIRECT_OP_RX = re.compile(r"^[0-9]*>>?$")
 _REDIRECT_ATTACHED_RX = re.compile(r"^[0-9]*>>?.+")
@@ -4089,12 +4089,16 @@ def _valid_leading_statement(
     )
 
 
-def _split_top_list(raw: str, top: str, masked: str) -> list[_ListSegment]:
-    """Split ``raw``, ``top``, and ``masked`` at top-level `;`, `&&`, and `||`
-    separators found by `read_shell`."""
+def _split_top_list(
+    raw: str, top: str, masked: str, *, allow_or: bool = False
+) -> list[_ListSegment]:
+    """Split ``raw``, ``top``, and ``masked`` at top-level `;` and `&&`
+    separators (and `||` only when ``allow_or=True`` for proven interpreter
+    heredocs) found by `read_shell`."""
+    sep_rx = _LEADING_LIST_SEP_RX if allow_or else _TOP_LIST_SEP_RX
     segments: list[_ListSegment] = []
     start = 0
-    for sep in _LEADING_LIST_SEP_RX.finditer(top):
+    for sep in sep_rx.finditer(top):
         segments.append(_ListSegment(
             raw[start : sep.start()],
             top[start : sep.start()],
@@ -5332,8 +5336,9 @@ def _heredoc_read_as_data(
     masked_head = masked[: operator.start()]
     tail = line[operator.end():]
     top_tail = top[operator.end():]
-    segments = _split_top_list(raw_head, top_head, masked_head)
+    segments = _split_top_list(raw_head, top_head, masked_head, allow_or=not body.context)
     leading, final = segments[:-1], segments[-1]
+    saw_leading_or = any(seg.sep_after == "||" for seg in leading)
     if (leading and leading[-1].sep_after == "||") or _has_poison(final.masked):
         return False
     if not _validate_leading_segments(leading, require_valid_commands=True):
@@ -5342,6 +5347,8 @@ def _heredoc_read_as_data(
         final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final.raw))
         words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
         kind = _reader_kind(words) if words is not None else None
+        if saw_leading_or and kind not in ("python", "r"):
+            return False
         script_family = kind if kind in ("python", "r") else None
         if kind is None or not _plain_tail(
             tail, top_tail=top_tail, script_reader=script_family
