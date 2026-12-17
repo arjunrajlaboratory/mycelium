@@ -559,7 +559,7 @@ _VAR_MENTION_RX = re.compile(
     r"(?<![^\s;&|()`])([A-Za-z_][A-Za-z0-9_]*)(?=[\s;&|()=+\[<>]|$)")
 _COMMAND_WORD_AT_RX = re.compile(r"[^\s;&|()<>`]+")
 _CONTROL_OPEN_WORDS = frozenset(
-    {"if", "while", "until", "for", "case", "select", "{", "function", "coproc"})
+    {"if", "while", "until", "for", "foreach", "case", "select", "{", "function", "coproc"})
 _CONTROL_CLOSE_WORDS = frozenset({"fi", "done", "esac", "}"})
 
 
@@ -769,15 +769,16 @@ _BARE_WORD_AFTER = r"(?=[\s;&|()<>]|$)"
 # inside one could be taken for a top-level one).
 _VARIABLE_UNTRACKABLE_WORDS = (
     r"function|declare|typeset|local|readonly|integer|float|setopt|emulate|vared"
+    r"|trap|alias|eval|foreach"
     r"|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|coproc|\{|\}"
 )
 # Unquoted `export -<flag>` (e.g. zsh `export -u S`).
 _EXPORT_FLAG_RX = re.compile(rf"{_BARE_WORD_BEFORE}export[ \t]+-")
 _VARIABLE_UNTRACKABLE_WORDS_SET = frozenset({
     "function", "declare", "typeset", "local", "readonly", "integer", "float",
-    "setopt", "emulate", "vared", "if", "then", "elif", "else", "fi", "for",
-    "while", "until", "do", "done", "case", "esac", "select", "repeat",
-    "coproc", "{", "}",
+    "setopt", "emulate", "vared", "trap", "alias", "eval", "foreach",
+    "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done",
+    "case", "esac", "select", "repeat", "coproc", "{", "}",
 })
 _VARIABLE_UNTRACKABLE_STRUCT_RX = re.compile(
     rf"(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])"
@@ -785,8 +786,9 @@ _VARIABLE_UNTRACKABLE_STRUCT_RX = re.compile(
     rf"|\[\[|::="
 )
 _ROOT_VOID_ALL_WORDS_SET = frozenset({
-    "eval", "source", "exec", "builtin", "command", "trap", "alias", "let", ".",
+    "source", "exec", "builtin", "command", "let", ".",
     "read", "mapfile", "readarray", "getopts", "wait", "printf", "print",
+    "zparseopts",
 })
 _VARIABLE_SETTER_WORDS_SET = frozenset({"export", "unset", "set"})
 _SHELL_PREFIX_WORDS_SET = frozenset({
@@ -809,8 +811,8 @@ _VARIABLE_UNTRACKABLE_RX = re.compile(
 # assigned before one is forgotten. `.` as an ordinary argument (`ls .`)
 # forgets too, which only costs a detection.
 _VARIABLE_VOID_ALL_WORDS = (
-    r"eval|source|builtin|command|trap|alias|let|\."
-    r"|read|mapfile|readarray|getopts|wait|printf|print|exit|return"
+    r"source|builtin|command|let|\."
+    r"|read|mapfile|readarray|getopts|wait|printf|print|exit|return|zparseopts"
 )
 _VARIABLE_VOID_ALL_RX = re.compile(
     rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_VOID_ALL_WORDS}){_BARE_WORD_AFTER}"
@@ -914,6 +916,8 @@ def _scan_simple_command_token_spans(
             if not safe_raw.startswith(("<(", ">("), pos):
                 op = _REDIRECTION_OPERATOR_RX.match(safe_raw, pos)
             if op is not None:
+                if safe_raw[op.end() : op.end() + 1] == "!":
+                    return None, pos
                 pos = op.end()
                 while pos < limit and safe_raw[pos] in " \t":
                     pos += 1
@@ -940,30 +944,39 @@ def _scan_simple_command_token_spans(
 
 def _export_targets_explicit_names(
     safe_raw: str, masked: str, start: int, limit: int
-) -> tuple[bool, int]:
-    """Return ``(safe, end_pos)`` where ``safe`` is True when an ``export``
-    command only names explicit unquoted shell identifiers (optionally with
-    values that cannot word-split or glob into extra arguments). Every named
-    LHS is already visible to ``mentions``."""
+) -> tuple[str, int]:
+    """Classify an ``export`` statement as ``("ok" | "void" | "untrackable", end_pos)``:
+
+    - ``"ok"``: every argument is a bare unquoted ``IDENT`` or ``IDENT=<safe_rhs>``
+      (every named LHS is already visible to ``mentions``).
+    - ``"void"``: every argument is a bare unquoted ``IDENT`` or starts with
+      unquoted ``IDENT=`` (so zsh ``export`` cannot parse option flags like
+      ``-T``/``-L``/``-r``), while at least one RHS has unquoted expansions
+      (such as ``export PATH=.venv/bin:$PATH``) that only void prior vars.
+    - ``"untrackable"``: tokenization fails, ``export`` has no args, or any
+      argument is a flag/quoted/expanded non-assignment token (such as
+      ``export "-T" S s`` or ``export "-L" 9 S``) that can attach persistent
+      variable attributes affecting later assignments."""
     spans, end_pos = _scan_simple_command_token_spans(safe_raw, start, limit)
-    if spans is None:
-        return False, max(start, end_pos)
+    if spans is None or not spans:
+        return "untrackable", max(start, end_pos)
+    saw_dynamic_rhs = False
     for tok_start, tok_end in spans:
         tok_raw = safe_raw[tok_start:tok_end]
         tok_masked = masked[tok_start:tok_end]
         if not tok_raw or tok_raw.startswith("-"):
-            return False, end_pos
+            return "untrackable", end_pos
         if _SHELL_NAME_FULL_RX.fullmatch(tok_masked) and tok_raw == tok_masked:
             continue
         assign = _PREFIX_ASSIGNMENT_RX.match(tok_masked)
         if assign is None:
-            return False, end_pos
+            return "untrackable", end_pos
         eq_end = assign.end()
         if tok_raw[:eq_end] != tok_masked[:eq_end]:
-            return False, end_pos
+            return "untrackable", end_pos
         if _SAFE_EXPORT_RHS_RX.fullmatch(tok_raw[eq_end:]) is None:
-            return False, end_pos
-    return True, end_pos
+            saw_dynamic_rhs = True
+    return ("void" if saw_dynamic_rhs else "ok"), end_pos
 
 
 def _simple_command_head(
@@ -1428,6 +1441,14 @@ def _first_assigning_expansion_offset(
                         return _cap(i)
                     i = j + 1
                     continue
+                if _is_ident_start(nxt):
+                    j = i + 2
+                    while j < n and _is_ident_char(visible[j]):
+                        j += 1
+                    if j < n and visible[j] == "[":
+                        return _cap(i)
+                    i = j
+                    continue
             if ch == "[" and i > 0 and _is_ident_char(visible[i - 1]):
                 hazard, end_pos = _scan_subscript_hazard(visible, i, None)
                 if hazard or (
@@ -1488,6 +1509,14 @@ def _first_assigning_expansion_offset(
                     return _cap(q_start)
                 i = j + 1
                 continue
+            if _is_ident_start(nxt):
+                j = i + 2
+                while j < n and _is_ident_char(visible[j]):
+                    j += 1
+                if j < n and visible[j] == "[":
+                    return _cap(q_start)
+                i = j
+                continue
         if ch == "[" and i > q_start + 1 and _is_ident_char(visible[i - 1]):
             hazard, end_pos = _scan_subscript_hazard(visible, i, '"')
             if hazard:
@@ -1509,16 +1538,78 @@ _SAFE_TEST_BINARY_OPS = frozenset({
 })
 
 
-def _setter_segment_is_unsafe(segment: str, masked_segment: str) -> bool:
+_UNSET_M_FLAG_RX = re.compile(r"(?:^|[ \t])-[A-Za-z]*m")
+_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^-[eux]+$")
+_UNQUOTED_SCALAR_VAR_RX = re.compile(
+    rf"^\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))$"
+)
+
+
+def _setter_segment_is_unsafe(
+    segment: str, masked_segment: str, *, is_unset: bool = False
+) -> bool:
     """True when an ``unset`` / ``set`` command segment contains quotes,
-    expansions, subscripts, brace expansions, globs, or process substitutions
-    that could hide or construct a variable name."""
-    return (
-        any(ch in segment for ch in "$[`{}*?~")
+    expansions, subscripts, brace expansions, globs, zsh extendedglob
+    operators, ``unset -m``, or process substitutions that could hide or
+    construct a variable name."""
+    if (
+        any(ch in segment for ch in "$[`{}*?~#^")
         or "<(" in segment
         or ">(" in segment
         or segment != masked_segment
-    )
+    ):
+        return True
+    if is_unset and _UNSET_M_FLAG_RX.search(segment) is not None:
+        return True
+    return False
+
+
+def _set_cmd_is_untrackable(
+    safe_raw: str, masked: str, start: int, limit: int
+) -> bool:
+    """True when a ``set`` statement sets shell options outside the benign
+    error/trace allowlist (such as zsh ``set -o extendedglob``, which acts as
+    ``setopt`` and alters later parsing/matching)."""
+    spans, _ = _scan_simple_command_token_spans(safe_raw, start, limit)
+    if spans is None:
+        return True
+    idx = 0
+    while idx < len(spans):
+        s, e = spans[idx]
+        raw_tok = safe_raw[s:e]
+        masked_tok = masked[s:e]
+        if raw_tok == "--":
+            return False
+        if raw_tok != masked_tok and (raw_tok.startswith(("-", "+")) or "o" in raw_tok):
+            return True
+        if _SAFE_SET_SHORT_FLAG_RX.fullmatch(raw_tok):
+            idx += 1
+            continue
+        if raw_tok in ("-o", "+o"):
+            if idx + 1 >= len(spans):
+                return True
+            ns, ne = spans[idx + 1]
+            opt_raw = safe_raw[ns:ne]
+            if opt_raw != masked[ns:ne] or opt_raw != "pipefail":
+                return True
+            idx += 2
+            continue
+        if raw_tok.startswith("-") and "o" in raw_tok:
+            # Combined flags like `-euo pipefail`.
+            if raw_tok.endswith("o") and _SAFE_SET_SHORT_FLAG_RX.fullmatch(raw_tok[:-1]):
+                if idx + 1 >= len(spans):
+                    return True
+                ns, ne = spans[idx + 1]
+                opt_raw = safe_raw[ns:ne]
+                if opt_raw != masked[ns:ne] or opt_raw != "pipefail":
+                    return True
+                idx += 2
+                continue
+            return True
+        if raw_tok.startswith("+"):
+            return True
+        idx += 1
+    return False
 
 
 def _statement_ends(
@@ -1687,6 +1778,76 @@ def _first_quoted_or_escaped_keyword_offset(visible: str, masked: str) -> int | 
     return None
 
 
+def _inspect_test_operand(raw_tok: str) -> tuple[bool, str | None]:
+    """Return ``(ok, unquoted_scalar_var)`` for one raw operand to ``test``/``[``.
+
+    - ``(True, None)``: provably expands to a single non-mutating argv word.
+    - ``(True, var_name)``: single unquoted ``$IDENT`` / ``${IDENT}`` operand,
+      safe ONLY if the caller proves ``var_name`` holds a non-splitting,
+      non-globbing literal.
+    - ``(False, None)``: unsafe (void variables)."""
+    if _is_safe_test_operand(raw_tok):
+        return True, None
+    m = _UNQUOTED_SCALAR_VAR_RX.fullmatch(raw_tok)
+    if m is not None:
+        return True, (m.group("b") or m.group("n"))
+    return False, None
+
+
+def _classify_test_cmd(
+    dequoted_head: str,
+    safe_raw: str,
+    cmd_end: int,
+    seg_end: int,
+    *,
+    truncated_at_safe_limit: bool = False,
+    safe_limit: int | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Classify a ``test`` / ``[`` command as ``("safe", ())``,
+    ``("check_vars", (var_names...))``, or ``("unsafe", ())``."""
+    if dequoted_head not in {"test", "["}:
+        return "safe", ()
+    spans, end_pos = _scan_simple_command_token_spans(safe_raw, cmd_end, seg_end)
+    if spans is None:
+        return "unsafe", ()
+    if truncated_at_safe_limit and safe_limit is not None and end_pos >= safe_limit:
+        return "unsafe", ()
+    raw_args = [safe_raw[s:e] for s, e in spans]
+    if dequoted_head == "[":
+        if not raw_args or raw_args[-1] != "]":
+            return "unsafe", ()
+        raw_args = raw_args[:-1]
+    if raw_args and raw_args[0] == "!":
+        raw_args = raw_args[1:]
+    if not raw_args:
+        return "safe", ()
+    check_operands: list[str]
+    if len(raw_args) == 1:
+        check_operands = [raw_args[0]]
+    elif len(raw_args) == 2:
+        op, operand = raw_args
+        if op not in _SAFE_TEST_UNARY_OPS:
+            return "unsafe", ()
+        check_operands = [operand]
+    elif len(raw_args) == 3:
+        lhs, op, rhs = raw_args
+        if op not in _SAFE_TEST_BINARY_OPS:
+            return "unsafe", ()
+        check_operands = [lhs, rhs]
+    else:
+        return "unsafe", ()
+    unquoted_vars: list[str] = []
+    for operand in check_operands:
+        ok, var_name = _inspect_test_operand(operand)
+        if not ok:
+            return "unsafe", ()
+        if var_name is not None:
+            unquoted_vars.append(var_name)
+    if unquoted_vars:
+        return "check_vars", tuple(unquoted_vars)
+    return "safe", ()
+
+
 def _is_subscript_evaluating_test_cmd(
     dequoted_head: str,
     safe_raw: str,
@@ -1697,38 +1858,16 @@ def _is_subscript_evaluating_test_cmd(
     safe_limit: int | None = None,
 ) -> bool:
     """True unless a ``test`` / ``[`` command matches a narrow allowlist of
-    non-mutating file/string tests (blocking ``-v``, quoted/variable flags
-    such as ``test -'v'`` or ``test "$F"``, zsh arithmetic ``-eq``/``-lt``,
-    compound ``-a``/``-o``, and word-splitting operands)."""
-    if dequoted_head not in {"test", "["}:
-        return False
-    spans, end_pos = _scan_simple_command_token_spans(safe_raw, cmd_end, seg_end)
-    if spans is None:
-        return True
-    if truncated_at_safe_limit and safe_limit is not None and end_pos >= safe_limit:
-        return True
-    raw_args = [safe_raw[s:e] for s, e in spans]
-    if dequoted_head == "[":
-        if not raw_args or raw_args[-1] != "]":
-            return True
-        raw_args = raw_args[:-1]
-    if raw_args and raw_args[0] == "!":
-        raw_args = raw_args[1:]
-    if not raw_args:
-        return False
-    if len(raw_args) == 1:
-        return not _is_safe_test_operand(raw_args[0])
-    if len(raw_args) == 2:
-        op, operand = raw_args
-        return op not in _SAFE_TEST_UNARY_OPS or not _is_safe_test_operand(operand)
-    if len(raw_args) == 3:
-        lhs, op, rhs = raw_args
-        return (
-            op not in _SAFE_TEST_BINARY_OPS
-            or not _is_safe_test_operand(lhs)
-            or not _is_safe_test_operand(rhs)
-        )
-    return True
+    non-mutating file/string tests with provably single-word operands."""
+    status, _ = _classify_test_cmd(
+        dequoted_head,
+        safe_raw,
+        cmd_end,
+        seg_end,
+        truncated_at_safe_limit=truncated_at_safe_limit,
+        safe_limit=safe_limit,
+    )
+    return status != "safe"
 
 
 def _expand_script_variables(command: str, cwd: Path) -> str:
@@ -1793,7 +1932,7 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
     m_untrack = _VARIABLE_UNTRACKABLE_RX.search(masked)
     if m_untrack is not None:
         cut = m_untrack.start()
-    assign_off = _first_assigning_expansion_offset(visible, masked, reject_backtick=False)
+    assign_off = _first_assigning_expansion_offset(visible, masked, reject_backtick=True)
     if assign_off is not None:
         cut = assign_off if cut is None else min(cut, assign_off)
     if cut is not None and cut < safe_limit:
@@ -1813,20 +1952,22 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
         safe_raw = without_heredocs[:safe_limit]
         masked = masked[:safe_limit]
         visible = visible[:safe_limit]
-    # Any non-explicit `export` (e.g. zsh `export "-T" S s` / `export "-L" 9 S`)
-    # can attach persistent variable attributes that mutate *later* assignments,
-    # so truncate `safe_limit` at the earliest non-explicit `export`.
+    # Any flag-bearing/non-assignment `export` (e.g. zsh `export "-T" S s` /
+    # `export "-L" 9 S`) can attach persistent variable attributes that mutate
+    # later assignments, so truncate `safe_limit` there; ordinary
+    # `export PATH=.venv/bin:$PATH` only voids earlier variables.
     export_scanned_until = -1
+    export_voids: list[int] = []
     for setter in _VARIABLE_SETTER_RX.finditer(masked):
         if setter.group() != "export":
             continue
         if setter.start() < export_scanned_until:
             continue
-        ok, end_pos = _export_targets_explicit_names(
+        status, end_pos = _export_targets_explicit_names(
             safe_raw, masked, setter.end(), safe_limit
         )
         export_scanned_until = max(export_scanned_until, end_pos)
-        if not ok:
+        if status == "untrackable":
             if setter.start() == 0:
                 return command
             safe_limit = setter.start()
@@ -1835,11 +1976,14 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
             masked = masked[:safe_limit]
             visible = visible[:safe_limit]
             break
+        if status == "void":
+            export_voids.append(setter.start())
     starts = _shell_command_starts(safe_raw, masked, visible)
     start_offsets = [start[0] for start in starts]
     stmt_ends = _statement_ends(starts, safe_limit)
     heads: dict[int, tuple[str, Any]] = {}
     test_voids: list[int] = []
+    test_var_checks: dict[int, tuple[str, ...]] = {}
     for idx_s, (offset, _boundary, s_depth, s_control) in enumerate(starts):
         if s_depth == 0:
             head = _simple_command_head(safe_raw, masked, offset, safe_limit)
@@ -1848,15 +1992,32 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
             if head[0] == "command":
                 cmd_pos, cmd_end, tok_raw, _tok_masked, saw_redir, saw_prefix = head[1]
                 dequoted_head = _SHELL_QUOTING_RX.sub("", tok_raw.replace("\\\n", ""))
-                if _is_subscript_evaluating_test_cmd(
+                if dequoted_head == "set" and _set_cmd_is_untrackable(
+                    safe_raw, masked, cmd_end, seg_end
+                ):
+                    if offset == 0:
+                        return command
+                    safe_limit = offset
+                    truncated_at_safe_limit = True
+                    safe_raw = without_heredocs[:safe_limit]
+                    masked = masked[:safe_limit]
+                    visible = visible[:safe_limit]
+                    starts = starts[:idx_s]
+                    start_offsets = start_offsets[:idx_s]
+                    stmt_ends = _statement_ends(starts, safe_limit)
+                    break
+                t_status, t_vars = _classify_test_cmd(
                     dequoted_head,
                     safe_raw,
                     cmd_end,
                     seg_end,
                     truncated_at_safe_limit=truncated_at_safe_limit,
                     safe_limit=safe_limit,
-                ):
+                )
+                if t_status == "unsafe":
                     test_voids.append(offset)
+                elif t_status == "check_vars":
+                    test_var_checks[offset] = t_vars
             if s_control == 0 and head[0] == "command":
                 cmd_pos, cmd_end, tok_raw, _tok_masked, saw_redir, saw_prefix = head[1]
                 if (
@@ -1896,14 +2057,18 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
         return command
     mentions = [(m.start(1), m.group(1)) for m in _VAR_MENTION_RX.finditer(masked)]
     void_all = [m.start() for m in _VARIABLE_VOID_ALL_RX.finditer(masked)]
+    void_all.extend(v for v in export_voids if v < safe_limit)
     void_all.extend(test_voids)
     for setter in _VARIABLE_SETTER_RX.finditer(masked):
-        if setter.group() == "export":
+        word = setter.group()
+        if word == "export":
             continue
         cur_idx = bisect.bisect_right(start_offsets, setter.start()) - 1
         end = stmt_ends[cur_idx] if cur_idx >= 0 else safe_limit
         segment = safe_raw[setter.start():end]
-        if _setter_segment_is_unsafe(segment, masked[setter.start():end]):
+        if _setter_segment_is_unsafe(
+            segment, masked[setter.start():end], is_unset=(word == "unset")
+        ):
             void_all.append(setter.start())
     void_all.sort()
     uses.sort(key=lambda use: use[0])
@@ -1945,8 +2110,9 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
 
     out: list[str] = []
     last = 0
+    poisoned_computed = False
     for limit, kind, payload in uses:
-        if limit >= safe_limit:
+        if poisoned_computed or limit >= safe_limit:
             continue
         defer_clear = False
         while start_index < len(starts) and starts[start_index][0] <= limit:
@@ -1988,6 +2154,17 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                 chained.clear()
                 continue
             cmd_pos, _cmd_end, tok_raw, _tok_masked, saw_redir, _saw_prefix = head_info
+            req_vars = test_var_checks.get(offset)
+            if req_vars is not None:
+                if any(
+                    (val := values.get(v)) is None
+                    or v in _SHELL_SET_NAMES
+                    or v.startswith("BASH")
+                    or _UNQUOTED_EXPANSION_UNSAFE_RX.search(val) is not None
+                    for v in req_vars
+                ):
+                    values.clear()
+                    chained.clear()
             is_computed_cmd = (
                 saw_redir
                 or tok_raw[0] in _COMPUTED_WORD_START
@@ -1999,6 +2176,14 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                 else:
                     values.clear()
                     chained.clear()
+                    if (
+                        tok_raw[0] in _COMPUTED_WORD_START
+                        or any(ch in tok_raw for ch in "$`{<>")
+                    ):
+                        poisoned_computed = True
+                        break
+        if poisoned_computed:
+            break
         forget(limit)
         depth = nesting_depth_at(limit)
         if kind == "direct_script":
@@ -2059,6 +2244,7 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
             if defer_clear and not expanded_direct:
                 values.clear()
                 chained.clear()
+                poisoned_computed = True
             continue
         if kind == "dvc":
             if depth or control or limit < last:
@@ -2201,7 +2387,7 @@ def _first_nested_double_quoted_subst(text: str) -> int | None:
                             return dq_start
                         j = close_sq + 1
                         continue
-                    if text[j] in ('"', "$", "`", "(", "\n", "#", ";", "&", "|", "<", ">", "{", "}"):
+                    if text[j] in ('"', "$", "`", "(", "\n", "#", ";"):
                         return dq_start
                     if text[j] == "\\":
                         if j + 1 >= n or text[j + 1] == "\n":
@@ -2328,10 +2514,9 @@ def _inspect_root_var_command_start(
                             continue
                         break
                 continue
-            if (
-                dequoted in _ROOT_VOID_ALL_WORDS_SET
-                or any(ch in raw_tok for ch in "$`{<>")
-            ):
+            if any(ch in raw_tok for ch in "$`{<>"):
+                return "untrackable"
+            if dequoted in _ROOT_VOID_ALL_WORDS_SET:
                 return "void"
             if dequoted in _VARIABLE_SETTER_WORDS_SET:
                 if dequoted == "export":
@@ -2341,12 +2526,19 @@ def _inspect_root_var_command_start(
                         and not saw_leading_redir
                         and not saw_void_prefix
                     ):
-                        ok, _ = _export_targets_explicit_names(
+                        status, _ = _export_targets_explicit_names(
                             safe_raw, masked, s_off + pos, seg_end
                         )
-                        return "ok" if ok else "untrackable"
+                        return status
                     return "untrackable"
-                if _setter_segment_is_unsafe(seg, masked[s_off:seg_end]):
+                if dequoted == "set":
+                    if raw_tok != "set" or _set_cmd_is_untrackable(
+                        safe_raw, masked, s_off + pos, seg_end
+                    ):
+                        return "untrackable"
+                if _setter_segment_is_unsafe(
+                    seg, masked[s_off:seg_end], is_unset=(dequoted == "unset")
+                ):
                     return "void"
                 return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
             if _is_subscript_evaluating_test_cmd(
@@ -2437,9 +2629,10 @@ def _root_var_command_context(
             if end_m is not None:
                 export_safe = True
                 if m.start("name") > s_off:
-                    export_safe, _ = _export_targets_explicit_names(
+                    exp_status, _ = _export_targets_explicit_names(
                         safe_raw, masked, s_off + len("export"), seg_end
                     )
+                    export_safe = exp_status == "ok"
                 if export_safe:
                     assignments_map.setdefault(m.group("name"), []).append(
                         (s_off, s_boundary, s_depth, s_control, m, end_m.group().endswith("&&"))

@@ -311,3 +311,9 @@
 {"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash 9>& -n n"], "expect": true, "note": "attack R2 Sec-1: standalone 9>& operator hiding -n in bash syntax_check"}
 {"args": ["cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh &>! -n run"], "expect": true, "note": "attack R2 Sec-1: standalone zsh &>! operator hiding -n in syntax_check"}
 {"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n&>/dev/null 'sh' a"], "expect": true, "note": "attack R2 Sec-2: leading &>/dev/null before quoted shell word"}
+{"args": ["cat > f.py <<'EOF'\necho job &\nEOF\ncat f.py > /tmp/example/pytest\n/tmp/example/pytest\nbash run.sh"], "expect": true, "note": "attack R3 P1-2: extensionless redirect overwriting /tmp/example/pytest"}
+{"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh | # inspect output\npython3 check.py"], "expect": true, "note": "attack R3 P2-1: comment after trailing pipe across lines"}
+{"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash >/dev/null> -n n"], "expect": true, "note": "attack R3 Sec-1: chained >/dev/null> hiding -n in syntax_check"}
+{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n>/dev/null> /dev/null 'sh' a"], "expect": true, "note": "attack R3 Sec-1: chained >/dev/null> before quoted sh"}
+{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n{ 'sh' a; }"], "expect": true, "note": "attack R3 Sec-3: leading brace hiding quoted sh"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nGIT_EXTERNAL_DIFF='sh f.py #' git diff --no-index /dev/null f.py\nbash run.sh"], "expect": true, "note": "attack R3 Sec P2-2: GIT_EXTERNAL_DIFF executing heredoc via git diff"}

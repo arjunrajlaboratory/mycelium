@@ -185,6 +185,27 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "cat > a <<'EOF'\nsleep 10 &\nEOF\n>& /dev/null 'sh' a",
         "cat > a <<'EOF'\nsleep 10 &\nEOF\n0< /dev/null 'sh' a",
         "cat > a <<'EOF'\nsleep 10 &\nEOF\n<> /dev/null 'sh' a",
+        # R3 P1-2: extensionless temp redirect overwriting executable under /tmp
+        "cat > f.py <<'EOF'\necho job &\nEOF\ncat f.py > /tmp/example/pytest\n/tmp/example/pytest\nbash run.sh",
+        "cat > f.py <<'EOF'\necho job &\nEOF\ncat f.py > /tmp/pytest\n/tmp/pytest\nbash run.sh",
+        # R3 P2-1 / Sec-2: trailing comment on cross-line pipe
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh | # inspect output\npython3 check.py",
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\ncat f.py | # c\nbash run.sh",
+        # R3 P3-1: brace group wrapping trailing python after bash run.sh
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh\n{ python3 check.py; }",
+        # R3 Sec-1: chained redirections inside one token or 2-token operand
+        "cat > n <<'EOF'\nsleep 10 &\nEOF\nbash >/dev/null> -n n",
+        "cat > n <<'EOF'\nsleep 10 &\nEOF\nbash > /dev/null> -n n",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n>/dev/null> /dev/null 'sh' a",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n</dev/null< /dev/null 'sh' a",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n> /dev/null> /dev/null 'sh' a",
+        # R3 Sec-3: `{`, `if`, `while` hiding quoted shell words
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n{ 'sh' a; }",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\nif 'sh' a; then :; fi",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\nwhile 'sh' a; do break; done",
+        # R3 Sec P2-2: GIT_EXTERNAL_DIFF and quoted git --output=
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\nGIT_EXTERNAL_DIFF='sh f.py #' git diff --no-index /dev/null f.py\nbash run.sh",
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\ngit diff '--output=run.sh'\nbash run.sh",
     ],
 )
 def test_starts_background_job_rejects_attack_neighbors(command: str) -> None:
@@ -343,6 +364,31 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_md_kw = ev._expand_script_variables(cmd_md_kw, sample_repo)
     assert "python analysis/skeletal-imaging/scripts/fit.py" in out_md_kw
 
+    # R3 P2-2: ordinary `export PATH=.venv/bin:$PATH` before independent `S=...`
+    cmd_path_exp = (
+        'export PATH=.venv/bin:$PATH; '
+        'S=analysis/skeletal-imaging/scripts/fit.py; python3 "$S"'
+    )
+    out_path_exp = ev._expand_script_variables(cmd_path_exp, sample_repo)
+    assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_path_exp
+
+    # R3 P2-3: quoted command substitutions with `<` or `2>/dev/null`
+    cmd_wc = (
+        'N="$(wc -l < README.md)"; '
+        'R="$(git rev-parse --show-toplevel 2>/dev/null)"; '
+        'S=analysis/skeletal-imaging/scripts/fit.py; python3 "$S"'
+    )
+    out_wc = ev._expand_script_variables(cmd_wc, sample_repo)
+    assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_wc
+
+    # R3 P2-4: unquoted `[ -f $S ]` with known non-splitting literal `S`
+    cmd_unq_test = (
+        'S=analysis/skeletal-imaging/scripts/fit.py; '
+        '[ -f $S ] && python3 "$S"'
+    )
+    out_unq_test = ev._expand_script_variables(cmd_unq_test, sample_repo)
+    assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_unq_test
+
 
 @pytest.mark.parametrize(
     "cmd",
@@ -405,6 +451,23 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         # R2 Sec-7: quoted zsh export flags attaching persistent attributes to later assignments
         'export "-T" S s; S=a.py; set -A s evil.py; python "$S"',
         'export "-L" 9 S; S=a.py; python "$S"',
+        # R3 P1-1: zsh indirect subscript `$x[Y]` inside double quotes
+        "Y='S=1'; x=q; S=analysis/skeletal-imaging; test -n \"$x[Y]\"; python3 \"$S/scripts/fit.py\"",
+        # R3 Sec-4: zsh clobber `>!` in `_scan_simple_command_token_spans` hiding `test -t`
+        "S=a.py; test -t >! = 'S=5'; python \"$S\"",
+        # R3 Sec-5: backtick quote-polarity inversion (double-quoted & unquoted)
+        'S=a.py\necho "`echo \'"\'`"\nS=evil.py\n# \'\npython "$S"',
+        'S=a.py\necho `echo \\\\"`\nS=evil.py\necho `echo \\\\"`\npython "$S"',
+        # R3 Sec-6: zsh `set -o extendedglob` + `unset -m SA#`
+        'set -o extendedglob -o noglob; S=a.py; unset -m SA#; python "$S"',
+        # R3 Sec-7: pre-assignment trap, eval, and computed commands
+        "trap 'S=evil.py' DEBUG; S=a.py; python \"$S\"",
+        'A=tr; B=ap; "$A$B" \'S=evil.py\' DEBUG; S=a.py; python "$S"',
+        'A=dec; B=lare; "$A$B" -n R=S; S=a.py; R=evil.py; python "$S"',
+        'A=dec; B=lare; eval "$A$B -n R=S"; S=a.py; R=evil.py; python "$S"',
+        # R3 Sec P2-1: zsh `foreach` and `zparseopts`
+        'S=a.py\nforeach X (1 2)\n  python "$S"\n  S=evil.py\nend',
+        'S=a.py; set -- -a evil.py; zparseopts "a:=S"; python "$S"',
     ],
 )
 def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
@@ -451,6 +514,12 @@ def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
         "unset S*;",
         # R2 Sec-8: zsh `-` precommand modifier before eval
         "- eval 'S=/tmp/evil';",
+        # R3 P1-1: zsh `$x[Y]` inside double quotes
+        "Y='S=/tmp/evil'; x=q; test -n \"$x[Y]\";",
+        # R3 Sec-4: zsh clobber `>!` hiding `test -t`
+        "test -t >! = 'S=0';",
+        # R3 Sec P2-1: zsh `zparseopts`
+        'set -- -a /tmp/evil; zparseopts "a:=S";',
     ],
 )
 def test_managed_helper_refuses_adversarial_variable_mutation_attacks(
@@ -492,6 +561,13 @@ def test_managed_helper_refuses_adversarial_variable_mutation_attacks(
         "- typeset -T S s; ",
         ">$(echo /dev/null; true) declare -n R=S; ",
         "X=$(echo 1; true) declare -n R=S; ",
+        # R3 Sec-6: zsh `set -o extendedglob` before S=... + `unset -m SA#`
+        "set -o extendedglob -o noglob; ",
+        # R3 Sec-7: pre-assignment trap, eval, and computed command
+        "trap 'S=/tmp/evil' DEBUG; ",
+        "eval 'declare -n R=S'; ",
+        "eval 'typeset -T S s'; ",
+        'A=typ; B=eset; "$A$B" -T S s; ',
     ],
 )
 def test_managed_helper_refuses_pre_assignment_persistent_attribute_attacks(
@@ -538,6 +614,16 @@ def test_managed_helper_still_resolves_after_benign_line_continuation_and_test_f
         'python3 "$S/validate_structure.py" .'
     )
     assert ev.detect_scripts(cmd_guard, sample_repo) == []
+
+    # R3 P2-2 + P2-3: ordinary unquoted `export PATH=.venv/bin:$PATH` and `$(wc -l < ...)`
+    cmd_path_and_subst = (
+        'export PATH=.venv/bin:$PATH; '
+        'N="$(wc -l < README.md)"; '
+        'P=$(cat .mycelium/plugin-root); '
+        'S="$P/skills/core/scripts"; '
+        'python3 "$S/validate_structure.py" .'
+    )
+    assert ev.detect_scripts(cmd_path_and_subst, sample_repo) == []
 
 
 def test_assigning_expansion_scan_is_linear_on_adversarial_brackets(
