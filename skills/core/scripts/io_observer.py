@@ -3788,7 +3788,7 @@ _SOURCE_WORD_RX = re.compile(r"(?<![^\s()`])(?:source|\.)(?=[ \t<>])")
 # a file just written by `cat` or `tee` (even without a `.sh` suffix/shebang).
 _LATER_SHELL_RX = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:(?:ba|z|da|k|c|tc|fi)?sh|source|eval|exec)(?=[\s;&|()`<>]|$)"
-    r"|(?:^|[;&|()`]|(?<![^\s;&|()`])(?:then|do|else|elif|!))[ \t]*\.(?=[ \t])"
+    r"|(?:^|[;&|()`]|(?<![^\s;&|()`])(?:if|while|until|then|do|else|elif|!|builtin|command|time|noglob|nocorrect|\{))[ \t]*\.(?=[ \t])"
 )
 _REDIRECT_OP_RX = re.compile(r"^[0-9]*>>?$")
 _REDIRECT_ATTACHED_RX = re.compile(r"^[0-9]*>>?.+")
@@ -4251,7 +4251,7 @@ def _line_poison_is_only_safe_for(
         masked_line[: operator.start()],
     )
     leading, final = segments[:-1], segments[-1]
-    if _has_poison(final.masked):
+    if (leading and leading[-1].sep_after == "||") or _has_poison(final.masked):
         return False
     return _validate_leading_segments(leading, require_valid_commands=True)
 
@@ -5152,6 +5152,8 @@ def _command_may_alias_or_write_shell_script(
             segs = _split_top_list(
                 raw_line[: op.start()], top_line[: op.start()], masked[: op.start()]
             )
+            if len(segs) >= 2 and segs[-2].sep_after == "||":
+                return True
             for seg in segs[:-1]:
                 for s_raw, s_top, s_prev, s_next in _split_segs(
                     seg.raw, seg.top, trailing_sep=seg.sep_after or ""
@@ -5235,7 +5237,7 @@ def _heredoc_is_non_poisoning_data_writer(
     top_tail = top[operator.end():]
     segments = _split_top_list(raw_head, top_head, masked_head)
     leading, final = segments[:-1], segments[-1]
-    if _has_poison(final.masked):
+    if (leading and leading[-1].sep_after == "||") or _has_poison(final.masked):
         return False
     if not _validate_leading_segments(
         leading, require_valid_commands=True, forbid_state_mutation=True
@@ -5286,7 +5288,7 @@ def _heredoc_is_allowlisted_non_shell_data(
     top_tail = top[operator.end():]
     segments = _split_top_list(raw_head, top_head, masked_head)
     leading, final = segments[:-1], segments[-1]
-    if _has_poison(final.masked):
+    if (leading and leading[-1].sep_after == "||") or _has_poison(final.masked):
         return False
     if not _validate_leading_segments(leading, require_valid_commands=True):
         return False
@@ -5332,7 +5334,7 @@ def _heredoc_read_as_data(
     top_tail = top[operator.end():]
     segments = _split_top_list(raw_head, top_head, masked_head)
     leading, final = segments[:-1], segments[-1]
-    if _has_poison(final.masked):
+    if (leading and leading[-1].sep_after == "||") or _has_poison(final.masked):
         return False
     if not _validate_leading_segments(leading, require_valid_commands=True):
         return False

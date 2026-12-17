@@ -212,6 +212,12 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         # R5 P1-2: git option argument masquerading as `--` terminator
         "cat > f.py <<'EOF'\n:; echo child &\nEOF\ngit diff --no-index -I -- --output=run.sh /dev/null f.py\nbash run.sh",
         'cat > f.py <<\'EOF\'\n:; echo child &\nEOF\ngit diff -I -- "$OPT" /dev/null f.py\nbash run.sh',
+        # R7 P1: `||` directly guarding a heredoc opener + wrapped `.` sourcing
+        "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
+        "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
+        "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
+        "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
+        "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
     ],
 )
 def test_starts_background_job_rejects_attack_neighbors(command: str) -> None:
@@ -427,10 +433,11 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         out_scalar = ev._expand_script_variables(cmd_scalar, sample_repo)
         assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_scalar, test_guard
 
-    # R6 P2-2: non-mutating POSIX prefix/suffix trimming `${S%.py}` / `${S##*/}`
+    # R6 P2-2 + R7 P2: non-mutating POSIX prefix/suffix trimming (including inside `[ -d ... ]`)
     for trim_cmd in (
         'S=analysis/skeletal-imaging/scripts/fit.py; LOG=${S%.py}.log; python3 "$S"',
         'S=analysis/skeletal-imaging/scripts/fit.py; echo "${S##*/}"; python3 "$S"',
+        'S=analysis/skeletal-imaging/scripts/fit.py; [ -d "${S%/*}" ] && python3 "$S"',
     ):
         out_trim = ev._expand_script_variables(trim_cmd, sample_repo)
         assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_trim, trim_cmd

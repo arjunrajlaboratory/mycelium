@@ -1417,9 +1417,14 @@ def _first_assigning_expansion_offset(
     - ANSI-C ``$'...'`` / locale ``$"..."`` outside quotes
     - backticks outside single quotes (when ``reject_backtick`` is True)
     - arithmetic ``((`` / ``$[`` outside single quotes
-    - non-plain parameter expansions ``${...}`` (anything other than
-      ``${IDENT}``, blocking ``:=``, ``::=``, ``[``, quotes inside ``${...}``,
-      and zsh expansion flags like ``${(e)X}``) outside single quotes
+    - parameter expansions ``${...}`` other than plain scalar parameters
+      (``${IDENT}``, ``${0}``..``${99}``, ``${?}``/``${#}``/``${$}``/``${!}``/
+      ``${-}``/``${_}``) or non-mutating POSIX prefix/suffix trimming
+      (``${IDENT%pat}``/``${IDENT%%pat}``/``${IDENT#pat}``/``${IDENT##pat}``
+      with plain literal/glob pattern characters only) outside single quotes
+    - any ``[`` following an unbraced ``$`` in the same unquoted word or
+      non-whitespace double-quoted token (blocking zsh subscripts such as
+      ``$x[Y]``, ``$#x[Y]``, ``$0[Y]``, and Unicode ``$série[Y]``)
     - mid-word ``\\<newline>`` line continuations (or any ``\\<newline>``
       inside double quotes) that could splice assigning tokens across lines
     - subscript expressions ``IDENT[...]`` that are unclosed, contain a
@@ -1724,7 +1729,9 @@ def _is_safe_test_operand(raw_tok: str) -> bool:
                         return False
                     nxt = raw_tok[j + 1]
                     if nxt == "{":
-                        braced_end = _scan_braced_plain_param_end(raw_tok, j + 1)
+                        braced_end = _scan_braced_plain_param_end(
+                            raw_tok, j + 1, allow_trim=True
+                        )
                         if braced_end is None:
                             return False
                         j = braced_end
