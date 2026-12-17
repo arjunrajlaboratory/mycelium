@@ -395,8 +395,9 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_unq_test = ev._expand_script_variables(cmd_unq_test, sample_repo)
     assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_unq_test
 
-    # R4 P2-1: common `set` options (`set +e`, `set -Eeuo pipefail`, `set -o errexit`, `set -o nounset`)
+    # R4 P2-1 + R6 P2-3: common `set` options (`set -a`, `set +e`, `set -Eeuo pipefail`, ...)
     for set_prefix in (
+        "set -a;",
         "set +e;",
         "set -Eeuo pipefail;",
         "set -o errexit -o nounset;",
@@ -410,13 +411,29 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_qexe = ev._expand_script_variables(cmd_quoted_exe, sample_repo)
     assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_qexe
 
-    # R4 P2-3 + R5 P2-1: safe quoted scalar special/positional parameters in `test`/`[`
-    for test_guard in ('true; [ "$?" = 0 ]', '[ -z "$1" ]', '[ -z "${1}" ]', '[ "$#" = 0 ]', '[ "${?}" = 0 ]'):
+    # R4 P2-3 + R5 P2-1 + R6 P2-1: safe quoted scalar special/positional & numeric status guards
+    for test_guard in (
+        'true; [ "$?" = 0 ]',
+        'true; [ "$?" -eq 0 ]',
+        '[ "$#" -ge 0 ]',
+        '[ -z "$1" ]',
+        '[ -z "${1}" ]',
+        '[ "$#" = 0 ]',
+        '[ "${?}" = 0 ]',
+    ):
         cmd_scalar = (
             f'S=analysis/skeletal-imaging/scripts/fit.py; {test_guard} && python3 "$S"'
         )
         out_scalar = ev._expand_script_variables(cmd_scalar, sample_repo)
         assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_scalar, test_guard
+
+    # R6 P2-2: non-mutating POSIX prefix/suffix trimming `${S%.py}` / `${S##*/}`
+    for trim_cmd in (
+        'S=analysis/skeletal-imaging/scripts/fit.py; LOG=${S%.py}.log; python3 "$S"',
+        'S=analysis/skeletal-imaging/scripts/fit.py; echo "${S##*/}"; python3 "$S"',
+    ):
+        out_trim = ev._expand_script_variables(trim_cmd, sample_repo)
+        assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_trim, trim_cmd
 
 
 @pytest.mark.parametrize(
@@ -490,6 +507,11 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         "Y='D=1'; x=q; D=analysis/skeletal-imaging; echo \"$+$x[Y]\"; python3 \"$D/scripts/fit.py\"",
         "D=analysis/skeletal-imaging; echo \"$+${D::=1}\"; python3 \"$D/scripts/fit.py\"",
         "D=analysis/skeletal-imaging; echo \"$#${D::=1}\"; python3 \"$D/scripts/fit.py\"",
+        # R6 P1-1: Unicode zsh parameter name with subscript (`$série[Y]`, `série[Y]=1`)
+        "Y='D=1'; D=analysis/skeletal-imaging; echo \"$série[Y]\"; python3 \"$D/scripts/fit.py\"",
+        "Y='D=1'; D=analysis/skeletal-imaging; série[Y]=1; python3 \"$D/scripts/fit.py\"",
+        # R6 P2-1 attack neighbor: non-numeric operand in `-eq` still rejected
+        'X="S=5"; S=analysis/skeletal-imaging/scripts/fit.py; [ "$X" -eq 0 ] && python3 "$S"',
         # R3 Sec-4: zsh clobber `>!` in `_scan_simple_command_token_spans` hiding `test -t`
         "S=a.py; test -t >! = 'S=5'; python \"$S\"",
         # R3 Sec-5: backtick quote-polarity inversion (double-quoted & unquoted)
@@ -553,11 +575,12 @@ def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
         "- eval 'S=/tmp/evil';",
         # R3 P1-1: zsh `$x[Y]` inside double quotes
         "Y='S=/tmp/evil'; x=q; test -n \"$x[Y]\";",
-        # R4 P1-1 + R5 P1-1: zsh `$#x[Y]`, `$0[Y]`, `$+$x[Y]`, `$+${S::=/tmp/evil}`
+        # R4 P1-1 + R5 P1-1 + R6 P1-1: zsh `$#x[Y]`, `$0[Y]`, `$+$x[Y]`, `$+${S::=/tmp/evil}`, `$série[Y]`
         "Y='S=/tmp/evil'; x=q; echo \"$#x[Y]\";",
         "Y='S=/tmp/evil'; echo \"$0[Y]\";",
         "Y='S=/tmp/evil'; x=q; echo \"$+$x[Y]\";",
         'echo "$+${S::=/tmp/evil}";',
+        "Y='S=/tmp/evil'; echo \"$série[Y]\";",
         # R3 Sec-4: zsh clobber `>!` hiding `test -t`
         "test -t >! = 'S=0';",
         # R3 Sec P2-1: zsh `zparseopts`

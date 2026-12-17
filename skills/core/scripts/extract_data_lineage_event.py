@@ -1312,22 +1312,29 @@ def _literal_statement(command: str, start: int) -> tuple[str | None, bool]:
             end.group().endswith("&&"))
 
 
-_ZSH_PARAM_MOD_CHARS = frozenset("#+~=^")
 _SCALAR_SPECIAL_PARAM_CHARS = frozenset("?#$!-_")
-_ALL_SPECIAL_PARAM_CHARS = frozenset("@*?#$!-_")
+_SAFE_TRIM_PAT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./*@?+-"
+)
 
 
-def _scan_braced_plain_param_end(text: str, lbrace_pos: int) -> int | None:
+def _scan_braced_plain_param_end(
+    text: str, lbrace_pos: int, *, allow_trim: bool = False
+) -> int | None:
     """If ``text[lbrace_pos:]`` is a plain braced scalar parameter
     (``{IDENT}``, ``{0}``..``{99}``, or ``{?}``/``{#}``/``{$}``/``{!}``/
-    ``{-}``/``{_}`` — never ``{@}``, ``{*}``, ``{x:=...}``, ``{x[...]}``,
-    or zsh flags ``{(e)X}``), return the offset immediately after ``}``;
-    else None."""
+    ``{-}``/``{_}`` — or, when ``allow_trim`` is True, non-mutating POSIX
+    prefix/suffix trimming ``{IDENT%pat}``/``{IDENT%%pat}``/``{IDENT#pat}``/
+    ``{IDENT##pat}`` with plain literal/glob pattern characters only; never
+    ``{@}``, ``{*}``, ``{x:=...}``, ``{x[...]}``, or zsh flags ``{(e)X}``),
+    return the offset immediately after ``}``; else None."""
     n = len(text)
     k = lbrace_pos + 1
     if k >= n:
         return None
+    is_ident = False
     if _is_ident_start(text[k]):
+        is_ident = True
         k += 1
         while k < n and _is_ident_char(text[k]):
             k += 1
@@ -1339,46 +1346,16 @@ def _scan_braced_plain_param_end(text: str, lbrace_pos: int) -> int | None:
         k += 1
     else:
         return None
+    if allow_trim and is_ident and k < n and text[k] in ("%", "#"):
+        op_ch = text[k]
+        k += 1
+        if k < n and text[k] == op_ch:
+            k += 1
+        while k < n and text[k] in _SAFE_TRIM_PAT_CHARS:
+            k += 1
     if k >= n or text[k] != "}":
         return None
     return k + 1
-
-
-def _scan_dollar_param_end(text: str, dollar_pos: int) -> int | None:
-    """If ``text[dollar_pos:]`` begins an unbraced parameter expansion
-    (``$IDENT``, ``$0``, ``$1``, ``$?``, ``$$``, or zsh modified forms like
-    ``$#x``, ``$~x``, ``$=x``, ``$+x``, ``$^x``), return the offset
-    immediately after the parameter token; else None.
-
-    Never skips over a subsequent ``$`` (or ``{``/``(``/quote) after a zsh
-    modifier char so adjacent expansions like ``$+$x[Y]`` or ``$+${D::=1}``
-    are always scanned starting at the second ``$``."""
-    n = len(text)
-    j = dollar_pos + 1
-    if j >= n:
-        return None
-    saw_mod = False
-    while j < n and text[j] in _ZSH_PARAM_MOD_CHARS:
-        saw_mod = True
-        j += 1
-    if j >= n:
-        return (dollar_pos + 2) if saw_mod and text[dollar_pos + 1] == "#" else None
-    ch = text[j]
-    if _is_ident_start(ch):
-        j += 1
-        while j < n and _is_ident_char(text[j]):
-            j += 1
-        return j
-    if "0" <= ch <= "9":
-        j += 1
-        while j < n and "0" <= text[j] <= "9":
-            j += 1
-        return j
-    if ch in _ALL_SPECIAL_PARAM_CHARS and (not saw_mod or ch != "$"):
-        return j + 1
-    if saw_mod and ch not in ("$", "{", "(", "`", "'", '"') and text[dollar_pos + 1] == "#":
-        return dollar_pos + 2
-    return None
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -1465,12 +1442,16 @@ def _first_assigning_expansion_offset(
 
     quote: str | None = None
     q_start = -1
+    saw_dollar_in_word = False
+    saw_dollar_in_dq = False
     i = 0
     while i < n:
         if best is not None and i >= best:
             break
         ch = visible[i]
         if quote is None:
+            if ch in " \t\n;|&()<>":
+                saw_dollar_in_word = False
             if ch == "\\":
                 if i + 1 >= n:
                     return _cap(i)
@@ -1487,6 +1468,7 @@ def _first_assigning_expansion_offset(
             if ch == '"':
                 quote = '"'
                 q_start = i
+                saw_dollar_in_dq = False
                 i += 1
                 continue
             if reject_backtick and ch == "`":
@@ -1500,29 +1482,32 @@ def _first_assigning_expansion_offset(
                 if nxt == "(" and i + 2 < n and visible[i + 2] == "(":
                     return _cap(i)
                 if nxt == "{":
-                    braced_end = _scan_braced_plain_param_end(visible, i + 1)
+                    braced_end = _scan_braced_plain_param_end(
+                        visible, i + 1, allow_trim=True
+                    )
                     if braced_end is None:
                         return _cap(i)
+                    saw_dollar_in_word = False
                     i = braced_end
                     continue
-                param_end = _scan_dollar_param_end(visible, i)
-                if param_end is not None:
-                    if param_end < n and visible[param_end] == "[":
-                        return _cap(i)
-                    i = param_end
-                    continue
-            if ch == "[" and i > 0 and _is_ident_char(visible[i - 1]):
-                hazard, end_pos = _scan_subscript_hazard(visible, i, None)
-                if hazard or (
-                    end_pos < n
-                    and (
-                        visible[end_pos] == "="
-                        or visible[end_pos : end_pos + 2] in ("+=", "\\\n")
-                    )
-                ):
-                    return _cap(i - 1)
-                i = end_pos
+                saw_dollar_in_word = True
+                i += 1
                 continue
+            if ch == "[":
+                if saw_dollar_in_word:
+                    return _cap(i)
+                if i > 0 and (visible[i - 1].isalnum() or visible[i - 1] == "_"):
+                    hazard, end_pos = _scan_subscript_hazard(visible, i, None)
+                    if hazard or (
+                        end_pos < n
+                        and (
+                            visible[end_pos] == "="
+                            or visible[end_pos : end_pos + 2] in ("+=", "\\\n")
+                        )
+                    ):
+                        return _cap(i - 1)
+                    i = end_pos
+                    continue
             i += 1
             continue
         if quote == "'":
@@ -1531,7 +1516,9 @@ def _first_assigning_expansion_offset(
                 q_start = -1
                 i += 1
                 continue
-            if ch == "[" and i > q_start + 1 and _is_ident_char(visible[i - 1]):
+            if ch == "[" and i > q_start + 1 and (
+                visible[i - 1].isalnum() or visible[i - 1] == "_"
+            ):
                 hazard, end_pos = _scan_subscript_hazard(visible, i, "'")
                 if hazard:
                     return _cap(q_start)
@@ -1540,6 +1527,8 @@ def _first_assigning_expansion_offset(
             i += 1
             continue
         # quote == '"'
+        if ch in " \t\n":
+            saw_dollar_in_dq = False
         if ch == "\\":
             if i + 1 >= n or visible[i + 1] == "\n":
                 return _cap(q_start)
@@ -1548,6 +1537,7 @@ def _first_assigning_expansion_offset(
         if ch == '"':
             quote = None
             q_start = -1
+            saw_dollar_in_dq = False
             i += 1
             continue
         if reject_backtick and ch == "`":
@@ -1561,23 +1551,26 @@ def _first_assigning_expansion_offset(
             if nxt == "(" and i + 2 < n and visible[i + 2] == "(":
                 return _cap(q_start)
             if nxt == "{":
-                braced_end = _scan_braced_plain_param_end(visible, i + 1)
+                braced_end = _scan_braced_plain_param_end(
+                    visible, i + 1, allow_trim=True
+                )
                 if braced_end is None:
                     return _cap(q_start)
+                saw_dollar_in_dq = False
                 i = braced_end
                 continue
-            param_end = _scan_dollar_param_end(visible, i)
-            if param_end is not None:
-                if param_end < n and visible[param_end] == "[":
-                    return _cap(q_start)
-                i = param_end
-                continue
-        if ch == "[" and i > q_start + 1 and _is_ident_char(visible[i - 1]):
-            hazard, end_pos = _scan_subscript_hazard(visible, i, '"')
-            if hazard:
-                return _cap(q_start)
-            i = end_pos
+            saw_dollar_in_dq = True
+            i += 1
             continue
+        if ch == "[":
+            if saw_dollar_in_dq:
+                return _cap(q_start)
+            if i > q_start + 1 and (visible[i - 1].isalnum() or visible[i - 1] == "_"):
+                hazard, end_pos = _scan_subscript_hazard(visible, i, '"')
+                if hazard:
+                    return _cap(q_start)
+                i = end_pos
+                continue
         i += 1
     if quote is not None:
         return _cap(q_start)
@@ -1591,12 +1584,18 @@ _SAFE_TEST_UNARY_OPS = frozenset({
 _SAFE_TEST_BINARY_OPS = frozenset({
     "=", "==", "!=", "-nt", "-ot", "-ef",
 })
+_SAFE_TEST_NUMERIC_OPS = frozenset({
+    "-eq", "-ne", "-lt", "-le", "-gt", "-ge",
+})
+_SAFE_NUMERIC_TEST_OPERAND_RX = re.compile(
+    r'^(?:[0-9]+|"[0-9]+"|\'[0-9]+\'|"\$(?:\?|\{\?\}|#|\{#\})"|\$(?:\?|\{\?\}|#|\{#\}))$'
+)
 
 
 _UNSET_M_FLAG_RX = re.compile(r"(?:^|[ \t])-[A-Za-z]*m")
-_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^[-+][EeuxvTC]+$")
+_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^[-+][aEeuxvTC]+$")
 _SAFE_SET_LONG_OPTS = frozenset({
-    "pipefail", "errexit", "nounset", "xtrace", "errtrace",
+    "allexport", "pipefail", "errexit", "nounset", "xtrace", "errtrace",
     "functrace", "verbose", "noclobber",
 })
 _UNQUOTED_SCALAR_VAR_RX = re.compile(
@@ -1894,6 +1893,13 @@ def _classify_test_cmd(
         check_operands = [operand]
     elif len(raw_args) == 3:
         lhs, op, rhs = raw_args
+        if op in _SAFE_TEST_NUMERIC_OPS:
+            if (
+                _SAFE_NUMERIC_TEST_OPERAND_RX.fullmatch(lhs) is not None
+                and _SAFE_NUMERIC_TEST_OPERAND_RX.fullmatch(rhs) is not None
+            ):
+                return "safe", ()
+            return "unsafe", ()
         if op not in _SAFE_TEST_BINARY_OPS:
             return "unsafe", ()
         check_operands = [lhs, rhs]
