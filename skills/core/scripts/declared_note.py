@@ -278,13 +278,60 @@ class _Declared:
         self.hashes: dict[str, set[str]] = {}
         self.hashless: set[str] = set()
 
-    def load(self, repo: Path, deadline: float) -> None:
+    def load(
+        self,
+        repo: Path,
+        deadline: float,
+        *,
+        matches_run_outputs_only: bool = False,
+        expected_tool: str | None = None,
+    ) -> None:
         root = repo / RECORD_DIR
         if not os.path.lexists(root):
             return
         if not _contained(root, repo) or not os.path.isdir(root):
             raise _Unknown("record folder")
         files, total = 0, 0
+        if matches_run_outputs_only and expected_tool is not None:
+            # Active exporter outputs live strictly as direct `.json` files
+            # under `.living/log/declared-steps/<expected_tool>/`. Never credit
+            # archived subdirectories or other-tool records as active coverage.
+            tool_dir = root / expected_tool
+            if not os.path.lexists(tool_dir):
+                return
+            if os.path.islink(tool_dir) or not os.path.isdir(tool_dir):
+                raise _Unknown("record folder")
+            try:
+                names = sorted(os.listdir(tool_dir))
+            except OSError as error:
+                raise _Unknown("record folder") from error
+            for name in names:
+                if time.monotonic() > deadline:
+                    raise _Unknown("budget")
+                if not name.casefold().endswith(".json"):
+                    continue
+                entry_path = tool_dir / name
+                if not os.path.islink(entry_path) and os.path.isdir(entry_path):
+                    continue
+                files += 1
+                if files > MAX_RECORD_FILES:
+                    raise _Unknown("too many records")
+                data = _read_bounded(
+                    entry_path, min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total)
+                )
+                if data is None:
+                    raise _Unknown("unreadable record")
+                total += len(data)
+                try:
+                    document = json.loads(data.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError) as error:
+                    raise _Unknown("invalid record") from error
+                self._add(
+                    document,
+                    matches_run_outputs_only=True,
+                    expected_tool=expected_tool,
+                )
+            return
         # Every .json at any depth: a record where the exporter would not put
         # one is still a statement this note must not contradict.
         def unreadable(error: OSError) -> None:
@@ -312,16 +359,85 @@ class _Declared:
                     document = json.loads(data.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError) as error:
                     raise _Unknown("invalid record") from error
-                self._add(document)
+                self._add(
+                    document,
+                    matches_run_outputs_only=matches_run_outputs_only,
+                    expected_tool=expected_tool,
+                )
 
-    def _add(self, document: Any) -> None:
+    def _add(
+        self,
+        document: Any,
+        *,
+        matches_run_outputs_only: bool = False,
+        expected_tool: str | None = None,
+    ) -> None:
         steps = document.get("steps") if isinstance(document, dict) else None
         if not isinstance(steps, list):
             raise _Unknown("invalid record")
+        if matches_run_outputs_only:
+            if document.get("schema") != "mycelium.declared_steps.v1":
+                raise _Unknown("invalid record")
+            doc_tool = document.get("tool")
+            if not isinstance(doc_tool, str) or (
+                expected_tool is not None and doc_tool != expected_tool
+            ):
+                raise _Unknown("invalid record")
+            for step in steps:
+                if not isinstance(step, dict):
+                    raise _Unknown("invalid record")
+                for req in ("step_id", "workflow_file", "step"):
+                    val = step.get(req)
+                    if not isinstance(val, str) or not val.strip():
+                        raise _Unknown("invalid record")
+                if step.get("tool") != doc_tool:
+                    raise _Unknown("invalid record")
+                if not isinstance(step.get("inputs"), list) or not isinstance(step.get("outputs"), list):
+                    raise _Unknown("invalid record")
+                for entry in step["outputs"]:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                        raise _Unknown("invalid record")
+                    rel = _relative(entry["path"])
+                    if entry.get("hash_status") == "directory" and isinstance(entry.get("members"), list):
+                        if rel is None:
+                            continue
+                        here = str(Path(__file__).resolve().parent)
+                        if here not in sys.path:
+                            sys.path.insert(0, here)
+                        import claim_declared_dag
+
+                        if not claim_declared_dag._dir_members_match_digest(entry, rel):
+                            continue
+                        dir_prefix = rel.rstrip("/") + "/"
+                        for member in entry["members"]:
+                            if not isinstance(member, dict) or not isinstance(member.get("path"), str):
+                                raise _Unknown("invalid record")
+                            mrel = _relative(member["path"])
+                            if mrel is None or not mrel.startswith(dir_prefix) or len(mrel) <= len(dir_prefix):
+                                continue
+                            msha = member.get("sha256")
+                            if (
+                                member.get("hash_status") == "matches-run"
+                                and isinstance(msha, str)
+                                and _SHA.match(msha)
+                            ):
+                                self.hashes.setdefault(mrel, set()).add(msha)
+                        continue
+                    if rel is None:
+                        continue
+                    sha = entry.get("sha256")
+                    if (
+                        entry.get("hash_status") == "matches-run"
+                        and isinstance(sha, str)
+                        and _SHA.match(sha)
+                    ):
+                        self.hashes.setdefault(rel, set()).add(sha)
+            return
+        keys = ("inputs", "outputs")
         for step in steps:
             if not isinstance(step, dict):
                 raise _Unknown("invalid record")
-            for key in ("inputs", "outputs"):
+            for key in keys:
                 entries = step.get(key)
                 if not isinstance(entries, list):
                     raise _Unknown("invalid record")
@@ -350,6 +466,28 @@ class _Declared:
                 return True
             parent = parent.parent
         return False
+
+
+def matches_run_outputs(repo: Path, *, deadline: float | None = None) -> dict[str, set[str]] | None:
+    """Return `{exact_rel_path: {sha256, ...}}` for every `matches-run` output
+    (including verified DVC directory members) in `.living/log/declared-steps/`
+    of a DVC or Snakemake repo, or None if the repo uses no declared workflow or
+    any record/schema/git check fails (fail closed)."""
+    end = (time.monotonic() + TIME_BUDGET_SECONDS) if deadline is None else deadline
+    try:
+        resolved = _resolve(repo)
+        wf_tool = _workflow_tool(resolved)
+        if wf_tool is None:
+            return None
+        if os.path.lexists(resolved / ".git"):
+            _tracked_records_present(resolved)
+        declared = _Declared()
+        declared.load(
+            resolved, end, matches_run_outputs_only=True, expected_tool=wf_tool
+        )
+        return declared.hashes
+    except (_Unknown, OSError, ValueError):
+        return None
 
 
 def _key(written: _Written) -> str:

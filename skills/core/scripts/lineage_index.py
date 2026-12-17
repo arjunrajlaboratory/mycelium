@@ -744,8 +744,9 @@ def _store_contribution(path: Path, name: str) -> dict[str, Any]:
 # a 0.9.7 record may carry an unredacted `bash_cmd` (or other text), and the
 # index must never copy it into a new file.
 _OBSERVATION_FIELDS = ("kind", "version", "observation_id", "host", "host_session_id",
-                       "agent_id", "tool", "status", "reason", "outcome", "observed_at",
-                       "repo_root", "journal", "overlapping", "scope", "changes", "single_path")
+                       "agent_id", "tool", "status", "reason", "outcome", "bash_exit",
+                       "observed_at", "repo_root", "journal", "overlapping", "scope",
+                       "changes", "single_path")
 
 
 def _slim_observation(record: dict[str, Any]) -> dict[str, Any]:
@@ -1711,6 +1712,7 @@ class Index:
         self.declared_dir_outputs: list[dict[str, Any]] = []
         self.gaps: list[dict[str, Any]] = []
         self.observations: dict[str, dict[str, Any]] = {}
+        self.observation_records: dict[str, list[dict[str, Any]]] = {}
         self.journal_now: dict[str, Any] = {}
         self._disk_memo: dict[str, tuple[Any, str | None, str | None]] = {}
         self._wrapper_text_memo: dict[tuple[str, str], str | None] = {}
@@ -1865,6 +1867,7 @@ class Index:
                 if isinstance(root, str) and os.path.realpath(root) != self.root_real:
                     self._foreign_calls.add(key)
                     continue  # another checkout (a shared state dir, a committed record)
+                self.observation_records.setdefault(key, []).append(record)
                 prior = self.observations.get(key)
                 # A manifest's copy and the store's are the same record;
                 # prefer the one with a change list.

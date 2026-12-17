@@ -1100,9 +1100,8 @@ def count_skipped_calls(skipped: list[dict[str, Any]]) -> int:
     return len(linked) + unlinked
 
 
-def summarize_skip_stream(events_path: Path | str) -> dict[str, Any]:
-    """Read an NDJSON event stream and summarize its deduplicated skip records."""
-    reasons: collections.Counter[str] = collections.Counter()
+def _deduped_skip_records(events_path: Path | str) -> list[dict[str, Any]]:
+    """Read an NDJSON event stream and return deduplicated `kind == 'skip'` records."""
     deduped: list[dict[str, Any]] = []
     seen: set[str] = set()
     with open(events_path, encoding="utf-8", errors="replace") as handle:
@@ -1119,8 +1118,16 @@ def summarize_skip_stream(events_path: Path | str) -> dict[str, Any]:
                     continue
                 seen.add(skip_id)
             deduped.append(record)
-            reason = record.get("skip_reason")
-            reasons[str(reason) if reason else "unknown"] += 1
+    return deduped
+
+
+def summarize_skip_stream(events_path: Path | str) -> dict[str, Any]:
+    """Read an NDJSON event stream and summarize its deduplicated skip records."""
+    deduped = _deduped_skip_records(events_path)
+    reasons: collections.Counter[str] = collections.Counter()
+    for record in deduped:
+        reason = record.get("skip_reason")
+        reasons[str(reason) if reason else "unknown"] += 1
     return {
         "record_count": len(deduped),
         "call_count": count_skipped_calls(deduped),
@@ -1128,14 +1135,344 @@ def summarize_skip_stream(events_path: Path | str) -> dict[str, Any]:
     }
 
 
-def format_lineage_gap_from_stream(events_path: Path | str) -> str:
-    """Format Stop's ``LINEAGE GAP:`` notice from a session's raw event stream."""
-    summary = summarize_skip_stream(events_path)
-    reasons = summary["reasons"]
-    if not reasons:
+_MAX_OBS_STORE_BYTES = 32 * 1024 * 1024
+_DISQUALIFYING_UNWATCHED_REASONS = frozenset({"unreadable", "symlink", "other-device"})
+
+
+_OBS_CONFLICT: Any = object()
+_DARWIN_SYSTEM_ROOT_LINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
+
+
+def _path_has_no_symlink_components(path: Path) -> bool:
+    """True when neither ``path`` nor any of its parent components is a symlink
+    (allowing macOS's standard root links ``/tmp``, ``/var``, ``/etc`` when they
+    are strict ancestors, never the target itself)."""
+    try:
+        if path.is_symlink():
+            return False
+        cur = path.parent
+        while cur != cur.parent:
+            if not (sys.platform == "darwin" and cur in _DARWIN_SYSTEM_ROOT_LINKS):
+                if cur.is_symlink():
+                    return False
+            cur = cur.parent
+    except OSError:
+        return False
+    return True
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes | None:
+    """Descriptor-pinned, no-follow, non-blocking bounded read of a regular file."""
+    if not _path_has_no_symlink_components(path):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return raw
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _load_observations_for_skips(
+    skips: list[dict[str, Any]],
+    *,
+    state_dir: Path | str | None = None,
+    manifest_path: Path | str | None = None,
+) -> dict[tuple[str, str], Any]:
+    """Load observation records matching `script-unreadable` skips from a manifest
+    or observation store without following symlinks or exceeding bounded reads.
+    Conflicting duplicate observations for the same `(host_session_id, observation_id)`
+    poison that key to `_OBS_CONFLICT` so reconciliation fails closed."""
+    obs_map: dict[tuple[str, str], Any] = {}
+    needed_keys: set[tuple[str, str]] = set()
+    needed_stores: set[tuple[str, str]] = set()
+    for rec in skips:
+        if rec.get("skip_reason") != "script-unreadable":
+            continue
+        obs_id = rec.get("observation_id")
+        host_sid = rec.get("host_session_id")
+        if not isinstance(obs_id, str) or ":" not in obs_id or not isinstance(host_sid, str) or not host_sid:
+            continue
+        host, _, _ = obs_id.partition(":")
+        if not host:
+            continue
+        needed_keys.add((host_sid, obs_id))
+        needed_stores.add((host, host_sid))
+    if not needed_keys:
+        return obs_map
+
+    def _index_obs(record: Any) -> None:
+        if not isinstance(record, dict) or record.get("kind") != "observation":
+            return
+        oid = record.get("observation_id")
+        sid = record.get("host_session_id")
+        if not isinstance(oid, str) or not isinstance(sid, str):
+            return
+        key = (sid, oid)
+        if key not in needed_keys:
+            return
+        prior = obs_map.get(key)
+        if prior is None:
+            obs_map[key] = record
+        elif prior is _OBS_CONFLICT:
+            return
+        elif prior != record:
+            obs_map[key] = _OBS_CONFLICT
+
+    if manifest_path is not None:
+        raw_manifest = _read_regular_file_bounded(Path(manifest_path), _MAX_OBS_STORE_BYTES)
+        if raw_manifest is not None:
+            try:
+                doc = json.loads(raw_manifest.decode("utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("observations"), list):
+                    for item in doc["observations"]:
+                        _index_obs(item)
+            except (ValueError, UnicodeDecodeError):
+                pass
+
+    if state_dir is not None:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import io_observer
+
+        sd = Path(state_dir)
+        if _path_has_no_symlink_components(sd):
+            io_root = sd / "io"
+            for host, host_sid in sorted(needed_stores):
+                obs_file = io_observer.observations_path(sd, host, host_sid)
+                if not io_observer._io_dir_chain_safe(io_root, obs_file.parent):
+                    continue
+                raw = _read_regular_file_bounded(obs_file, _MAX_OBS_STORE_BYTES)
+                if raw is None:
+                    continue
+                for line in raw.splitlines():
+                    try:
+                        _index_obs(json.loads(line))
+                    except ValueError:
+                        continue
+    return obs_map
+
+
+def _is_clean_covered_script_unreadable(
+    record: dict[str, Any],
+    obs_map: dict[tuple[str, str], Any],
+    *,
+    repo_root: Path,
+    declared_outputs_fn: Any,
+) -> bool:
+    """Return True iff ``record`` is a `script-unreadable` skip whose clean,
+    sole, complete, uncapped, non-racy observation either made zero repository
+    writes OR wrote only bookkeeping files plus outputs covered by `matches-run`
+    declared steps (exact SHA-256 and exact path or `same_file`-verified alias).
+    Always fails closed (False) on any missing, malformed, conflicting, or
+    ambiguous field."""
+    if record.get("skip_reason") != "script-unreadable":
+        return False
+    obs_id = record.get("observation_id")
+    host_sid = record.get("host_session_id")
+    if not isinstance(obs_id, str) or not isinstance(host_sid, str) or not obs_id or not host_sid:
+        return False
+    obs = obs_map.get((host_sid, obs_id))
+    if obs is None or obs is _OBS_CONFLICT or not isinstance(obs, dict):
+        return False
+    obs_root = obs.get("repo_root")
+    if not isinstance(obs_root, str) or not obs_root:
+        return False
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import mycelium_guards
+
+    if mycelium_guards.same_file(obs_root, repo_root) is not True:
+        return False
+    if obs.get("status") != "no-known-overlap" or obs.get("reason") is not None:
+        return False
+    if obs.get("outcome") != "success":
+        return False
+    bash_exit = obs.get("bash_exit")
+    if bash_exit is not None and (type(bash_exit) is not int or bash_exit != 0):
+        return False
+    overlapping = obs.get("overlapping")
+    if not isinstance(overlapping, list) or len(overlapping) != 0:
+        return False
+    journal = obs.get("journal")
+    if (
+        not isinstance(journal, dict)
+        or type(journal.get("pre_seq")) is not int
+        or journal["pre_seq"] <= 0
+        or type(journal.get("post_seq")) is not int
+        or journal["post_seq"] < journal["pre_seq"]
+        or journal.get("expired") is not False
+    ):
+        return False
+    changes = obs.get("changes")
+    if not isinstance(changes, dict):
+        return False
+    if (
+        changes.get("capped") is not False
+        or changes.get("coverage_changed")
+        or changes.get("coverage_changed_truncated")
+        or changes.get("racy_unknown")
+        or changes.get("refused")
+        or changes.get("rename_candidates")
+        or changes.get("edited")
+    ):
+        return False
+    for req_list in ("created", "modified", "deleted"):
+        if not isinstance(changes.get(req_list), list):
+            return False
+    if changes["deleted"]:
+        return False
+    counts = changes.get("counts")
+    if (
+        not isinstance(counts, dict)
+        or type(counts.get("created")) is not int
+        or counts["created"] != len(changes["created"])
+        or type(counts.get("modified")) is not int
+        or counts["modified"] != len(changes["modified"])
+        or type(counts.get("deleted")) is not int
+        or counts["deleted"] != 0
+        or type(counts.get("racy_unknown", 0)) is not int
+        or counts.get("racy_unknown", 0) != 0
+    ):
+        return False
+    scope = obs.get("scope")
+    if not isinstance(scope, dict):
+        return False
+    if (
+        type(scope.get("entries")) is not int
+        or scope["entries"] < 0
+        or ("truncated" in scope and scope["truncated"] is not False)
+        or ("timed_out" in scope and scope["timed_out"] is not False)
+    ):
+        return False
+    unwatched = scope.get("unwatched")
+    if not isinstance(unwatched, list):
+        return False
+    for entry in unwatched:
+        if not isinstance(entry, dict):
+            return False
+        why = entry.get("why")
+        if not isinstance(why, str) or why in _DISQUALIFYING_UNWATCHED_REASONS:
+            return False
+    written: list[Any] = list(changes["created"]) + list(changes["modified"])
+    rewritten = changes.get("rewritten")
+    if rewritten is not None:
+        if not isinstance(rewritten, list):
+            return False
+        written.extend(rewritten)
+    if not written:
+        return True  # clean read-only command: zero file changes
+
+    import declared_note
+
+    declared_outputs = declared_outputs_fn()
+    if declared_outputs is None:
+        return False
+    folded_index: dict[str, list[str]] | None = None
+    for entry in written:
+        if not isinstance(entry, dict):
+            return False
+        rel = declared_note._relative(entry.get("path"))
+        if rel is None:
+            return False
+        if declared_note._bookkeeping(rel):
+            continue
+        after = entry.get("after")
+        sha = after.get("sha256") if isinstance(after, dict) else None
+        if not isinstance(sha, str) or not declared_note._SHA.match(sha):
+            return False
+        before = entry.get("before")
+        if isinstance(before, dict) and before.get("sha256") == sha:
+            continue
+        if sha in declared_outputs.get(rel, set()):
+            continue
+        # Only accept a case/Unicode-folded alternate spelling when the OS
+        # confirms both paths refer to the exact same file on disk.
+        if folded_index is None:
+            folded_index = {}
+            for decl_rel in declared_outputs:
+                folded_index.setdefault(declared_note._fold(decl_rel), []).append(decl_rel)
+        candidates = folded_index.get(declared_note._fold(rel), [])
+        matched_alias = any(
+            sha in declared_outputs.get(cand, set())
+            and mycelium_guards.same_file(repo_root / rel, repo_root / cand) is True
+            for cand in candidates
+        )
+        if not matched_alias:
+            return False
+    return True
+
+
+def format_lineage_gap_from_stream(
+    events_path: Path | str,
+    *,
+    repo_root: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    manifest_path: Path | str | None = None,
+) -> str:
+    """Format Stop's ``LINEAGE GAP:`` notice from a session's raw event stream.
+
+    When ``repo_root`` and ``state_dir`` (or ``manifest_path``) are provided,
+    `script-unreadable` skips whose clean `no-known-overlap` observation either
+    made zero writes or wrote only bookkeeping + `matches-run` declared outputs
+    are reconciled out of the Stop warning (while remaining in the committed
+    manifest's `skipped` list for auditability). All other skip reasons and any
+    uncovered, incomplete, or errored observation always remain reported.
+    """
+    deduped = _deduped_skip_records(events_path)
+    if not deduped:
         return ""
-    call_count = summary["call_count"]
-    record_count = summary["record_count"]
+    if repo_root is not None and (state_dir is not None or manifest_path is not None):
+        try:
+            repo_path = Path(repo_root)
+            obs_map = _load_observations_for_skips(
+                deduped, state_dir=state_dir, manifest_path=manifest_path
+            )
+            declared_cache: dict[str, Any] = {"loaded": False, "outputs": None}
+
+            def _get_declared() -> dict[str, set[str]] | None:
+                if not declared_cache["loaded"]:
+                    declared_cache["loaded"] = True
+                    here = str(Path(__file__).resolve().parent)
+                    if here not in sys.path:
+                        sys.path.insert(0, here)
+                    import declared_note
+
+                    declared_cache["outputs"] = declared_note.matches_run_outputs(repo_path)
+                return declared_cache["outputs"]
+
+            deduped = [
+                rec
+                for rec in deduped
+                if not _is_clean_covered_script_unreadable(
+                    rec, obs_map, repo_root=repo_path, declared_outputs_fn=_get_declared
+                )
+            ]
+        except Exception:  # noqa: BLE001 — fail closed to unreconciled warnings
+            pass
+    if not deduped:
+        return ""
+    reasons: collections.Counter[str] = collections.Counter()
+    for record in deduped:
+        reason = record.get("skip_reason")
+        reasons[str(reason) if reason else "unknown"] += 1
+    call_count = count_skipped_calls(deduped)
+    record_count = len(deduped)
     detail = ", ".join(
         f"{reason} x{count}" for reason, count in sorted(reasons.items())
     )
