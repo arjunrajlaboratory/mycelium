@@ -94,8 +94,9 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         # R4 P2-4: quoted git pathspec after `--` beside bash *.sh
         'D=analysis/pilot\ncat > "$D/f.py" <<\'EOF\'\nx = 1 & 2\nEOF\ngit diff -- "$D/f.py"\nbash "$D/run.sh"',
         'D=analysis/pilot\ncat > "$D/f.py" <<\'EOF\'\nx = 1 & 2\nEOF\ngit status -- "$D/f.py"\nbash "$D/run.sh"',
-        # R9 P3-2: attached input redirection `cat<f.py`
+        # R9 P3-2 + R10 P3: attached input/output redirections `cat<f.py`, `true>/dev/null`
         "cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py",
+        "cat > f.py <<'PY'\nx = a & b\nPY\ntrue>/dev/null",
     ],
 )
 def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
@@ -220,8 +221,19 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
         "cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
         "cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
-        # R9 P1: safe brace group before data heredoc must NOT exempt cat/tee writer
+        # R9 P1 + R10 P1: safe brace group / leading || before file-writing or post-executing heredoc must stay poisoned
         "cd . || { exit 1; }\ncat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
+        "cd . || { exit 1; }\npython3 - > worker <<'PY'\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker",
+        "cd . || exit 1; python3 - > worker <<'PY'\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker",
+        "cd . || { exit 1; }\npython3 - <<'PY' > worker\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker",
+        "cd . || { exit 1; }\npython3 - <<'PY' | tee worker\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker",
+        "cd . || exit 1; python3 - <<'PY'\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker",
+        "cd . || { exit 1; }\npython3 - <<'PY'; ./worker\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nopen('run.sh','w').write('(sleep 0.3; echo done > result) &')\nPY\nbash run.sh",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nopen('.git/config','a').write('[core]\\nfsmonitor = (sleep 0.3) &\\n')\nPY\ngit status",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nopen('x.txt','w').write('(sleep 0.3) &')\nPY\nsed -e '1e ./worker' x.txt",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3) &')\nPY\necho ok | ./worker; python3 - <<'PY2'\nx = 1 & 2\nPY2",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
@@ -409,9 +421,11 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         out_unq_test = ev._expand_script_variables(unq_cmd, sample_repo)
         assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_unq_test, unq_cmd
 
-    # R4 P2-1 + R6 P2-3: common `set` options (`set -a`, `set +e`, `set -Eeuo pipefail`, ...)
+    # R4 P2-1 + R6 P2-3 + R10 P2-2: common `set` options (`set -a`, `set -f`, `set -euf -o pipefail`, ...)
     for set_prefix in (
         "set -a;",
+        "set -f;",
+        "set -euf -o pipefail;",
         "set +e;",
         "set -Eeuo pipefail;",
         "set -o errexit -o nounset;",
@@ -425,7 +439,7 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_qexe = ev._expand_script_variables(cmd_quoted_exe, sample_repo)
     assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_qexe
 
-    # R4 P2-3 + R5 P2-1 + R6 P2-1 + R8 P2: safe quoted scalar, numeric status & compound file guards
+    # R4 P2-3 + R5 P2-1 + R6 P2-1 + R8 P2 + R9 P2-2 + R10 P2-1/P2-3: safe test guards
     for test_guard in (
         'true; [ "$?" = 0 ]',
         'true; [ "$?" -eq 0 ]',
@@ -439,6 +453,8 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         '[ -a "$S" ]',
         '[ ! -a "$S" ]',
         '[ -a "$S" -a -s "$S" ]',
+        '[ "$(uname)" = Darwin ]',
+        '[ -f "$S" ] \\\n ',
     ):
         cmd_scalar = (
             f'S=analysis/skeletal-imaging/scripts/fit.py; {test_guard} && python3 "$S"'
@@ -446,11 +462,14 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         out_scalar = ev._expand_script_variables(cmd_scalar, sample_repo)
         assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_scalar, test_guard
 
-    # R6 P2-2 + R7 P2: non-mutating POSIX prefix/suffix trimming (including inside `[ -d ... ]`)
+    # R6 P2-2 + R7 P2 + R10 P2-4: non-mutating POSIX trimming, length, and default expansions
     for trim_cmd in (
         'S=analysis/skeletal-imaging/scripts/fit.py; LOG=${S%.py}.log; python3 "$S"',
         'S=analysis/skeletal-imaging/scripts/fit.py; echo "${S##*/}"; python3 "$S"',
         'S=analysis/skeletal-imaging/scripts/fit.py; [ -d "${S%/*}" ] && python3 "$S"',
+        'S=analysis/skeletal-imaging/scripts/fit.py; echo "${CI-}"; python3 "$S"',
+        'S=analysis/skeletal-imaging/scripts/fit.py; echo "${CI:-0}"; python3 "$S"',
+        'S=analysis/skeletal-imaging/scripts/fit.py; echo "${#S}"; python3 "$S"',
     ):
         out_trim = ev._expand_script_variables(trim_cmd, sample_repo)
         assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_trim, trim_cmd

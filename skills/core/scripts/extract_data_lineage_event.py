@@ -894,18 +894,28 @@ def _parse_var_word(
 
 
 def _scan_simple_command_token_spans(
-    safe_raw: str, start: int, limit: int
+    safe_raw: str,
+    start: int,
+    limit: int,
+    *,
+    allow_line_continuation: bool = False,
 ) -> tuple[list[tuple[int, int]] | None, int]:
     """Return ``([(start, end), ...], end_pos)`` for every non-redirection word
     of one simple command starting at ``start`` (bounded by ``limit``), or
     ``(None, furthest_pos)`` when the syntax cannot be tokenized without
-    line-continuation drift."""
+    line-continuation drift (standalone whitespace-separated ``\\`` + newline
+    is skipped only when ``allow_line_continuation`` is True)."""
     spans: list[tuple[int, int]] = []
     pos = start
     try:
         while pos < limit:
-            while pos < limit and safe_raw[pos] in " \t":
-                pos += 1
+            while pos < limit:
+                if safe_raw[pos] in " \t":
+                    pos += 1
+                elif allow_line_continuation and safe_raw[pos : pos + 2] == "\\\n":
+                    pos += 2
+                else:
+                    break
             if (
                 pos >= limit
                 or safe_raw[pos] in ";\n|)#"
@@ -1323,14 +1333,25 @@ def _scan_braced_plain_param_end(
 ) -> int | None:
     """If ``text[lbrace_pos:]`` is a plain braced scalar parameter
     (``{IDENT}``, ``{0}``..``{99}``, or ``{?}``/``{#}``/``{$}``/``{!}``/
-    ``{-}``/``{_}`` — or, when ``allow_trim`` is True, non-mutating POSIX
-    prefix/suffix trimming ``{IDENT%pat}``/``{IDENT%%pat}``/``{IDENT#pat}``/
-    ``{IDENT##pat}`` with plain literal/glob pattern characters only; never
-    ``{@}``, ``{*}``, ``{x:=...}``, ``{x[...]}``, or zsh flags ``{(e)X}``),
-    return the offset immediately after ``}``; else None."""
+    ``{-}``/``{_}`` — or, when ``allow_trim`` is True, scalar length
+    ``{#IDENT}`` / non-mutating POSIX prefix/suffix trimming ``{IDENT%pat}``/
+    ``{IDENT%%pat}``/``{IDENT#pat}``/``{IDENT##pat}`` / non-assigning default
+    or alternate ``{IDENT-val}``/``{IDENT:-val}``/``{IDENT+val}``/
+    ``{IDENT:+val}``/``{IDENT?val}``/``{IDENT:?val}`` with plain literal/glob
+    characters only; never ``{@}``, ``{*}``, ``=``/``:=``/``::=``, ``[``,
+    quotes, expansions, or zsh flags ``{(e)X}``), return the offset
+    immediately after ``}``; else None."""
     n = len(text)
     k = lbrace_pos + 1
     if k >= n:
+        return None
+    # Length form `${#IDENT}` (no trailing operator allowed).
+    if allow_trim and text[k] == "#" and k + 1 < n and _is_ident_start(text[k + 1]):
+        k += 2
+        while k < n and _is_ident_char(text[k]):
+            k += 1
+        if k < n and text[k] == "}":
+            return k + 1
         return None
     is_ident = False
     if _is_ident_start(text[k]):
@@ -1346,13 +1367,22 @@ def _scan_braced_plain_param_end(
         k += 1
     else:
         return None
-    if allow_trim and is_ident and k < n and text[k] in ("%", "#"):
-        op_ch = text[k]
-        k += 1
-        if k < n and text[k] == op_ch:
+    if allow_trim and is_ident and k < n:
+        if text[k] in ("%", "#"):
+            op_ch = text[k]
             k += 1
-        while k < n and text[k] in _SAFE_TRIM_PAT_CHARS:
+            if k < n and text[k] == op_ch:
+                k += 1
+            while k < n and text[k] in _SAFE_TRIM_PAT_CHARS:
+                k += 1
+        elif text[k] == ":" and k + 1 < n and text[k + 1] in ("-", "+", "?"):
+            k += 2
+            while k < n and text[k] in _SAFE_TRIM_PAT_CHARS:
+                k += 1
+        elif text[k] in ("-", "+", "?"):
             k += 1
+            while k < n and text[k] in _SAFE_TRIM_PAT_CHARS:
+                k += 1
     if k >= n or text[k] != "}":
         return None
     return k + 1
@@ -1418,10 +1448,11 @@ def _first_assigning_expansion_offset(
     - backticks outside single quotes (when ``reject_backtick`` is True)
     - arithmetic ``((`` / ``$[`` outside single quotes
     - parameter expansions ``${...}`` other than plain scalar parameters
-      (``${IDENT}``, ``${0}``..``${99}``, ``${?}``/``${#}``/``${$}``/``${!}``/
-      ``${-}``/``${_}``) or non-mutating POSIX prefix/suffix trimming
-      (``${IDENT%pat}``/``${IDENT%%pat}``/``${IDENT#pat}``/``${IDENT##pat}``
-      with plain literal/glob pattern characters only) outside single quotes
+      (``${IDENT}``, ``${#IDENT}``, ``${0}``..``${99}``, ``${?}``/``${#}``/
+      ``${$}``/``${!}``/``${-}``/``${_}``) or non-mutating POSIX trimming/
+      default/alternate forms (``%``/``%%``/``#``/``##``/``-``/``:-``/``+``/
+      ``:+``/``?``/``:?`` with plain literal/glob characters only) outside
+      single quotes
     - any ``[`` following an unbraced ``$`` in the same unquoted word or
       non-whitespace double-quoted token (blocking zsh subscripts such as
       ``$x[Y]``, ``$#x[Y]``, ``$0[Y]``, and Unicode ``$série[Y]``)
@@ -1596,10 +1627,10 @@ _SAFE_NUMERIC_TEST_OPERAND_RX = re.compile(
 
 
 _UNSET_M_FLAG_RX = re.compile(r"(?:^|[ \t])-[A-Za-z]*m")
-_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^[-+][aEeuxvTC]+$")
+_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^[-+][afEeuxvTC]+$")
 _SAFE_SET_LONG_OPTS = frozenset({
-    "allexport", "pipefail", "errexit", "nounset", "xtrace", "errtrace",
-    "functrace", "verbose", "noclobber",
+    "allexport", "noglob", "pipefail", "errexit", "nounset", "xtrace",
+    "errtrace", "functrace", "verbose", "noclobber",
 })
 _UNQUOTED_SCALAR_VAR_RX = re.compile(
     rf"^\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))(?:/[A-Za-z0-9_./+@%,:=-]*)?$"
@@ -1631,7 +1662,9 @@ def _set_cmd_is_untrackable(
     """True when a ``set`` statement sets shell options outside the benign
     error/trace allowlist (such as zsh ``set -o extendedglob``, which acts as
     ``setopt`` and alters later parsing/matching)."""
-    spans, _ = _scan_simple_command_token_spans(safe_raw, start, limit)
+    spans, _ = _scan_simple_command_token_spans(
+        safe_raw, start, limit, allow_line_continuation=True
+    )
     if spans is None:
         return True
     idx = 0
@@ -1694,13 +1727,14 @@ def _statement_ends(
 
 def _is_safe_test_operand(raw_tok: str) -> bool:
     """True when one raw shell word passed as an operand to ``test``/``[``
-    (including partially quoted forms such as ``"$D"/fit.py``) is guaranteed
-    to expand to a single non-mutating argv word in bash and zsh (blocking
-    unquoted expansions/globs, command/process substitutions, and multi-arg
+    (including partially quoted forms such as ``"$D"/fit.py`` or double-quoted
+    simple command substitutions such as ``"$(uname)"``) is guaranteed to
+    expand to a single non-mutating argv word in bash and zsh (blocking
+    unquoted expansions/globs, process substitutions, and multi-arg
     double-quoted expansions such as ``"$@"`` or ``"${arr[@]}"``)."""
     if not raw_tok:
         return False
-    if "`" in raw_tok or "$(" in raw_tok or "<(" in raw_tok or ">(" in raw_tok:
+    if "`" in raw_tok or "<(" in raw_tok or ">(" in raw_tok:
         return False
     i = 0
     n = len(raw_tok)
@@ -1726,6 +1760,23 @@ def _is_safe_test_operand(raw_tok: str) -> bool:
                     if j + 1 >= n:
                         return False
                     nxt = raw_tok[j + 1]
+                    if nxt == "(":
+                        # A simple single-line `"$(cmd)"` expands in a subshell
+                        # to exactly one double-quoted word; forbid quotes,
+                        # nested expansions, backslashes, redirections, pipes,
+                        # and command separators so shell quoting stays exact.
+                        k = j + 2
+                        while k < n and raw_tok[k] != ")":
+                            if raw_tok[k] in (
+                                '"', "'", "$", "`", "(", "\\",
+                                "\n", "#", ";", "&", "|", "<", ">",
+                            ):
+                                return False
+                            k += 1
+                        if k >= n:
+                            return False
+                        j = k + 1
+                        continue
                     if nxt == "{":
                         braced_end = _scan_braced_plain_param_end(
                             raw_tok, j + 1, allow_trim=True
@@ -1915,7 +1966,9 @@ def _classify_test_cmd(
     ``("check_vars", (var_names...))``, or ``("unsafe", ())``."""
     if dequoted_head not in {"test", "["}:
         return "safe", ()
-    spans, end_pos = _scan_simple_command_token_spans(safe_raw, cmd_end, seg_end)
+    spans, end_pos = _scan_simple_command_token_spans(
+        safe_raw, cmd_end, seg_end, allow_line_continuation=True
+    )
     if spans is None:
         return "unsafe", ()
     if truncated_at_safe_limit and safe_limit is not None and end_pos >= safe_limit:

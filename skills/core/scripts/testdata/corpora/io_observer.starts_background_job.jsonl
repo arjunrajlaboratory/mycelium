@@ -325,3 +325,8 @@
 {"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker"], "expect": true, "note": "attack R8 P1: command -- . sourcing heredoc file"}
 {"args": ["cd . || { exit 1; }\ncat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": true, "note": "attack R9 P1: brace group before cat data heredoc must stay poisoned"}
 {"args": ["cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py"], "expect": false, "note": "R9 P3: attached input redir cat<f.py is not a computed command"}
+{"args": ["cd . || { exit 1; }\npython3 - > worker <<'PY'\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 P1: redirected python heredoc writing worker after brace group"}
+{"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 self-audit: unredirected python heredoc writing worker executed via chmod +x ./worker"}
+{"args": ["cd . || { exit 1; }\npython3 - <<'PY' | tee worker\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 self-audit: python heredoc piped to tee worker after brace group"}
+{"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('run.sh','w').write('(sleep 0.3; echo done > result) &')\nPY\nbash run.sh"], "expect": true, "note": "attack R10 self-audit: python heredoc writing run.sh executed via bash run.sh"}
+{"args": ["cat > f.py <<'PY'\nx = a & b\nPY\ntrue>/dev/null"], "expect": false, "note": "R10 P3: attached output redir true>/dev/null is not a computed command"}
