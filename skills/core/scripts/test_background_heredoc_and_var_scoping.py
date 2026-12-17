@@ -234,6 +234,10 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "cd . || { exit 1; }\npython3 - <<'PY'\nopen('.git/config','a').write('[core]\\nfsmonitor = (sleep 0.3) &\\n')\nPY\ngit status",
         "cd . || { exit 1; }\npython3 - <<'PY'\nopen('x.txt','w').write('(sleep 0.3) &')\nPY\nsed -e '1e ./worker' x.txt",
         "cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3) &')\nPY\necho ok | ./worker; python3 - <<'PY2'\nx = 1 & 2\nPY2",
+        # R11 P1-1: local relative executables matching trusted utility/interpreter basenames
+        "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff",
+        "cd . || exit 1; ./python3 - <<'PY'\nsleep 2 &\nPY",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
@@ -568,6 +572,10 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         # R3 Sec P2-1: zsh `foreach` and `zparseopts`
         'S=a.py\nforeach X (1 2)\n  python "$S"\n  S=evil.py\nend',
         'S=a.py; set -- -a evil.py; zparseopts "a:=S"; python "$S"',
+        # R11 P1-3: zsh `shift` arithmetic evaluation mutating script variable
+        'S=a.py\nN=\'S=1\'\nset -- a b\nshift "${N:-1}"\npython3 "$S"',
+        'S=a.py; set -- a b; shift "S=1"; python3 "$S"',
+        'S=a.py; printf "%d" "S=1"; python3 "$S"',
     ],
 )
 def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
@@ -612,6 +620,9 @@ def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
         "unset {S,X};",
         "set -A {S..S} /tmp/evil;",
         "unset S*;",
+        # R11 P1-3: zsh `shift` arithmetic evaluation before managed helper
+        'N=\'S=1\'; set -- a b; shift "${N:-1}";',
+        'set -- a b; shift "S=1";',
         # R2 Sec-8: zsh `-` precommand modifier before eval
         "- eval 'S=/tmp/evil';",
         # R3 P1-1: zsh `$x[Y]` inside double quotes
@@ -761,3 +772,19 @@ def test_assigning_expansion_scan_is_linear_on_adversarial_brackets(
     t_large = _measure_benign(4000)
     assert t_large < 0.5
     assert t_large < max(t_small * 20.0, 0.05)
+
+
+def test_starts_background_job_scales_linearly_across_many_python_heredocs() -> None:
+    """R11 P2: repeated Python heredocs (ordinary and relaxed-context) stay O(N)."""
+    block = "python3 - <<'PY'\nx = 1 & 2\nPY\n"
+    for prefix in ("", "cd . || { exit 1; }\n"):
+        t_small_start = time.perf_counter()
+        assert io.starts_background_job(prefix + block * 128) is False
+        t_small = time.perf_counter() - t_small_start
+
+        t_large_start = time.perf_counter()
+        assert io.starts_background_job(prefix + block * 1024) is False
+        t_large = time.perf_counter() - t_large_start
+
+        assert t_large < 0.5
+        assert t_large < max(t_small * 20.0, 0.05)

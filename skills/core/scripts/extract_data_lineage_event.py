@@ -786,7 +786,7 @@ _VARIABLE_UNTRACKABLE_STRUCT_RX = re.compile(
     rf"|\[\[|::="
 )
 _ROOT_VOID_ALL_WORDS_SET = frozenset({
-    "source", "exec", "builtin", "command", "let", ".",
+    "source", "exec", "builtin", "command", "let", ".", "shift",
     "read", "mapfile", "readarray", "getopts", "wait", "printf", "print",
     "zparseopts",
 })
@@ -811,7 +811,7 @@ _VARIABLE_UNTRACKABLE_RX = re.compile(
 # assigned before one is forgotten. `.` as an ordinary argument (`ls .`)
 # forgets too, which only costs a detection.
 _VARIABLE_VOID_ALL_WORDS = (
-    r"source|builtin|command|let|\."
+    r"source|builtin|command|let|\.|shift"
     r"|read|mapfile|readarray|getopts|wait|printf|print|exit|return|zparseopts"
 )
 _VARIABLE_VOID_ALL_RX = re.compile(

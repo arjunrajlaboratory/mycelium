@@ -4481,6 +4481,63 @@ _SAFE_SET_FLAG_RX = re.compile(r"^-[eux]+$")
 _SAFE_SED_PRINT_SCRIPT_RX = re.compile(
     r"^(?:'[0-9]+(?:,[0-9]+)?p'|\"[0-9]+(?:,[0-9]+)?p\"|[0-9]+(?:,[0-9]+)?p)$"
 )
+_TRUSTED_SYSTEM_BIN_PREFIXES = (
+    "/bin/",
+    "/usr/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+)
+_TRUSTED_VENV_BIN_RX = re.compile(r"^(?:\./)?(?:\.?venv|env)/bin/[A-Za-z0-9_.-]+$")
+
+
+def _trusted_cmd_basename(cmd_raw: str, *, allow_venv: bool = False) -> str | None:
+    """Return the basename of ``cmd_raw`` only when ``cmd_raw`` is a bare
+    command name (resolved via trusted PATH), a single-level system binary under
+    ``_TRUSTED_SYSTEM_BIN_PREFIXES``, or (when ``allow_venv`` is True) a
+    single-level local virtualenv binary (``.venv/bin/<name>``). Rejects local
+    relative executables like ``./diff`` or ``./python3``."""
+    if not cmd_raw or ".." in cmd_raw:
+        return None
+    if "/" not in cmd_raw:
+        return cmd_raw
+    for prefix in _TRUSTED_SYSTEM_BIN_PREFIXES:
+        if cmd_raw.startswith(prefix):
+            tail = cmd_raw[len(prefix) :]
+            if tail and "/" not in tail:
+                return tail
+            return None
+    if allow_venv and _TRUSTED_VENV_BIN_RX.fullmatch(cmd_raw) is not None:
+        return os.path.basename(cmd_raw)
+    return None
+
+
+def _reader_words_use_trusted_bins(words: list[str]) -> bool:
+    """True when the interpreter (and optional `env`/`uv`/`poetry`/`pixi`
+    wrapper) in ``words`` resolves only to bare, system, or `.venv/bin/` paths
+    — never local relative executables like `./python3`."""
+    idx = 0
+    if idx >= len(words):
+        return False
+    first_base = _trusted_cmd_basename(words[idx], allow_venv=True)
+    if first_base == "env":
+        if _trusted_cmd_basename(words[idx], allow_venv=False) != "env":
+            return False
+        idx += 1
+        while (
+            idx < len(words)
+            and _ASSIGNMENT_WORD_RX.match(words[idx])
+            and ">" not in words[idx]
+        ):
+            idx += 1
+    elif (
+        idx + 1 < len(words)
+        and first_base in ("uv", "poetry", "pixi")
+        and words[idx + 1] == "run"
+    ):
+        idx += 2
+    if idx >= len(words):
+        return False
+    return _trusted_cmd_basename(words[idx], allow_venv=True) is not None
 
 
 def _split_top_token_spans(raw_seg: str, top_seg: str) -> list[tuple[str, str]]:
@@ -4860,12 +4917,13 @@ def _segment_is_safe_beside_dot_sh(
         return False
     arg_pairs = cleaned[pos + 1 :]
     args = [r for r, _ in arg_pairs]
-    base = os.path.basename(cmd_raw)
-    if base in ("true", "false", ":"):
+    sys_base = _trusted_cmd_basename(cmd_raw, allow_venv=False)
+    venv_base = _trusted_cmd_basename(cmd_raw, allow_venv=allow_test_runners)
+    if sys_base in ("true", "false", ":"):
         return True
-    if base == "exit":
+    if sys_base == "exit":
         return len(args) <= 1 and (not args or args[0].isdigit())
-    if base == "set":
+    if sys_base == "set":
         if not args:
             return False
         a_idx = 0
@@ -4879,9 +4937,9 @@ def _segment_is_safe_beside_dot_sh(
                 continue
             return False
         return True
-    if base == "mkdir":
+    if sys_base == "mkdir":
         return True
-    if base == "cd":
+    if sys_base == "cd":
         if prev_sep in ("|", "|&"):
             return False
         if len(args) == 1:
@@ -4893,11 +4951,11 @@ def _segment_is_safe_beside_dot_sh(
         return cd_target != "-" and _is_safe_path_token(
             cd_target, allow_vars=True, require_non_flag=True
         )
-    if base in _READONLY_BESIDE_DOT_SH_CMDS:
-        if not allow_test_runners and base in ("pytest", "scilintr"):
-            return False
+    if sys_base in _READONLY_BESIDE_DOT_SH_CMDS and sys_base not in ("pytest", "scilintr"):
         return True
-    if allow_readonly_sed and base == "sed":
+    if allow_test_runners and venv_base in ("pytest", "scilintr"):
+        return True
+    if allow_readonly_sed and sys_base == "sed":
         return (
             len(args) >= 2
             and args[0] == "-n"
@@ -4907,7 +4965,7 @@ def _segment_is_safe_beside_dot_sh(
                 for a in args[2:]
             )
         )
-    if allow_git and base == "git":
+    if allow_git and sys_base == "git":
         if not args or arg_pairs[0][0] != arg_pairs[0][1] or args[0] not in _READONLY_GIT_SUBCMDS:
             return False
         after_double_dash = False
@@ -4931,7 +4989,8 @@ def _segment_is_safe_beside_dot_sh(
             if deq.startswith("-") and deq not in _READONLY_GIT_ZERO_ARG_FLAGS:
                 saw_unknown_flag = True
         return True
-    if _SCRIPT_READER_RX.fullmatch(base) is not None and base.startswith("python"):
+    py_base = _trusted_cmd_basename(cmd_raw, allow_venv=allow_test_runners)
+    if py_base is not None and _SCRIPT_READER_RX.fullmatch(py_base) is not None and py_base.startswith("python"):
         if allow_test_runners and len(args) >= 2 and args[0] == "-m" and args[1] == "pytest":
             return True
         if allow_trailing_interpreter and prev_sep not in ("|", "|&"):
@@ -4943,15 +5002,16 @@ def _segment_is_safe_beside_dot_sh(
             ):
                 return True
         return False
-    if allow_test_runners and base in ("uv", "poetry", "pixi"):
+    if allow_test_runners and venv_base in ("uv", "poetry", "pixi"):
         if len(args) >= 2 and args[0] == "run" and args[1] == "pytest":
             return True
         if (
             len(args) >= 4
             and args[0] == "run"
             and arg_pairs[1][0] == arg_pairs[1][1]
-            and _SCRIPT_READER_RX.fullmatch(os.path.basename(args[1])) is not None
-            and os.path.basename(args[1]).startswith("python")
+            and (inner_py := _trusted_cmd_basename(args[1], allow_venv=True)) is not None
+            and _SCRIPT_READER_RX.fullmatch(inner_py) is not None
+            and inner_py.startswith("python")
             and args[2] == "-m"
             and args[3] == "pytest"
         ):
@@ -5895,37 +5955,45 @@ def _heredoc_is_strict_script_interpreter(
     tail_top = top[operator.end() :]
     final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final.raw))
     words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
-    if words is None or _reader_kind(words) not in ("python", "r"):
+    if (
+        words is None
+        or _reader_kind(words) not in ("python", "r")
+        or not _reader_words_use_trusted_bins(words)
+    ):
         return False
     if _opener_has_file_output_redir(final.raw, final.top, tail_raw, tail_top):
         return False
     return _opener_tail_is_only_null_redirs(tail_raw, tail_top)
 
 
-def _interpreter_heredoc_allows_relaxed_context(
-    body: HeredocBody,
+def _compute_post_interp_suffix_safe(
     reading: ShellReading,
     *,
     opener_lines: set[int],
     opened: dict[int, int],
     body_by_opener: dict[int, HeredocBody],
-) -> bool:
-    """True when an interpreter heredoc (`python`, `Rscript`, `R`) may use
-    relaxed pre-context (`interp_poisoned_from` after a safe brace group, or
-    leading `||` on the opener line): requires no file output redir/pipe/trailing
-    command on the opener line AND every subsequent non-body line to stay inside
-    the strict non-shell-executing post-heredoc allowlist (preventing Python/R
-    from writing a file that a later shell command executes)."""
-    if not _heredoc_is_strict_script_interpreter(body, reading):
-        return False
-    for number in range(body.last + 1, len(reading.lines)):
+) -> list[bool]:
+    """O(L) reverse pass: ``result[i]`` is True iff every non-body line
+    strictly after line ``i`` stays strictly inside the post-interpreter
+    non-shell-executing allowlist (preventing a Python/R heredoc from writing
+    a file that a subsequent shell command executes; Python/R internals such as
+    ``os.system`` / ``subprocess.Popen`` are outside ``starts_background_job``'s
+    shell-syntax threat model, matching plain ``python3 - <<'PY'``)."""
+    n_lines = len(reading.lines)
+    suffix_safe = [False] * n_lines
+    ok = True
+    for number in range(n_lines - 1, -1, -1):
+        suffix_safe[number] = ok
+        if not ok:
+            continue
         masked_line = reading.masked[number]
         if masked_line is None:
             continue
         raw_line = reading.lines[number]
         top_line = reading.top[number]
         if reading.open_at_start[number] or top_line is None or raw_line.endswith("\\"):
-            return False
+            ok = False
+            continue
         if number in opener_lines:
             next_body = body_by_opener.get(number)
             if (
@@ -5935,13 +6003,13 @@ def _interpreter_heredoc_allows_relaxed_context(
                     next_body, reading, require_safe_leading=True
                 )
             ):
-                return False
+                ok = False
             continue
-        if _has_poison(masked_line):
-            return False
-        if not _line_segments_are_safe_post_interpreter(raw_line, top_line):
-            return False
-    return True
+        if _has_poison(masked_line) or not _line_segments_are_safe_post_interpreter(
+            raw_line, top_line
+        ):
+            ok = False
+    return suffix_safe
 
 
 def starts_background_job(command: str) -> bool:
@@ -6044,14 +6112,26 @@ def starts_background_job(command: str) -> bool:
         if can_exempt_dot_sh
         else max(last_any_shell_line, last_dot_sh_shell_line)
     )
+    post_interp_suffix_safe: list[bool] | None = None
     for body in sorted(reading.bodies, key=lambda found: found.opener_line):
-        relaxed_interp = _interpreter_heredoc_allows_relaxed_context(
-            body,
-            reading,
-            opener_lines=opener_lines,
-            opened=opened,
-            body_by_opener=body_by_opener,
-        )
+        relaxed_interp = False
+        if (
+            opened[body.opener_line] == 1
+            and body.opener_line < interp_poisoned_from
+            and (
+                body.opener_line >= poisoned_from
+                or "||" in (reading.top[body.opener_line] or "")
+            )
+            and _heredoc_is_strict_script_interpreter(body, reading)
+        ):
+            if post_interp_suffix_safe is None:
+                post_interp_suffix_safe = _compute_post_interp_suffix_safe(
+                    reading,
+                    opener_lines=opener_lines,
+                    opened=opened,
+                    body_by_opener=body_by_opener,
+                )
+            relaxed_interp = post_interp_suffix_safe[body.last]
         body_poison_limit = interp_poisoned_from if relaxed_interp else poisoned_from
         if (opened[body.opener_line] == 1 and body.opener_line < body_poison_limit
                 and _heredoc_read_as_data(

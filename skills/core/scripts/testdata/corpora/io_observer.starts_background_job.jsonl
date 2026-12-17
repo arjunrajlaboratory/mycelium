@@ -329,4 +329,6 @@
 {"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 self-audit: unredirected python heredoc writing worker executed via chmod +x ./worker"}
 {"args": ["cd . || { exit 1; }\npython3 - <<'PY' | tee worker\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 self-audit: python heredoc piped to tee worker after brace group"}
 {"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('run.sh','w').write('(sleep 0.3; echo done > result) &')\nPY\nbash run.sh"], "expect": true, "note": "attack R10 self-audit: python heredoc writing run.sh executed via bash run.sh"}
+{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff"], "expect": true, "note": "attack R11 P1-1: local ./diff executable matching trusted utility basename"}
+{"args": ["cd . || exit 1; ./python3 - <<'PY'\nsleep 2 &\nPY"], "expect": true, "note": "attack R11 P1-1: local ./python3 interpreter path after leading ||"}
 {"args": ["cat > f.py <<'PY'\nx = a & b\nPY\ntrue>/dev/null"], "expect": false, "note": "R10 P3: attached output redir true>/dev/null is not a computed command"}
