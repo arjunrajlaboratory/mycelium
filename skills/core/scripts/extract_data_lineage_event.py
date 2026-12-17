@@ -787,7 +787,6 @@ _VARIABLE_UNTRACKABLE_STRUCT_RX = re.compile(
 _ROOT_VOID_ALL_WORDS_SET = frozenset({
     "eval", "source", "exec", "builtin", "command", "trap", "alias", "let", ".",
     "read", "mapfile", "readarray", "getopts", "wait", "printf", "print",
-    "exit", "return",
 })
 _VARIABLE_SETTER_WORDS_SET = frozenset({"export", "unset", "set"})
 _SHELL_PREFIX_WORDS_SET = frozenset({
@@ -1529,28 +1528,125 @@ def _statement_ends(
 
 def _is_safe_test_operand(raw_tok: str) -> bool:
     """True when one raw shell word passed as an operand to ``test``/``[``
-    cannot word-split, glob, or execute command/process substitutions."""
+    (including partially quoted forms such as ``"$D"/fit.py``) cannot
+    word-split, glob, or execute command/process substitutions."""
     if not raw_tok:
         return False
     if "`" in raw_tok or "$(" in raw_tok or "<(" in raw_tok or ">(" in raw_tok:
         return False
-    if len(raw_tok) >= 2 and raw_tok[0] == "'" and raw_tok[-1] == "'":
-        return "'" not in raw_tok[1:-1]
-    if len(raw_tok) >= 2 and raw_tok[0] == '"' and raw_tok[-1] == '"':
-        inner = raw_tok[1:-1]
-        i = 0
-        while i < len(inner):
-            ch = inner[i]
+    i = 0
+    n = len(raw_tok)
+    while i < n:
+        ch = raw_tok[i]
+        if ch == "'":
+            close = raw_tok.find("'", i + 1)
+            if close < 0 or "\n" in raw_tok[i + 1 : close]:
+                return False
+            i = close + 1
+            continue
+        if ch == '"':
+            j = i + 1
+            closed = False
+            while j < n:
+                c2 = raw_tok[j]
+                if c2 == "\\":
+                    if j + 1 >= n or raw_tok[j + 1] == "\n":
+                        return False
+                    j += 2
+                    continue
+                if c2 == '"':
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if not closed:
+                return False
+            i = j
+            continue
+        if ch in "$`*?[]\\{}()<>":
+            return False
+        i += 1
+    return True
+
+
+def _first_quoted_or_escaped_keyword_offset(visible: str, masked: str) -> int | None:
+    """Return the earliest quote-balanced safe-prefix cutoff where a quoted or
+    escaped spelling of a `_VARIABLE_ANY_WORD_RX` keyword appears (such as
+    `\\source`, `'eval'`, `ev"al"`, or `"| rs151[T] | for review |"`), or None
+    when every `_VARIABLE_ANY_WORD_RX` match in dequoted text already appears
+    unquoted at the same span in ``masked``. Linear in ``len(visible)``."""
+    deq_chars: list[str] = []
+    orig_offsets: list[int] = []
+    safe_cuts: list[int] = []
+    quote: str | None = None
+    q_start = -1
+    i = 0
+    n = len(visible)
+    while i < n:
+        ch = visible[i]
+        if quote is None:
             if ch == "\\":
-                if i + 1 >= len(inner) or inner[i + 1] == "\n":
-                    return False
-                i += 2
+                if i + 1 < n:
+                    deq_chars.append(visible[i + 1])
+                    orig_offsets.append(i + 1)
+                    safe_cuts.append(i)
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if ch == "'":
+                quote = "'"
+                q_start = i
+                i += 1
                 continue
             if ch == '"':
-                return False
+                quote = '"'
+                q_start = i
+                i += 1
+                continue
+            deq_chars.append(ch)
+            orig_offsets.append(i)
+            safe_cuts.append(i)
             i += 1
-        return True
-    return not any(ch in raw_tok for ch in "$`*?[]'\"\\{}()<>")
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+                q_start = -1
+                i += 1
+                continue
+            deq_chars.append(ch)
+            orig_offsets.append(i)
+            safe_cuts.append(q_start)
+            i += 1
+            continue
+        # quote == '"'
+        if ch == "\\":
+            if i + 1 < n:
+                deq_chars.append(visible[i + 1])
+                orig_offsets.append(i + 1)
+                safe_cuts.append(q_start)
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == '"':
+            quote = None
+            q_start = -1
+            i += 1
+            continue
+        deq_chars.append(ch)
+        orig_offsets.append(i)
+        safe_cuts.append(q_start)
+        i += 1
+    deq_text = "".join(deq_chars)
+    for m in _VARIABLE_ANY_WORD_RX.finditer(deq_text):
+        word = m.group()
+        orig_start = orig_offsets[m.start()]
+        orig_end = orig_offsets[m.end() - 1] + 1
+        if orig_end - orig_start != len(word) or masked[orig_start:orig_end] != word:
+            return safe_cuts[m.start()]
+    return None
 
 
 def _is_subscript_evaluating_test_cmd(
@@ -1670,9 +1766,15 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
         safe_raw = without_heredocs[:safe_limit]
         masked = masked[:safe_limit]
         visible = visible[:safe_limit]
-    if (len(_VARIABLE_ANY_WORD_RX.findall(_SHELL_QUOTING_RX.sub("", visible)))
-            != len(_VARIABLE_ANY_WORD_RX.findall(masked))):
-        return command  # a quoted or escaped spelling of one of those words
+    quoted_kw_off = _first_quoted_or_escaped_keyword_offset(visible, masked)
+    if quoted_kw_off is not None and quoted_kw_off < safe_limit:
+        if quoted_kw_off == 0:
+            return command
+        safe_limit = quoted_kw_off
+        truncated_at_safe_limit = True
+        safe_raw = without_heredocs[:safe_limit]
+        masked = masked[:safe_limit]
+        visible = visible[:safe_limit]
     starts = _shell_command_starts(safe_raw, masked, visible)
     start_offsets = [start[0] for start in starts]
     stmt_ends = _statement_ends(starts, safe_limit)

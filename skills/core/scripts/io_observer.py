@@ -4597,12 +4597,16 @@ def _classify_plain_shell_segment(tokens: list[str]) -> str:
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
-        if _REDIRECT_OP_RX.fullmatch(tok):
+        if _REDIRECT_OP_RX.fullmatch(tok) or tok in ("&>", "&>>"):
             if idx + 1 >= len(tokens):
                 return "any"
             idx += 2
             continue
-        if _REDIRECT_ATTACHED_RX.fullmatch(tok) or tok in ("2>&1", "1>&2", ">&1", ">&2"):
+        if (
+            _REDIRECT_ATTACHED_RX.fullmatch(tok)
+            or (tok.startswith(("&>", "&>>")) and "(" not in tok and ")" not in tok)
+            or tok in ("2>&1", "1>&2", ">&1", ">&2")
+        ):
             idx += 1
             continue
         if _SHELL_ASSIGNMENT_WORD_RX.match(tok) and ">" not in tok:
@@ -4620,12 +4624,16 @@ def _classify_plain_shell_segment(tokens: list[str]) -> str:
     args: list[str] = []
     while idx < len(tokens):
         tok = tokens[idx]
-        if _REDIRECT_OP_RX.fullmatch(tok):
+        if _REDIRECT_OP_RX.fullmatch(tok) or tok in ("&>", "&>>"):
             if idx + 1 >= len(tokens):
                 return "any"
             idx += 2
             continue
-        if _REDIRECT_ATTACHED_RX.fullmatch(tok) or tok in ("2>&1", "1>&2", ">&1", ">&2"):
+        if (
+            _REDIRECT_ATTACHED_RX.fullmatch(tok)
+            or (tok.startswith(("&>", "&>>")) and "(" not in tok and ")" not in tok)
+            or tok in ("2>&1", "1>&2", ">&1", ">&2")
+        ):
             idx += 1
             continue
         if ">" in tok:
@@ -4994,8 +5002,11 @@ def _command_may_alias_or_write_shell_script(
             s_raw, s_top, prev_sep=s_prev, allow_redir_vars=True
         )
 
+    passed_up_to = False
     for number, masked in enumerate(reading.masked):
-        if up_to_line is not None and number > up_to_line:
+        if passed_up_to and brace_depth == 0:
+            break
+        if up_to_line is not None and number > up_to_line and brace_depth == 0:
             break
         if masked is None:
             continue
@@ -5004,7 +5015,7 @@ def _command_may_alias_or_write_shell_script(
         if top_line is None or reading.open_at_start[number] or len(raw_line) != len(top_line):
             return True
         if number in opener_lines:
-            if up_to_line is not None and number == up_to_line:
+            if passed_up_to or (up_to_line is not None and number >= up_to_line):
                 return True
             op = _HEREDOC_OPERATOR_RX.search(masked)
             if op is None:
@@ -5050,6 +5061,7 @@ def _command_may_alias_or_write_shell_script(
                         return True
             continue
         line_segs = _split_segs(raw_line, top_line)
+        stop_after_idx: int | None = None
         if up_to_line is not None and number == up_to_line:
             last_dot_sh_idx = -1
             for s_idx, (s_raw, s_top, s_prev, _s_next) in enumerate(line_segs):
@@ -5060,10 +5072,17 @@ def _command_may_alias_or_write_shell_script(
             end_idx = last_dot_sh_idx
             while end_idx + 1 < len(line_segs) and line_segs[end_idx][3] in ("|", "|&"):
                 end_idx += 1
-            line_segs = line_segs[: end_idx + 1]
-        for s_raw, s_top, s_prev, s_next in line_segs:
+            stop_after_idx = end_idx
+            passed_up_to = True
+        for s_idx, (s_raw, s_top, s_prev, s_next) in enumerate(line_segs):
             if not _check_seg(s_raw, s_top, s_prev, s_next):
                 return True
+            if (
+                passed_up_to
+                and (stop_after_idx is None or s_idx >= stop_after_idx)
+                and brace_depth == 0
+            ):
+                break
     return brace_depth != 0
 
 

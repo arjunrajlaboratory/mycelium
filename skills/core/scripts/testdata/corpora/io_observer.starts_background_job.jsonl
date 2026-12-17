@@ -301,3 +301,6 @@
 {"args": ["T=run.sh\ncat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py | uniq - \"$T\"; cat > b.py <<'EOF'\nx = a & b\nEOF\nbash run.sh"], "expect": true, "note": "attack R0 P1-2: leading pipeline with uniq before ; heredoc opener"}
 {"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > .venv/bin/scilintr; .venv/bin/scilintr; bash run.sh"], "expect": true, "note": "attack R0 P2-7: extensionless redirect overwriting venv executable"}
 {"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > /tmp/../.venv/bin/scilintr; bash run.sh"], "expect": true, "note": "attack R0 P2-7: /tmp/.. traversal in extensionless redirect"}
+{"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ true; bash run.sh; }"], "expect": false, "note": "R1 P2-3: closed brace group wrapping bash run.sh with no group redir"}
+{"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &>/tmp/log"], "expect": false, "note": "R1 P2-4: combined &> redirect onto extensionless /tmp log"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &> run.sh"], "expect": true, "note": "attack R1 P2-4: combined &> redirect overwriting run.sh"}

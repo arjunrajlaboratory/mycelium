@@ -82,6 +82,13 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         "cat > a/f.py <<'EOF'\nx = a & b\nEOF\nshasum -a 256 a/f.py | cut -d' ' -f1\nbash a/run.sh",
         "false || true; python3 - <<'PY'\nx = a & b\nPY",
         "test -f missing || :; cat > notes.md <<'EOF'\nA & B\nEOF",
+        # R1 P2-3: closed brace group wrapping bash *.sh (single & multi-line, no redir on `}`)
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ true; bash run.sh; }",
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{\ntrue\nbash run.sh\n}",
+        # R1 P2-4: combined stdout/stderr `&>` / `&>>` onto safe /tmp log
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &>/tmp/log",
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &> /tmp/log",
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &>>/tmp/log",
     ],
 )
 def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
@@ -149,6 +156,12 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > .venv/bin/scilintr; .venv/bin/scilintr; bash run.sh",
         "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > /tmp/../.venv/bin/scilintr; bash run.sh",
         "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > worker; bash run.sh",
+        # R1 P2-4 attack neighbors: combined `&>` onto `.sh` or venv bin must remain True
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &> run.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &>/tmp/evil.sh",
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &>.venv/bin/scilintr",
+        # R1 P2-3 attack neighbor: closed brace group followed by another heredoc inside unclosed group
+        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n{\ntrue\nbash run.sh\ncat > b.py <<'B'\nx = 1 & 2\nB\n} > run.sh",
     ],
 )
 def test_starts_background_job_rejects_attack_neighbors(command: str) -> None:
@@ -156,14 +169,21 @@ def test_starts_background_job_rejects_attack_neighbors(command: str) -> None:
 
 
 def test_starts_background_job_stays_linear_on_long_or_chains() -> None:
-    cmd = (
-        "cat > a/f.py <<'EOF'\nx = a & b\nEOF\n"
-        + "true || " * 500
-        + "bash a/run.sh > /tmp/log 2>&1 || { tail -5 /tmp/log | cut -c1-80; exit 1; }"
-    )
-    t0 = time.process_time()
-    assert io.starts_background_job(cmd) is False
-    assert time.process_time() - t0 < 0.5
+    def _measure(n: int) -> float:
+        cmd = (
+            "cat > a/f.py <<'EOF'\nx = a & b\nEOF\n"
+            + "true || " * n
+            + "bash a/run.sh > /tmp/log 2>&1 || { tail -5 /tmp/log | cut -c1-80; exit 1; }"
+        )
+        t0 = time.perf_counter()
+        assert io.starts_background_job(cmd) is False
+        return time.perf_counter() - t0
+
+    t_small = _measure(200)
+    t_large = _measure(1600)
+    assert t_large < 0.5
+    # 8x input growth must stay well below quadratic (64x) scaling.
+    assert t_large < max(t_small * 20.0, 0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +302,23 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     )
     out_test_f = ev._expand_script_variables(cmd_test_f, sample_repo)
     assert "python analysis/skeletal-imaging/scripts/fit.py" in out_test_f
+
+    # R1 P2-1: partially quoted file check `[ -f "$D"/scripts/fit.py ]`
+    cmd_partial_test = (
+        'D=analysis/skeletal-imaging; '
+        '[ -f "$D"/scripts/fit.py ] && python "$D/scripts/fit.py"'
+    )
+    out_partial_test = ev._expand_script_variables(cmd_partial_test, sample_repo)
+    assert "python analysis/skeletal-imaging/scripts/fit.py" in out_partial_test
+
+    # R1 P2-5: trailing quoted Markdown containing shell keywords (`for`) must
+    # not invalidate earlier script variable expansions.
+    cmd_md_kw = (
+        'D=analysis/skeletal-imaging; python "$D/scripts/fit.py"; '
+        'echo "| rs151[T] | for review |"'
+    )
+    out_md_kw = ev._expand_script_variables(cmd_md_kw, sample_repo)
+    assert "python analysis/skeletal-imaging/scripts/fit.py" in out_md_kw
 
 
 @pytest.mark.parametrize(
@@ -402,11 +439,42 @@ def test_managed_helper_still_resolves_after_benign_line_continuation_and_test_f
     )
     assert ev.detect_scripts(cmd, sample_repo) == []
 
+    # R1 P2-1 + P2-2: partially quoted `[ -f "$S"/... ] || exit 1` defensive guard
+    cmd_guard = (
+        'P=$(cat .mycelium/plugin-root); '
+        'S="$P/skills/core/scripts"; '
+        '[ -f "$S"/validate_structure.py ] || exit 1; '
+        'python3 "$S/validate_structure.py" .'
+    )
+    assert ev.detect_scripts(cmd_guard, sample_repo) == []
+
 
 def test_assigning_expansion_scan_is_linear_on_adversarial_brackets(
     sample_repo: Path,
 ) -> None:
-    cmd = "D=analysis/skeletal-imaging; echo '" + "a[" * 20000 + "'; python \"$D/scripts/fit.py\""
-    t0 = time.process_time()
-    assert ev._expand_script_variables(cmd, sample_repo) == cmd
-    assert time.process_time() - t0 < 0.5
+    # Unclosed/nested adversarial brackets fail closed fast.
+    cmd_bad = (
+        "D=analysis/skeletal-imaging; echo '"
+        + "a[" * 20000
+        + "'; python \"$D/scripts/fit.py\""
+    )
+    t0 = time.perf_counter()
+    assert ev._expand_script_variables(cmd_bad, sample_repo) == cmd_bad
+    assert time.perf_counter() - t0 < 0.5
+
+    # Fully consumed benign regex brackets must scale linearly across 8x size.
+    def _measure_benign(n: int) -> float:
+        cmd = (
+            "D=analysis/skeletal-imaging; echo '"
+            + "C[0-9]+ " * n
+            + "'; python \"$D/scripts/fit.py\""
+        )
+        t_start = time.perf_counter()
+        out = ev._expand_script_variables(cmd, sample_repo)
+        assert "python analysis/skeletal-imaging/scripts/fit.py" in out
+        return time.perf_counter() - t_start
+
+    t_small = _measure_benign(500)
+    t_large = _measure_benign(4000)
+    assert t_large < 0.5
+    assert t_large < max(t_small * 20.0, 0.05)
