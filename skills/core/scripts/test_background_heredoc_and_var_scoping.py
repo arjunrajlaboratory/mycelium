@@ -94,6 +94,8 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         # R4 P2-4: quoted git pathspec after `--` beside bash *.sh
         'D=analysis/pilot\ncat > "$D/f.py" <<\'EOF\'\nx = 1 & 2\nEOF\ngit diff -- "$D/f.py"\nbash "$D/run.sh"',
         'D=analysis/pilot\ncat > "$D/f.py" <<\'EOF\'\nx = 1 & 2\nEOF\ngit status -- "$D/f.py"\nbash "$D/run.sh"',
+        # R9 P3-2: attached input redirection `cat<f.py`
+        "cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py",
     ],
 )
 def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
@@ -218,6 +220,8 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
         "cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
         "cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
+        # R9 P1: safe brace group before data heredoc must NOT exempt cat/tee writer
+        "cd . || { exit 1; }\ncat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
@@ -396,13 +400,14 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_wc = ev._expand_script_variables(cmd_wc, sample_repo)
     assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_wc
 
-    # R3 P2-4: unquoted `[ -f $S ]` with known non-splitting literal `S`
-    cmd_unq_test = (
-        'S=analysis/skeletal-imaging/scripts/fit.py; '
-        '[ -f $S ] && python3 "$S"'
-    )
-    out_unq_test = ev._expand_script_variables(cmd_unq_test, sample_repo)
-    assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_unq_test
+    # R3 P2-4 + R9 P2-1: unquoted `[ -f $S ]` and `[ -f $D/scripts/fit.py ]` with known literal
+    for unq_cmd in (
+        'S=analysis/skeletal-imaging/scripts/fit.py; [ -f $S ] && python3 "$S"',
+        'D=analysis/skeletal-imaging; [ -f $D/scripts/fit.py ] && python3 "$D/scripts/fit.py"',
+        'D=analysis/skeletal-imaging; [ -f $D/scripts/fit.py -a -s $D/scripts/fit.py ] && python3 "$D/scripts/fit.py"',
+    ):
+        out_unq_test = ev._expand_script_variables(unq_cmd, sample_repo)
+        assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_unq_test, unq_cmd
 
     # R4 P2-1 + R6 P2-3: common `set` options (`set -a`, `set +e`, `set -Eeuo pipefail`, ...)
     for set_prefix in (
@@ -431,6 +436,9 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         '[ "${?}" = 0 ]',
         '[ -f "$S" -a -s "$S" ]',
         '[ -f "$S" -o -d "$S" ]',
+        '[ -a "$S" ]',
+        '[ ! -a "$S" ]',
+        '[ -a "$S" -a -s "$S" ]',
     ):
         cmd_scalar = (
             f'S=analysis/skeletal-imaging/scripts/fit.py; {test_guard} && python3 "$S"'

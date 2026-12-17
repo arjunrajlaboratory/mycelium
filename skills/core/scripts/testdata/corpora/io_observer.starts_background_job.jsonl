@@ -323,3 +323,5 @@
 {"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker"], "expect": true, "note": "attack R7 P1: wrapped builtin . sourcing heredoc file"}
 {"args": ["cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": true, "note": "attack R8 P1: earlier || before cat data heredoc must not exempt worker"}
 {"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker"], "expect": true, "note": "attack R8 P1: command -- . sourcing heredoc file"}
+{"args": ["cd . || { exit 1; }\ncat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": true, "note": "attack R9 P1: brace group before cat data heredoc must stay poisoned"}
+{"args": ["cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py"], "expect": false, "note": "R9 P3: attached input redir cat<f.py is not a computed command"}

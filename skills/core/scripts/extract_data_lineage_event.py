@@ -1581,7 +1581,7 @@ def _first_assigning_expansion_offset(
 
 
 _SAFE_TEST_UNARY_OPS = frozenset({
-    "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-p", "-S",
+    "-a", "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-p", "-S",
     "-b", "-c", "-g", "-u", "-k", "-O", "-G", "-N", "-n", "-z",
 })
 _SAFE_TEST_BINARY_OPS = frozenset({
@@ -1602,7 +1602,7 @@ _SAFE_SET_LONG_OPTS = frozenset({
     "functrace", "verbose", "noclobber",
 })
 _UNQUOTED_SCALAR_VAR_RX = re.compile(
-    rf"^\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))$"
+    rf"^\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))(?:/[A-Za-z0-9_./+@%,:=-]*)?$"
 )
 
 
@@ -1927,14 +1927,12 @@ def _classify_test_cmd(
         raw_args = raw_args[:-1]
     if not raw_args:
         return "safe", ()
-    # Split compound expressions on literal `-a` / `-o` connectors; every
-    # resulting clause must be non-empty and independently safe.
+    # Split compound expressions on literal `-a` / `-o` connectors (preserving
+    # unary `-a <file>` at the start of a clause or immediately after `!`).
     clauses: list[list[str]] = []
     cur: list[str] = []
     for tok in raw_args:
-        if tok in ("-a", "-o"):
-            if not cur:
-                return "unsafe", ()
+        if tok in ("-a", "-o") and cur and cur != ["!"]:
             clauses.append(cur)
             cur = []
         else:

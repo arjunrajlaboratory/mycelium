@@ -4394,7 +4394,7 @@ def _segment_has_computed_command(tokens: list[str]) -> bool:
             continue
         if out_kind == "unknown":
             return True
-        if "<" in tok:
+        if re.match(r"^[0-9]*<", tok):
             if _INPUT_REDIR_OP_RX.fullmatch(tok):
                 if idx + 1 >= len(tokens) or not _redir_operand_is_plain(tokens[idx + 1]):
                     return True
@@ -5737,6 +5737,25 @@ def _line_poison_is_only_safe_brace_group(
     return saw_brace and depth == 0
 
 
+def _heredoc_is_script_interpreter(body: HeredocBody, reading: ShellReading) -> bool:
+    """True when ``body``'s opener invokes a script interpreter (`python`,
+    `Rscript`, `R`) rather than a file-writing data reader (`cat`, `tee`)."""
+    line = reading.lines[body.opener_line]
+    masked = reading.masked[body.opener_line]
+    top = reading.top[body.opener_line]
+    if not body.clean_line or not body.closed or masked is None or top is None or body.context:
+        return False
+    operator = _HEREDOC_OPERATOR_RX.search(masked)
+    if operator is None:
+        return False
+    segments = _split_top_list(
+        line[: operator.start()], top[: operator.start()], masked[: operator.start()], allow_or=True
+    )
+    final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(segments[-1].raw))
+    words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
+    return words is not None and _reader_kind(words) in ("python", "r")
+
+
 def starts_background_job(command: str) -> bool:
     """True when the shell text may leave a job running after the call.
 
@@ -5771,6 +5790,7 @@ def starts_background_job(command: str) -> bool:
     for body in reading.bodies:
         opened[body.opener_line] = opened.get(body.opener_line, 0) + 1
     poisoned_from = len(reading.lines)
+    interp_poisoned_from = len(reading.lines)
     last_any_shell_line = -1
     last_dot_sh_shell_line = -1
     last_source_or_computed_line = -1
@@ -5778,16 +5798,21 @@ def starts_background_job(command: str) -> bool:
         if text is None:
             continue
         if (
-            poisoned_from == len(reading.lines)
+            (poisoned_from == len(reading.lines) or interp_poisoned_from == len(reading.lines))
             and _has_poison(text)
             and not _line_poison_is_only_safe_for(
                 number, reading, opened_count=opened.get(number, 0)
             )
-            and not _line_poison_is_only_safe_brace_group(
-                number, reading, opened_count=opened.get(number, 0)
-            )
         ):
-            poisoned_from = number + 1  # lines after this one
+            if poisoned_from == len(reading.lines):
+                poisoned_from = number + 1  # lines after this one
+            if (
+                interp_poisoned_from == len(reading.lines)
+                and not _line_poison_is_only_safe_brace_group(
+                    number, reading, opened_count=opened.get(number, 0)
+                )
+            ):
+                interp_poisoned_from = number + 1  # lines after this one
         if (
             _ANY_SOURCE_CMD_RX.search(text)
             or reading.open_at_start[number]
@@ -5829,7 +5854,12 @@ def starts_background_job(command: str) -> bool:
         else max(last_any_shell_line, last_dot_sh_shell_line)
     )
     for body in sorted(reading.bodies, key=lambda found: found.opener_line):
-        if (opened[body.opener_line] == 1 and body.opener_line < poisoned_from
+        body_poison_limit = (
+            interp_poisoned_from
+            if _heredoc_is_script_interpreter(body, reading)
+            else poisoned_from
+        )
+        if (opened[body.opener_line] == 1 and body.opener_line < body_poison_limit
                 and _heredoc_read_as_data(body, reading, later_shell_line=effective_shell_line)):
             continue
         # Read by something this grammar does not know (a shell, `source`):
@@ -5844,6 +5874,7 @@ def starts_background_job(command: str) -> bool:
             and _heredoc_is_non_poisoning_data_writer(body, reading)
         ):
             poisoned_from = min(poisoned_from, body.opener_line + 1)
+            interp_poisoned_from = min(interp_poisoned_from, body.opener_line + 1)
         end = body.last if body.closed else body.last + 1
         if _launches_job("\n".join(reading.lines[body.first:end])):
             return True
