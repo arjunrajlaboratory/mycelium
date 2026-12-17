@@ -304,3 +304,10 @@
 {"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ true; bash run.sh; }"], "expect": false, "note": "R1 P2-3: closed brace group wrapping bash run.sh with no group redir"}
 {"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &>/tmp/log"], "expect": false, "note": "R1 P2-4: combined &> redirect onto extensionless /tmp log"}
 {"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &> run.sh"], "expect": true, "note": "attack R1 P2-4: combined &> redirect overwriting run.sh"}
+{"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ bash run.sh; }"], "expect": false, "note": "R2 P2-1: closed single-line brace group beginning directly with bash run.sh"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; builtin . ./f.py"], "expect": true, "note": "attack R2 P1-1: trailing builtin . sourcing heredoc after bash run.sh"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; chmod +x f.py; ./f.py"], "expect": true, "note": "attack R2 P1-1: trailing chmod +x and direct exec after bash run.sh"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh |\ncat f.py > run.sh"], "expect": true, "note": "attack R2 P1-2: multiline pipeline writing run.sh after bash run.sh"}
+{"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash 9>& -n n"], "expect": true, "note": "attack R2 Sec-1: standalone 9>& operator hiding -n in bash syntax_check"}
+{"args": ["cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh &>! -n run"], "expect": true, "note": "attack R2 Sec-1: standalone zsh &>! operator hiding -n in syntax_check"}
+{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n&>/dev/null 'sh' a"], "expect": true, "note": "attack R2 Sec-2: leading &>/dev/null before quoted shell word"}

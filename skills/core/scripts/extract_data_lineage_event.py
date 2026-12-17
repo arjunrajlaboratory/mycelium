@@ -790,7 +790,7 @@ _ROOT_VOID_ALL_WORDS_SET = frozenset({
 })
 _VARIABLE_SETTER_WORDS_SET = frozenset({"export", "unset", "set"})
 _SHELL_PREFIX_WORDS_SET = frozenset({
-    "time", "!", "noglob", "nocorrect", "builtin", "command",
+    "time", "!", "noglob", "nocorrect", "builtin", "command", "-",
 })
 _PREFIX_ASSIGNMENT_RX = re.compile(rf"{_SHELL_NAME}=")
 _PREFIX_ASSIGNMENT_OR_APPEND_RX = re.compile(rf"{_SHELL_NAME}\+?=")
@@ -998,6 +998,8 @@ def _simple_command_head(
             if not safe_raw.startswith(("<(", ">("), pos):
                 op = _REDIRECTION_OPERATOR_RX.match(safe_raw, pos)
             if op is not None:
+                if safe_raw[op.end() : op.end() + 1] == "!":
+                    return ("unsafe", None)
                 saw_redir = True
                 pos = op.end()
                 while pos < limit and safe_raw[pos] in " \t":
@@ -1021,7 +1023,7 @@ def _simple_command_head(
             if (
                 not saw_assign
                 and not saw_redir
-                and tok_raw in {"!", "time", "noglob", "nocorrect"}
+                and tok_raw in {"!", "time", "noglob", "nocorrect", "-"}
             ):
                 saw_prefix = True
                 pos = end
@@ -1500,11 +1502,23 @@ def _first_assigning_expansion_offset(
 
 _SAFE_TEST_UNARY_OPS = frozenset({
     "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-p", "-S",
-    "-b", "-c", "-g", "-u", "-k", "-O", "-G", "-N", "-t", "-n", "-z",
+    "-b", "-c", "-g", "-u", "-k", "-O", "-G", "-N", "-n", "-z",
 })
 _SAFE_TEST_BINARY_OPS = frozenset({
     "=", "==", "!=", "-nt", "-ot", "-ef",
 })
+
+
+def _setter_segment_is_unsafe(segment: str, masked_segment: str) -> bool:
+    """True when an ``unset`` / ``set`` command segment contains quotes,
+    expansions, subscripts, brace expansions, globs, or process substitutions
+    that could hide or construct a variable name."""
+    return (
+        any(ch in segment for ch in "$[`{}*?~")
+        or "<(" in segment
+        or ">(" in segment
+        or segment != masked_segment
+    )
 
 
 def _statement_ends(
@@ -1528,8 +1542,10 @@ def _statement_ends(
 
 def _is_safe_test_operand(raw_tok: str) -> bool:
     """True when one raw shell word passed as an operand to ``test``/``[``
-    (including partially quoted forms such as ``"$D"/fit.py``) cannot
-    word-split, glob, or execute command/process substitutions."""
+    (including partially quoted forms such as ``"$D"/fit.py``) is guaranteed
+    to expand to a single non-mutating argv word in bash and zsh (blocking
+    unquoted expansions/globs, command/process substitutions, and multi-arg
+    double-quoted expansions such as ``"$@"`` or ``"${arr[@]}"``)."""
     if not raw_tok:
         return False
     if "`" in raw_tok or "$(" in raw_tok or "<(" in raw_tok or ">(" in raw_tok:
@@ -1553,6 +1569,28 @@ def _is_safe_test_operand(raw_tok: str) -> bool:
                     if j + 1 >= n or raw_tok[j + 1] == "\n":
                         return False
                     j += 2
+                    continue
+                if c2 == "$":
+                    if j + 1 >= n:
+                        return False
+                    nxt = raw_tok[j + 1]
+                    if nxt == "{":
+                        k = j + 2
+                        if k >= n or not _is_ident_start(raw_tok[k]):
+                            return False
+                        k += 1
+                        while k < n and _is_ident_char(raw_tok[k]):
+                            k += 1
+                        if k >= n or raw_tok[k] != "}":
+                            return False
+                        j = k + 1
+                        continue
+                    if not _is_ident_start(nxt):
+                        return False
+                    k = j + 2
+                    while k < n and _is_ident_char(raw_tok[k]):
+                        k += 1
+                    j = k
                     continue
                 if c2 == '"':
                     closed = True
@@ -1775,6 +1813,28 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
         safe_raw = without_heredocs[:safe_limit]
         masked = masked[:safe_limit]
         visible = visible[:safe_limit]
+    # Any non-explicit `export` (e.g. zsh `export "-T" S s` / `export "-L" 9 S`)
+    # can attach persistent variable attributes that mutate *later* assignments,
+    # so truncate `safe_limit` at the earliest non-explicit `export`.
+    export_scanned_until = -1
+    for setter in _VARIABLE_SETTER_RX.finditer(masked):
+        if setter.group() != "export":
+            continue
+        if setter.start() < export_scanned_until:
+            continue
+        ok, end_pos = _export_targets_explicit_names(
+            safe_raw, masked, setter.end(), safe_limit
+        )
+        export_scanned_until = max(export_scanned_until, end_pos)
+        if not ok:
+            if setter.start() == 0:
+                return command
+            safe_limit = setter.start()
+            truncated_at_safe_limit = True
+            safe_raw = without_heredocs[:safe_limit]
+            masked = masked[:safe_limit]
+            visible = visible[:safe_limit]
+            break
     starts = _shell_command_starts(safe_raw, masked, visible)
     start_offsets = [start[0] for start in starts]
     stmt_ends = _statement_ends(starts, safe_limit)
@@ -1837,29 +1897,13 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
     mentions = [(m.start(1), m.group(1)) for m in _VAR_MENTION_RX.finditer(masked)]
     void_all = [m.start() for m in _VARIABLE_VOID_ALL_RX.finditer(masked)]
     void_all.extend(test_voids)
-    export_scanned_until = -1
     for setter in _VARIABLE_SETTER_RX.finditer(masked):
         if setter.group() == "export":
-            if setter.start() < export_scanned_until:
-                continue
-            ok, end_pos = _export_targets_explicit_names(
-                safe_raw, masked, setter.end(), safe_limit
-            )
-            export_scanned_until = max(export_scanned_until, end_pos)
-            if not ok:
-                void_all.append(setter.start())
             continue
         cur_idx = bisect.bisect_right(start_offsets, setter.start()) - 1
         end = stmt_ends[cur_idx] if cur_idx >= 0 else safe_limit
         segment = safe_raw[setter.start():end]
-        if (
-            "$" in segment
-            or "[" in segment
-            or "`" in segment
-            or "<(" in segment
-            or ">(" in segment
-            or segment != masked[setter.start():end]
-        ):
+        if _setter_segment_is_unsafe(segment, masked[setter.start():end]):
             void_all.append(setter.start())
     void_all.sort()
     uses.sort(key=lambda use: use[0])
@@ -2157,13 +2201,17 @@ def _first_nested_double_quoted_subst(text: str) -> int | None:
                             return dq_start
                         j = close_sq + 1
                         continue
-                    if text[j] in ('"', "$", "`", "("):
+                    if text[j] in ('"', "$", "`", "(", "\n", "#", ";", "&", "|", "<", ">", "{", "}"):
                         return dq_start
-                    if text[j] == "\\" and j + 1 < n:
+                    if text[j] == "\\":
+                        if j + 1 >= n or text[j + 1] == "\n":
+                            return dq_start
                         j += 2
                         continue
                     j += 1
                 if j >= n:
+                    return dq_start
+                if re.search(r"(?<![A-Za-z0-9_])case(?![A-Za-z0-9_])", text[i + 2 : j]):
                     return dq_start
                 i = j
         i += 1
@@ -2208,6 +2256,8 @@ def _inspect_root_var_command_start(
                 break
             op = None if seg.startswith(("<(", ">("), pos) else _REDIRECTION_OPERATOR_RX.match(seg, pos)
             if op is not None:
+                if seg[op.end() : op.end() + 1] == "!":
+                    return "untrackable"
                 saw_leading_redir = True
                 pos = op.end()
                 while pos < n and seg[pos] in " \t":
@@ -2216,13 +2266,13 @@ def _inspect_root_var_command_start(
                     end = _quoted_delimiter_end(seg, pos)
                 else:
                     end = _shell_word_end(seg, pos)
-                if end is None:
-                    return "void"
+                if end is None or "\\\n" in seg[pos:end]:
+                    return "untrackable"
                 pos = end
                 continue
             end = _shell_word_end(seg, pos)
-            if end is None:
-                return "void"
+            if end is None or "\\\n" in seg[pos:end]:
+                return "untrackable"
             raw_tok = seg[pos:end]
             tok_masked = masked[s_off + pos : s_off + end]
             pos = end
@@ -2231,7 +2281,7 @@ def _inspect_root_var_command_start(
                 saw_assign = True
                 continue
             dequoted = _SHELL_QUOTING_RX.sub("", raw_tok.replace("\\\n", ""))
-            if dequoted in _VARIABLE_UNTRACKABLE_WORDS_SET:
+            if not dequoted or dequoted in _VARIABLE_UNTRACKABLE_WORDS_SET:
                 return "untrackable"
             if dequoted in _SHELL_PREFIX_WORDS_SET:
                 if dequoted in {"builtin", "command"}:
@@ -2246,13 +2296,13 @@ def _inspect_root_var_command_start(
                         ):
                             break
                         f_end = _shell_word_end(seg, pos)
-                        if f_end is None:
-                            return "void"
+                        if f_end is None or "\\\n" in seg[pos:f_end]:
+                            return "untrackable"
                         f_deq = _SHELL_QUOTING_RX.sub("", seg[pos:f_end].replace("\\\n", ""))
                         if f_deq == "--":
                             pos = f_end
                             break
-                        if f_deq.startswith("-") and len(f_deq) > 1:
+                        if f_deq.startswith("-"):
                             pos = f_end
                             continue
                         break
@@ -2267,8 +2317,8 @@ def _inspect_root_var_command_start(
                         ):
                             break
                         f_end = _shell_word_end(seg, pos)
-                        if f_end is None:
-                            return "void"
+                        if f_end is None or "\\\n" in seg[pos:f_end]:
+                            return "untrackable"
                         f_deq = _SHELL_QUOTING_RX.sub("", seg[pos:f_end].replace("\\\n", ""))
                         if f_deq == "--":
                             pos = f_end
@@ -2284,25 +2334,19 @@ def _inspect_root_var_command_start(
             ):
                 return "void"
             if dequoted in _VARIABLE_SETTER_WORDS_SET:
-                if (
-                    dequoted == "export"
-                    and raw_tok == "export"
-                    and not saw_assign
-                    and not saw_leading_redir
-                    and not saw_void_prefix
-                ):
-                    ok, _ = _export_targets_explicit_names(
-                        safe_raw, masked, s_off + pos, seg_end
-                    )
-                    return "ok" if ok else "void"
-                if (
-                    "$" in seg
-                    or "[" in seg
-                    or "`" in seg
-                    or "<(" in seg
-                    or ">(" in seg
-                    or seg != masked[s_off:seg_end]
-                ):
+                if dequoted == "export":
+                    if (
+                        raw_tok == "export"
+                        and not saw_assign
+                        and not saw_leading_redir
+                        and not saw_void_prefix
+                    ):
+                        ok, _ = _export_targets_explicit_names(
+                            safe_raw, masked, s_off + pos, seg_end
+                        )
+                        return "ok" if ok else "untrackable"
+                    return "untrackable"
+                if _setter_segment_is_unsafe(seg, masked[s_off:seg_end]):
                     return "void"
                 return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
             if _is_subscript_evaluating_test_cmd(
@@ -2316,7 +2360,7 @@ def _inspect_root_var_command_start(
                 return "void"
             return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
     except RecursionError:
-        return "void"
+        return "untrackable"
     return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
 
 

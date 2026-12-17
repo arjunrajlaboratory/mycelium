@@ -82,9 +82,11 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         "cat > a/f.py <<'EOF'\nx = a & b\nEOF\nshasum -a 256 a/f.py | cut -d' ' -f1\nbash a/run.sh",
         "false || true; python3 - <<'PY'\nx = a & b\nPY",
         "test -f missing || :; cat > notes.md <<'EOF'\nA & B\nEOF",
-        # R1 P2-3: closed brace group wrapping bash *.sh (single & multi-line, no redir on `}`)
+        # R1 P2-3 + R2 P2-1: closed brace group wrapping bash *.sh (single & multi-line, no redir on `}`)
         "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ true; bash run.sh; }",
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ bash run.sh; }",
         "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{\ntrue\nbash run.sh\n}",
+        "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{\nbash run.sh\n}",
         # R1 P2-4: combined stdout/stderr `&>` / `&>>` onto safe /tmp log
         "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &>/tmp/log",
         "cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &> /tmp/log",
@@ -162,6 +164,27 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &>.venv/bin/scilintr",
         # R1 P2-3 attack neighbor: closed brace group followed by another heredoc inside unclosed group
         "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n{\ntrue\nbash run.sh\ncat > b.py <<'B'\nx = 1 & 2\nB\n} > run.sh",
+        # R2 P1-1: trailing execution of heredoc content after bash run.sh
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; builtin . ./f.py",
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; chmod +x f.py; ./f.py",
+        # R2 P1-2: multiline pipeline after bash run.sh
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh |\ncat f.py > run.sh",
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh |\npython3 helper.py",
+        # R2 P2-1 attack neighbor: `{ bash run.sh; } > run.sh`
+        "cat > f.py <<'EOF'\nsleep 10 &\nEOF\n{ bash run.sh; } > run.sh",
+        # R2 Sec-1: standalone 2-token redirection operators hiding `-n` in syntax_check
+        "cat > n <<'EOF'\nsleep 10 &\nEOF\nbash 9>& -n n",
+        "cat > n <<'EOF'\nsleep 10 &\nEOF\nbash >& -n n",
+        "cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh &>! -n run",
+        "cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh &>>! -n run",
+        "cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh >>& -n run",
+        "cat > run <<'EOF'\nsleep 10 &\nEOF\nbash >! -n run",
+        # R2 Sec-2: leading `&>` / `>&` / `0<` / `<>` before quoted shell word
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n&>/dev/null 'sh' a",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n&> /dev/null 'sh' a",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n>& /dev/null 'sh' a",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n0< /dev/null 'sh' a",
+        "cat > a <<'EOF'\nsleep 10 &\nEOF\n<> /dev/null 'sh' a",
     ],
 )
 def test_starts_background_job_rejects_attack_neighbors(command: str) -> None:
@@ -367,6 +390,21 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         'D=analysis/two-component; "$D/run.sh"() { echo hi; }',
         # Bonus catch A: single-quoted ')' and '"' inside "$(...)" quote-polarity attack
         'S=a.py; : "$(echo \')\'; echo \'"\' )"; : "$[S=5]"; python "$S"',
+        # R2 P1-3: concatenated "$@" multi-argument expansion inside double quotes
+        "Y='S=5'; set -- v 'x[Y]'; S=analysis/skeletal-imaging; test -\"$@\"; python \"$S\"/scripts/fit.py",
+        # R2 P1-4 / Sec-6: zsh `test -t` / `[ -t ]` arithmetic evaluation
+        "S=analysis/skeletal-imaging; [ -t 'S=5' ]; python \"$S\"/scripts/fit.py",
+        'S=a.py; test -t "S=0"; python "$S"',
+        # R2 Sec-4: `#` comment / newline / `case` inside "$(...)" breaking quote polarity
+        'S=a.py\necho "$(echo # )\necho \'"\' \\\'\n)"\nS=evil.py\n# "\npython "$S"',
+        'S=a.py; echo "$(case x in a) echo \'"\' ;; esac)"; S=evil.py; python "$S"',
+        # R2 Sec-5: brace expansion and globs bypassing unset/set
+        'S=a.py; unset {S,X}; python "$S"',
+        'S=a.py; set -A {S..S} evil.py; python "$S"',
+        'S=a.py; unset S*; python "$S"',
+        # R2 Sec-7: quoted zsh export flags attaching persistent attributes to later assignments
+        'export "-T" S s; S=a.py; set -A s evil.py; python "$S"',
+        'export "-L" 9 S; S=a.py; python "$S"',
     ],
 )
 def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
@@ -399,6 +437,20 @@ def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
         # Bonus catch A & B: "$(echo ')'; echo '"')" and &>/dev/null eval
         ': "$(echo \')\'; echo \'"\' )"; : "$[S=5]";',
         "&>/dev/null eval 'S=/tmp/evil';",
+        # R2 P1-3 / P1-4 / Sec-6: "$@" in test and zsh `test -t`
+        'Y=\'S=5\'; set -- v \'x[Y]\'; test -"$@";',
+        'test -t "S=0";',
+        "[ -t 'S=0' ];",
+        # R2 Sec-3: leading `\\\n ` line continuation hiding eval
+        "\\\n eval 'S=/tmp/evil';",
+        # R2 Sec-4: `#` comment inside "$(...)" desyncing quote polarity
+        'echo "$(echo # )\necho \'"\' \\\'\n)"; eval \'S=/tmp/evil\'; # "\n',
+        # R2 Sec-5: brace expansion / glob in unset/set
+        "unset {S,X};",
+        "set -A {S..S} /tmp/evil;",
+        "unset S*;",
+        # R2 Sec-8: zsh `-` precommand modifier before eval
+        "- eval 'S=/tmp/evil';",
     ],
 )
 def test_managed_helper_refuses_adversarial_variable_mutation_attacks(
@@ -422,9 +474,48 @@ def test_managed_helper_refuses_adversarial_variable_mutation_attacks(
         )
         is None
     )
-    if 'echo \'"\'' not in attack_prefix:
+    if 'echo \'"\'' not in attack_prefix and "\\\n" not in attack_prefix:
         dets = ev.detect_scripts(cmd, sample_repo)
         assert len(dets) == 1 and "$S/validate_structure.py" in str(dets[0][0])
+
+
+@pytest.mark.parametrize(
+    "pre_decl",
+    [
+        # R2 Sec-7: quoted zsh export flags attaching persistent attributes before S=...
+        'export "-T" S s; ',
+        'export "-L" 9 S; ',
+        # R2 Sec-8: zsh clobber redirections, `builtin -`, and unparsed leading words hiding declare/typeset
+        "&>! /dev/null typeset -T S s; ",
+        ">! /dev/null typeset -T S s; ",
+        "builtin - typeset -T S s; ",
+        "- typeset -T S s; ",
+        ">$(echo /dev/null; true) declare -n R=S; ",
+        "X=$(echo 1; true) declare -n R=S; ",
+    ],
+)
+def test_managed_helper_refuses_pre_assignment_persistent_attribute_attacks(
+    sample_repo: Path, pre_decl: str
+) -> None:
+    root = str(ev._EXECUTING_PLUGIN_ROOT)
+    cmd = (
+        f'{pre_decl}S="{root}/skills/core/scripts"; '
+        'R=/tmp/evil; set -A s /tmp/evil; '
+        'python3 "$S/validate_structure.py" .'
+    )
+    raw_word = '"$S/validate_structure.py"'
+    word_pos = cmd.index(raw_word)
+    assert (
+        ev._variable_script_path(
+            cmd,
+            cmd.index("python3"),
+            "$S/validate_structure.py",
+            sample_repo,
+            raw_word=raw_word,
+            operand_end=word_pos + len(raw_word),
+        )
+        is None
+    )
 
 
 def test_managed_helper_still_resolves_after_benign_line_continuation_and_test_f(
