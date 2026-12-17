@@ -4511,14 +4511,15 @@ def _trusted_cmd_basename(cmd_raw: str, *, allow_venv: bool = False) -> str | No
     return None
 
 
-def _reader_words_use_trusted_bins(words: list[str]) -> bool:
+def _reader_words_use_trusted_bins(words: list[str], *, allow_venv: bool = True) -> bool:
     """True when the interpreter (and optional `env`/`uv`/`poetry`/`pixi`
-    wrapper) in ``words`` resolves only to bare, system, or `.venv/bin/` paths
-    with no dangerous env overrides (`PATH=...`, `PYTHONPATH=...`, etc.)."""
+    wrapper) in ``words`` resolves only to bare, system, or (when ``allow_venv``
+    is True) `.venv/bin/` paths with no dangerous env overrides (`PATH=...`,
+    `PYTHONPATH=...`, etc.)."""
     idx = 0
     if idx >= len(words):
         return False
-    first_base = _trusted_cmd_basename(words[idx], allow_venv=True)
+    first_base = _trusted_cmd_basename(words[idx], allow_venv=allow_venv)
     if first_base == "env":
         if _trusted_cmd_basename(words[idx], allow_venv=False) != "env":
             return False
@@ -4542,7 +4543,7 @@ def _reader_words_use_trusted_bins(words: list[str]) -> bool:
         idx += 2
     if idx >= len(words):
         return False
-    return _trusted_cmd_basename(words[idx], allow_venv=True) is not None
+    return _trusted_cmd_basename(words[idx], allow_venv=allow_venv) is not None
 
 
 def _final_opener_has_dangerous_env(final_raw: str, final_top: str) -> bool:
@@ -5018,7 +5019,7 @@ def _segment_is_safe_beside_dot_sh(
             if deq.startswith("-") and deq not in _READONLY_GIT_ZERO_ARG_FLAGS:
                 saw_unknown_flag = True
         return True
-    py_base = _trusted_cmd_basename(cmd_raw, allow_venv=True)
+    py_base = _trusted_cmd_basename(cmd_raw, allow_venv=allow_test_runners)
     if py_base is not None and _SCRIPT_READER_RX.fullmatch(py_base) is not None and py_base.startswith("python"):
         if allow_test_runners and len(args) >= 2 and args[0] == "-m" and args[1] == "pytest":
             return True
@@ -5989,7 +5990,7 @@ def _heredoc_is_strict_script_interpreter(
     if (
         words is None
         or _reader_kind(words) not in ("python", "r")
-        or not _reader_words_use_trusted_bins(words)
+        or not _reader_words_use_trusted_bins(words, allow_venv=not require_safe_leading)
     ):
         return False
     if _opener_has_file_output_redir(final.raw, final.top, tail_raw, tail_top):

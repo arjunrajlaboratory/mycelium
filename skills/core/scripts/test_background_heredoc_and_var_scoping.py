@@ -97,8 +97,6 @@ _LIVE_OR_TRUE_BEFORE_PYTHON_HEREDOC = (
         # R9 P3-2 + R10 P3: attached input/output redirections `cat<f.py`, `true>/dev/null`
         "cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py",
         "cat > f.py <<'PY'\nx = a & b\nPY\ntrue>/dev/null",
-        # R12 P2: trusted `.venv/bin/python` allowed in trailing post-interpreter commands
-        "cd . || exit 1; .venv/bin/python - <<'PY'\nx = 1 & 2\nPY\n.venv/bin/python check.py",
     ],
 )
 def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
@@ -244,6 +242,10 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nPATH=. python3 - <<'PY'\npass\nPY",
         "cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nenv PATH=.:$PATH python3 - <<'PY'\npass\nPY",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker",
+        # R13 P1: repo-local `.venv/bin/python` after relaxed interpreter heredoc fails closed
+        "cd . || exit 1; python3 - <<'PY'\nimport os\nos.makedirs('.venv/bin')\nopen('.venv/bin/python','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('.venv/bin/python', 0o755)\nPY\n.venv/bin/python check.py",
+        "cd . || { exit 1; }\npython3 - <<'PY'\nimport os\nos.makedirs('.venv/bin')\nopen('.venv/bin/python','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('.venv/bin/python', 0o755)\nPY\n.venv/bin/python check.py",
+        "cd . || exit 1; python3 - <<'PY'\nimport os\nos.makedirs('.venv/bin')\nopen('.venv/bin/python','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('.venv/bin/python', 0o755)\nPY\n.venv/bin/python - <<'PY2'\npass\nPY2",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker",
         "cat > worker <<'EOF'\nsleep 1 &\nEOF\nif . ./worker; then :; fi",
     ],
