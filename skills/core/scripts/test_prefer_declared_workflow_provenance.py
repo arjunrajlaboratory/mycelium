@@ -692,6 +692,7 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
         ("valid", "verified"),
         ("wrong_parent_md5", "unverified"),
         ("incomplete_members", "unverified"),
+        ("stale_member_md5", "unverified"),
     ):
         rd = _fresh(f"dir_member_{mode}")
         a_p, a_sha = _write_file(rd, "out/dir/a.csv", "a,1\n")
@@ -699,6 +700,9 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
         _write_file(rd, "scripts/build.py", "print('ok')\n")
         a_md5 = hashlib.md5(a_p.read_bytes()).hexdigest()
         b_md5 = hashlib.md5(b_p.read_bytes()).hexdigest()
+        if mode == "stale_member_md5":
+            # Overwrite disk bytes & update member sha256, keeping original member md5 + valid parent .dir!
+            a_p, a_sha = _write_file(rd, "out/dir/a.csv", "a,TAMPERED\n")
         full_dir_md5 = (
             hashlib.md5(
                 json.dumps(

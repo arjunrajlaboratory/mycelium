@@ -8097,15 +8097,37 @@ def _declared_output_dir_membership_valid(
     raw_step: dict[str, Any],
     canonical_path: str,
     repo_root: Path,
+    hash_cache: _FileHashCache,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
 ) -> bool:
     """Return True iff ``raw_step`` declares ``canonical_path`` directly as a
-    non-directory output OR via a DVC directory output whose exported `members`
-    list cryptographically matches its `.dir` MD5 digest."""
+    non-directory output (with matching live MD5 if `tool_hash.md5` is present)
+    OR via a DVC directory output whose exported `members` list cryptographically
+    matches its `.dir` MD5 digest AND whose matching member's `tool_hash.md5`
+    matches the live file on disk."""
     outputs = raw_step.get("outputs")
     if not isinstance(outputs, list):
         return False
     root_real = os.path.realpath(repo_root)
+    live_md5_checked = False
+    live_md5: str | None = None
+
+    def _matches_live_md5(entry: dict[str, Any], *, required: bool) -> bool:
+        nonlocal live_md5_checked, live_md5
+        th = entry.get("tool_hash")
+        expected_md5 = th.get("md5") if isinstance(th, dict) else None
+        if expected_md5 is None:
+            return not required
+        if not isinstance(expected_md5, str) or expected_md5.endswith(".dir"):
+            return False
+        if not live_md5_checked:
+            live_md5_checked = True
+            digest, _, err, _ = hash_cache.digest_with_identity_contained(
+                canonical_path, repo_root, algo="md5"
+            )
+            live_md5 = digest if err is None else None
+        return live_md5 is not None and live_md5 == expected_md5
+
     for out in outputs:
         if not isinstance(out, dict):
             continue
@@ -8115,7 +8137,8 @@ def _declared_output_dir_membership_valid(
         canon_p = _canonical_repo_rel(raw_p, root_real, dir_cache=dir_cache) or raw_p
         if out.get("hash_status") != "directory":
             if canon_p == canonical_path or raw_p == canonical_path:
-                return True
+                if _matches_live_md5(out, required=False):
+                    return True
             continue
         members = out.get("members")
         if not isinstance(members, list):
@@ -8131,7 +8154,8 @@ def _declared_output_dir_membership_valid(
                 continue
             m_canon = _canonical_repo_rel(m_raw, root_real, dir_cache=dir_cache) or m_raw
             if m_canon == canonical_path or m_raw == canonical_path:
-                return True
+                if _matches_live_md5(mem, required=True):
+                    return True
     return False
 
 
@@ -8197,7 +8221,7 @@ def _evaluate_standalone_declared_tool_verified(
                     "code": "declared_step_metadata_invalid",
                 })
             elif not _declared_output_dir_membership_valid(
-                raw_step, canonical_path, repo_root, dir_cache=dir_cache
+                raw_step, canonical_path, repo_root, hash_cache, dir_cache=dir_cache
             ):
                 unv_all.append({
                     "path": norm_table,
