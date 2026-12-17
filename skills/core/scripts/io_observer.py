@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -36,6 +37,7 @@ import marshal
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -615,10 +617,44 @@ JOURNAL_COMPACT_LINES = 4_000
 # Cap per-call fallback marker work under the shared journal lock so a flood
 # of stale markers cannot stall concurrent PreToolUse hooks past their 0.5s budget.
 MAX_TURN_END_MARKERS = 500
+# Bounds for OS process-liveness checks inside `journal_event` (Risk Family G).
+MAX_LIVENESS_PROBES = 16
+MAX_EXPIRE_PER_CALL = 16
+MAX_PID = (1 << 31) - 1
+LIVENESS_BUDGET_SECONDS = 0.25
+PS_PROBE_TIMEOUT_SECONDS = 0.2
+MAX_ANCESTOR_WALK = 12
+# Only strictly in-process edit tools may use host-PID liveness (`owner-dead`).
+# `apply_patch` is excluded because Codex can delegate sandboxed file writes to
+# a separate helper subprocess that may outlive the host process.
+_IN_PROCESS_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+
+_HOST_PROCESS_NAMES: dict[str, frozenset[str]] = {
+    "claude": frozenset({"claude"}),
+    "codex": frozenset({"codex"}),
+    "antigravity-ide": frozenset({"antigravity", "agy"}),
+    "antigravity-app": frozenset({"antigravity", "agy"}),
+    "antigravity-cli": frozenset({"antigravity", "agy"}),
+}
+_PS_HMS_RX = re.compile(r"\d{2}:\d{2}:\d{2}")
+_PS_YEAR_RX = re.compile(r"\d{4}")
+_PS_UTC_TOKEN_RX = re.compile(
+    r"^ps-utc:[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$"
+)
+_LINUX_TOKEN_RX = re.compile(r"^linux:[A-Za-z0-9-]{8,128}:\d+$")
+_BOOT_ID_RX = re.compile(r"^[A-Za-z0-9-]{8,128}$")
+_PID_NS_RX = re.compile(r"^pid:\[\d+\]$")
+_DOMAIN_RX = re.compile(
+    r"^(?:linux:[A-Za-z0-9-]{8,128}:pid:\[\d+\]|darwin:[A-Za-z0-9-]{8,128})$"
+)
+_LINUX_BOOT_ID: str | None = None
+_LINUX_BOOT_ID_LOADED = False
+_PROCESS_DOMAIN_CACHE: str | None = None
+_PROCESS_DOMAIN_LOADED = False
 
 
 # Expiry reasons that prove the call has actually finished (not an age timeout).
-CONFIRMED_EXPIRE_REASONS = frozenset({"turn-ended", "host-completed"})
+CONFIRMED_EXPIRE_REASONS = frozenset({"turn-ended", "host-completed", "owner-dead"})
 
 
 class Interval(NamedTuple):
@@ -637,7 +673,8 @@ class Interval(NamedTuple):
     observe: bool = False
     # Why an expired interval closed: "turn-ended" (the host's turn is over,
     # so no foreground call is still running), "host-completed" (the host's
-    # rollout transcript showed the command exited without a Post), or "age"
+    # rollout transcript showed the command exited without a Post),
+    # "owner-dead" (an in-process edit call's host PID exited), or "age"
     # (only a bound); for a background job, "task-finished" when the host
     # showed it ended.
     end_reason: str | None = None
@@ -649,6 +686,360 @@ class Interval(NamedTuple):
     # True when PreToolUse affirmatively parsed a non-empty command string
     # (so `detached=False` reflects an actual check, not a missing command).
     command_checked: bool = False
+    # Optional OS owner-process identity recorded ONLY for in-process edit tools
+    # (never Bash, whose child processes can outlive a killed parent).
+    owner_pid: int | None = None
+    owner_start: str | None = None
+    owner_domain: str | None = None
+    # Host turn id recorded at PreToolUse (used by Codex prior-turn reconciliation).
+    turn_id: str | None = None
+
+
+def _valid_owner_pid(value: Any) -> int | None:
+    return value if type(value) is int and 1 < value <= MAX_PID else None
+
+
+def _parse_owner_start_canonical(value: Any) -> tuple[str, Any] | None:
+    """Validate an owner start token and return a canonical comparable key:
+    - `("ps-utc", (Y, M, D, h, m, s))` with strict calendar & weekday validation
+    - `("linux", (boot_id, start_ticks))`
+    Returns None on any malformed, calendar-invalid, or weekday-inconsistent token."""
+    if not isinstance(value, str) or not value or "\0" in value:
+        return None
+    if _PS_UTC_TOKEN_RX.fullmatch(value):
+        body = value[len("ps-utc:"):]
+        try:
+            tm = time.strptime(body, "%a %b %d %H:%M:%S %Y")
+            expected_dow = datetime.date(tm.tm_year, tm.tm_mon, tm.tm_mday).strftime("%a")
+        except ValueError:
+            return None
+        if body.split(None, 1)[0] != expected_dow:
+            return None
+        return (
+            "ps-utc",
+            (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec),
+        )
+    if _LINUX_TOKEN_RX.fullmatch(value):
+        _, boot_id, ticks_s = value.split(":", 2)
+        return ("linux", (boot_id, int(ticks_s)))
+    return None
+
+
+def _valid_owner_start(value: Any) -> str | None:
+    return value if _parse_owner_start_canonical(value) is not None else None
+
+
+def _valid_owner_domain(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or "\0" in value:
+        return None
+    return value if _DOMAIN_RX.fullmatch(value) else None
+
+
+def _owner_start_differs(
+    recorded: str, current: str, *, domain: str | None = None
+) -> bool:
+    """Return True ONLY when ``recorded`` and ``current`` are valid, comparable
+    tokens in the same boot/domain scheme representing strictly DIFFERENT start
+    instants (so `Dec 1` and `Dec 01` compare equal, and incompatible schemes
+    or mismatched Linux boot_ids fail closed to False)."""
+    rec_c = _parse_owner_start_canonical(recorded)
+    cur_c = _parse_owner_start_canonical(current)
+    if rec_c is None or cur_c is None or rec_c[0] != cur_c[0]:
+        return False
+    scheme = rec_c[0]
+    if scheme == "ps-utc":
+        if domain is not None and not domain.startswith("darwin:"):
+            return False
+        return rec_c[1] != cur_c[1]
+    if scheme == "linux":
+        rec_boot, rec_ticks = rec_c[1]
+        cur_boot, cur_ticks = cur_c[1]
+        if rec_boot != cur_boot:
+            return False
+        if domain is not None and not domain.startswith(f"linux:{rec_boot}:"):
+            return False
+        return rec_ticks != cur_ticks
+    return False
+
+
+def _read_linux_boot_id() -> str | None:
+    global _LINUX_BOOT_ID, _LINUX_BOOT_ID_LOADED
+    if not _LINUX_BOOT_ID_LOADED:
+        _LINUX_BOOT_ID_LOADED = True
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+                value = handle.read().strip()
+            _LINUX_BOOT_ID = value if _BOOT_ID_RX.fullmatch(value) else None
+        except OSError:
+            _LINUX_BOOT_ID = None
+    return _LINUX_BOOT_ID
+
+
+def _process_domain() -> str | None:
+    """Return an identifier for the current OS PID namespace / boot session,
+    or None if it cannot be established. Liveness probes run ONLY when the
+    recorded domain equals the local domain (prevents cross-container and
+    cross-machine false `ESRCH` verdicts)."""
+    global _PROCESS_DOMAIN_CACHE, _PROCESS_DOMAIN_LOADED
+    if not _PROCESS_DOMAIN_LOADED:
+        _PROCESS_DOMAIN_LOADED = True
+        if sys.platform.startswith("linux"):
+            boot_id = _read_linux_boot_id()
+            try:
+                pid_ns = os.readlink("/proc/self/ns/pid")
+            except OSError:
+                pid_ns = ""
+            if boot_id and _PID_NS_RX.fullmatch(pid_ns):
+                _PROCESS_DOMAIN_CACHE = f"linux:{boot_id}:{pid_ns}"
+            else:
+                _PROCESS_DOMAIN_CACHE = None
+        elif sys.platform == "darwin":
+            try:
+                proc = subprocess.run(
+                    ["sysctl", "-n", "kern.bootsessionuuid"],
+                    capture_output=True,
+                    text=True,
+                    timeout=PS_PROBE_TIMEOUT_SECONDS,
+                    check=False,
+                )
+                boot_uuid = proc.stdout.strip() if proc.returncode == 0 else ""
+            except (OSError, subprocess.SubprocessError, ValueError):
+                boot_uuid = ""
+            _PROCESS_DOMAIN_CACHE = (
+                f"darwin:{boot_uuid}" if _BOOT_ID_RX.fullmatch(boot_uuid) else None
+            )
+        else:
+            _PROCESS_DOMAIN_CACHE = None
+    return _PROCESS_DOMAIN_CACHE
+
+
+def _parse_proc_stat(
+    text: str, *, expected_pid: int, boot_id: str | None = None
+) -> tuple[int, str, str, str] | None:
+    """Parse Linux `/proc/<pid>/stat` into `(ppid, state, comm, start_token)`.
+    Requires a valid `boot_id` so token formats never mix across callers."""
+    if _valid_owner_pid(expected_pid) is None and expected_pid != 1:
+        return None
+    if not isinstance(boot_id, str) or not _BOOT_ID_RX.fullmatch(boot_id):
+        return None
+    lparen = text.find("(")
+    rparen = text.rfind(")")
+    if lparen <= 0 or rparen <= lparen:
+        return None
+    pid_str = text[:lparen].strip()
+    if not pid_str.isdigit() or int(pid_str) != expected_pid:
+        return None
+    comm = text[lparen + 1 : rparen]
+    rest = text[rparen + 1 :].split()
+    if len(rest) < 20:
+        return None
+    state = rest[0]
+    ppid_str = rest[1]
+    start_ticks = rest[19]
+    if not state or not ppid_str.isdigit() or not start_ticks.isdigit():
+        return None
+    token = f"linux:{boot_id}:{start_ticks}"
+    if _valid_owner_start(token) is None:
+        return None
+    return int(ppid_str), state, comm, token
+
+
+def _parse_ps_info_line(
+    line: str, *, expected_pid: int
+) -> tuple[int, str, str, str] | None:
+    """Parse one `ps -o pid=,ppid=,state=,lstart=,comm=` line under `LC_ALL=C TZ=UTC`."""
+    if _valid_owner_pid(expected_pid) is None and expected_pid != 1:
+        return None
+    text = line.strip()
+    if not text:
+        return None
+    parts = text.split(None, 8)
+    if len(parts) < 9:
+        return None
+    pid_str, ppid_str, state = parts[0], parts[1], parts[2]
+    if not pid_str.isdigit() or int(pid_str) != expected_pid or not ppid_str.isdigit():
+        return None
+    lstart_tokens = parts[3:8]
+    if not _PS_HMS_RX.fullmatch(lstart_tokens[3]) or not _PS_YEAR_RX.fullmatch(lstart_tokens[4]):
+        return None
+    comm = parts[8].strip()
+    if not comm:
+        return None
+    token = f"ps-utc:{' '.join(lstart_tokens)}"
+    if _valid_owner_start(token) is None:
+        return None
+    return int(ppid_str), state, comm, token
+
+
+def _process_info(
+    pid: int, *, timeout: float = PS_PROBE_TIMEOUT_SECONDS
+) -> tuple[int, str, str, str] | None:
+    """Return `(ppid, state, comm, start_token)` for ``pid``, or None on any error."""
+    if _valid_owner_pid(pid) is None and pid != 1:
+        return None
+    if sys.platform.startswith("linux"):
+        boot_id = _read_linux_boot_id()
+        if boot_id is None:
+            return None
+        try:
+            fd = os.open(f"/proc/{pid}/stat", os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                raw = os.read(fd, 8192)
+            finally:
+                os.close(fd)
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        return _parse_proc_stat(text, expected_pid=pid, boot_id=boot_id)
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "pid=,ppid=,state=,lstart=,comm=", "-p", str(pid)],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            capture_output=True,
+            text=True,
+            timeout=max(0.05, timeout),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    for line in proc.stdout.splitlines():
+        parsed = _parse_ps_info_line(line, expected_pid=pid)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _is_known_host_process(host: str, comm: str) -> bool:
+    names = _HOST_PROCESS_NAMES.get(host)
+    if names is None:
+        return False
+    base = os.path.basename(comm.strip()).lower()
+    return base in names
+
+
+def _detect_host_owner(
+    *, host: str, start_pid: int | None = None, deadline: float | None = None
+) -> tuple[int, str, str] | None:
+    """Walk ancestor processes from ``start_pid`` (default `os.getppid()`) to find
+    the enclosing persistent host process for ``host``, accepting only exact
+    known host binary names (never wildcards like `codex-helper` or generic
+    `node`/`bun`/`deno`/Electron helpers).
+
+    Fails closed (returns None) whenever no unambiguous host ancestor is found
+    or OS process inspection / PID-namespace domain identity is unavailable.
+    """
+    if host not in _HOST_PROCESS_NAMES:
+        return None
+    domain = _process_domain()
+    if domain is None:
+        return None
+    pid = os.getppid() if start_pid is None else start_pid
+    if _valid_owner_pid(pid) is None:
+        return None
+    end = (time.monotonic() + LIVENESS_BUDGET_SECONDS) if deadline is None else deadline
+    seen: set[int] = set()
+    for _ in range(MAX_ANCESTOR_WALK):
+        if _valid_owner_pid(pid) is None or pid in seen or time.monotonic() >= end:
+            return None
+        seen.add(pid)
+        rem = max(0.05, min(PS_PROBE_TIMEOUT_SECONDS, end - time.monotonic()))
+        info = _process_info(pid, timeout=rem)
+        if info is None:
+            return None
+        ppid, state, comm, start_token = info
+        if (
+            not state.startswith("Z")
+            and _valid_owner_start(start_token) is not None
+            and _is_known_host_process(host, comm)
+        ):
+            return pid, start_token, domain
+        if _valid_owner_pid(ppid) is None or ppid == pid:
+            return None
+        pid = ppid
+    return None
+
+
+def _owner_process_dead(
+    pid: int,
+    recorded_start: str,
+    recorded_domain: str,
+    *,
+    timeout: float = PS_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Return True ONLY when positive OS evidence in the SAME PID namespace and
+    boot session proves `(pid, recorded_start)` has exited (ESRCH, zombie state,
+    or PID reuse with a comparable, differing start token). Always fails closed
+    (False) across domains, on EPERM, on missing OS info, on uncomparable token
+    schemes, or on malformed arguments."""
+    if (
+        _valid_owner_pid(pid) is None
+        or _valid_owner_start(recorded_start) is None
+        or _valid_owner_domain(recorded_domain) is None
+    ):
+        return False
+    local_domain = _process_domain()
+    if local_domain is None or local_domain != recorded_domain:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        # Process exists under another uid/sandbox: still verify start token if readable.
+        pass
+    except (OverflowError, ValueError, OSError):
+        return False
+    info = _process_info(pid, timeout=timeout)
+    if info is None:
+        # Re-check once in case the process exited between os.kill and _process_info.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (OverflowError, ValueError, OSError):
+            return False
+        return False
+    _, state, _, current_start = info
+    if state.startswith("Z"):
+        return True
+    return _owner_start_differs(recorded_start, current_start, domain=recorded_domain)
+
+
+def _resolve_owner(
+    *,
+    host: str,
+    tool: str,
+    background: bool,
+    detached: bool,
+    owner_pid: int | None = None,
+    owner_start: str | None = None,
+    owner_domain: str | None = None,
+) -> tuple[int | None, str | None, str | None]:
+    """Resolve `(owner_pid, owner_start, owner_domain)` for strictly in-process
+    edit tools only (`_IN_PROCESS_EDIT_TOOLS`). Never attaches owner liveness
+    metadata to Bash, `apply_patch`, background, or detached calls."""
+    if tool not in _IN_PROCESS_EDIT_TOOLS or background or detached:
+        return None, None, None
+    if owner_pid is not None:
+        valid_pid = _valid_owner_pid(owner_pid)
+        if valid_pid is None:
+            return None, None, None
+        domain = _valid_owner_domain(owner_domain) if owner_domain is not None else _process_domain()
+        if domain is None:
+            return None, None, None
+        if owner_start is not None:
+            valid_start = _valid_owner_start(owner_start)
+            return (valid_pid, valid_start, domain) if valid_start is not None else (None, None, None)
+        info = _process_info(valid_pid)
+        if info is not None and not info[1].startswith("Z") and _valid_owner_start(info[3]) is not None:
+            return valid_pid, info[3], domain
+        return None, None, None
+    detected = _detect_host_owner(host=host)
+    if detected is not None:
+        return detected
+    return None, None, None
 
 
 def _journal_records(path: Path) -> list[dict[str, Any]]:
@@ -683,6 +1074,19 @@ def _intervals(records: list[dict[str, Any]]) -> dict[str, Interval]:
                 continue
             key = open_keys[0]
         if event == "pre":
+            owner_pid = _valid_owner_pid(record.get("owner_pid"))
+            owner_start = _valid_owner_start(record.get("owner_start"))
+            owner_domain = _valid_owner_domain(record.get("owner_domain"))
+            if owner_pid is None or owner_start is None or owner_domain is None:
+                owner_pid = None
+                owner_start = None
+                owner_domain = None
+            raw_turn = record.get("turn_id")
+            turn_id = (
+                raw_turn
+                if isinstance(raw_turn, str) and raw_turn and "\0" not in raw_turn
+                else None
+            )
             calls[key] = Interval(
                 call,
                 str(record.get("host") or ""),
@@ -696,6 +1100,10 @@ def _intervals(records: list[dict[str, Any]]) -> dict[str, Interval]:
                 record.get("agent") if isinstance(record.get("agent"), str) else None,
                 detached=record.get("detached") is True,
                 command_checked=record.get("command_checked") is True,
+                owner_pid=owner_pid,
+                owner_start=owner_start,
+                owner_domain=owner_domain,
+                turn_id=turn_id,
             )
         elif event == "launch" and key in calls:
             # A background call's own Post: the job may still be running,
@@ -797,6 +1205,11 @@ def journal_event(
     detached: bool = False,
     command_checked: bool = False,
     once: bool = False,
+    owner_pid: int | None = None,
+    owner_start: str | None = None,
+    owner_domain: str | None = None,
+    turn_id: str | None = None,
+    current_owner: tuple[int, str, str] | None = None,
 ) -> tuple[int, dict[str, Interval], list[Interval]]:
     """Append one event under the journal lock.
 
@@ -819,7 +1232,7 @@ def journal_event(
     _check_dir(state_dir / "io", path.parent)
     now_ns = time.time_ns() if now_ns is None else now_ns
     with _locked(path):
-        records = _journal_records(path)
+        records, needs_newline = _read_journal_strict(path)
         existing = len(records)
         seq = max((r["seq"] for r in records), default=0) + 1
         jid = next((r["jid"] for r in reversed(records) if isinstance(r.get("jid"), str)), None)
@@ -831,6 +1244,7 @@ def journal_event(
             meta["journal_id"] = jid
         intervals = _intervals(records)
         expired: list[Interval] = []
+        has_age_expired = False
         own_key = interval_key(host, session, call)
         if once and event == "post":
             own = intervals.get(own_key)
@@ -846,6 +1260,7 @@ def journal_event(
             ):
                 meta["was_confirmed_expired"] = True
                 meta["confirmed_end_reason"] = own.end_reason
+        liveness_candidates: list[tuple[str, Interval]] = []
         for key, interval in intervals.items():
             if interval.post_seq is not None or key == own_key:
                 continue
@@ -853,8 +1268,75 @@ def journal_event(
                 records.append({"seq": seq, "ev": "expire", "call": interval.call,
                                 "host": interval.host, "session": interval.session,
                                 "wall_ns": now_ns, "jid": jid})
-                expired.append(interval)
+                expired.append(interval._replace(post_seq=seq, expired=True, end_reason="age"))
+                has_age_expired = True
                 seq += 1
+                continue
+            if (
+                interval.tool in _IN_PROCESS_EDIT_TOOLS
+                and not interval.background
+                and not interval.detached
+                and interval.owner_pid is not None
+                and interval.owner_start is not None
+                and interval.owner_domain is not None
+            ):
+                liveness_candidates.append((key, interval))
+        if liveness_candidates:
+            liveness_candidates.sort(key=lambda item: item[0])
+            offset = (now_ns // 1_000_000 + seq) % len(liveness_candidates)
+            liveness_candidates = liveness_candidates[offset:] + liveness_candidates[:offset]
+            probe_cache: dict[tuple[int, str, str], bool] = {}
+            probes_used = 0
+            owner_dead_count = 0
+            probe_deadline = time.monotonic() + LIVENESS_BUDGET_SECONDS
+            local_domain = _process_domain()
+            for _, interval in liveness_candidates:
+                if owner_dead_count >= MAX_EXPIRE_PER_CALL:
+                    break
+                assert (
+                    interval.owner_pid is not None
+                    and interval.owner_start is not None
+                    and interval.owner_domain is not None
+                )
+                if local_domain is None or interval.owner_domain != local_domain:
+                    continue
+                owner_key = (interval.owner_pid, interval.owner_start, interval.owner_domain)
+                if owner_key in probe_cache:
+                    dead = probe_cache[owner_key]
+                elif (
+                    current_owner is not None
+                    and interval.owner_pid == current_owner[0]
+                    and interval.owner_domain == current_owner[2]
+                ):
+                    dead = _owner_start_differs(
+                        interval.owner_start,
+                        current_owner[1],
+                        domain=interval.owner_domain,
+                    )
+                    probe_cache[owner_key] = dead
+                elif probes_used < MAX_LIVENESS_PROBES and time.monotonic() < probe_deadline:
+                    rem = max(0.05, min(PS_PROBE_TIMEOUT_SECONDS, probe_deadline - time.monotonic()))
+                    dead = _owner_process_dead(
+                        interval.owner_pid,
+                        interval.owner_start,
+                        interval.owner_domain,
+                        timeout=rem,
+                    )
+                    probes_used += 1
+                    probe_cache[owner_key] = dead
+                else:
+                    continue
+                if dead:
+                    records.append({
+                        "seq": seq, "ev": "expire", "call": interval.call,
+                        "host": interval.host, "session": interval.session,
+                        "wall_ns": now_ns, "reason": "owner-dead", "jid": jid,
+                    })
+                    expired.append(
+                        interval._replace(post_seq=seq, expired=True, end_reason="owner-dead")
+                    )
+                    owner_dead_count += 1
+                    seq += 1
         if event in ("post", "launch") and own_key not in intervals:
             # This call's Pre never reached the journal (its append timed
             # out). Record it as having started before everything still in
@@ -865,6 +1347,21 @@ def journal_event(
                             "background": background, "wall_ns": now_ns,
                             "start_unknown": True, "jid": jid})
             seq += 1
+        record_owner = (
+            event == "pre"
+            and tool in _IN_PROCESS_EDIT_TOOLS
+            and not background
+            and not detached
+            and _valid_owner_pid(owner_pid) is not None
+            and _valid_owner_start(owner_start) is not None
+            and _valid_owner_domain(owner_domain) is not None
+        )
+        record_turn = (
+            event == "pre"
+            and isinstance(turn_id, str)
+            and bool(turn_id)
+            and "\0" not in turn_id
+        )
         records.append(
             {
                 "seq": seq,
@@ -881,13 +1378,27 @@ def journal_event(
                 **({"task": task} if task else {}),
                 **({"detached": True} if detached else {}),
                 **({"command_checked": True} if command_checked else {}),
+                **(
+                    {
+                        "owner_pid": owner_pid,
+                        "owner_start": owner_start,
+                        "owner_domain": owner_domain,
+                    }
+                    if record_owner
+                    else {}
+                ),
+                **({"turn_id": turn_id} if record_turn else {}),
             }
         )
         intervals = _intervals(records)
-        if expired or len(records) > JOURNAL_COMPACT_LINES:
-            # Keep every open interval and every closed one that ends after
-            # the earliest open start: only those can still overlap a call
-            # whose observation is not yet written.
+        # Before compaction or releasing the journal lock, persist durable
+        # `.unresolved` stand-ins (so late Edit Posts after compaction cannot
+        # claim replacement bytes) and pending retry records for any newly
+        # `owner-dead` expired intervals (and any previously `owner-dead`
+        # interval being compacted away whose open marker still exists).
+        io_root = state_dir / "io"
+        compacting = has_age_expired or len(records) > JOURNAL_COMPACT_LINES
+        if compacting:
             open_starts = [i.pre_seq for i in intervals.values() if i.post_seq is None]
             horizon = min(open_starts, default=seq)
             keep = {
@@ -895,6 +1406,31 @@ def journal_event(
                 for i in intervals.values()
                 if i.post_seq is None or i.post_seq >= horizon
             }
+            for iv in intervals.values():
+                if (
+                    iv.expired
+                    and iv.end_reason == "owner-dead"
+                    and isinstance(iv.post_seq, int)
+                    and iv.call not in keep
+                ):
+                    marker = _open_marker_path(state_dir, iv.host, iv.session, iv.call)
+                    if (
+                        _io_dir_chain_safe(io_root, marker.parent)
+                        and os.path.lexists(marker)
+                        and not _pending_owner_dead_path(
+                            state_dir, iv.host, iv.session, iv.call
+                        ).exists()
+                    ):
+                        with contextlib.suppress(OSError):
+                            _persist_owner_dead_durable_state(state_dir, jid, iv)
+        for iv in expired:
+            if iv.end_reason == "owner-dead" and isinstance(iv.post_seq, int):
+                with contextlib.suppress(OSError):
+                    _persist_owner_dead_durable_state(state_dir, jid, iv)
+        if compacting:
+            # Keep every open interval and every closed one that ends after
+            # the earliest open start: only those can still overlap a call
+            # whose observation is not yet written.
             kept = [r for r in records if str(r.get("call")) in keep]
             # Where compaction cut: an interval that started before this may
             # be gone, so the index proves nothing it cannot see past it.
@@ -907,8 +1443,11 @@ def journal_event(
                 kept.append(records[-1])
             _rewrite(path, kept)
         else:
-            # Nothing expired: append only the lines this call added.
-            line = "".join(json.dumps(r, sort_keys=True) + "\n" for r in records[existing:])
+            # Nothing age-expired: append only the lines this call added,
+            # preserving newline separation after any torn trailing line.
+            line = ("\n" if needs_newline else "") + "".join(
+                json.dumps(r, sort_keys=True) + "\n" for r in records[existing:]
+            )
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
                          | os.O_NONBLOCK, 0o644)
             try:
@@ -917,50 +1456,401 @@ def journal_event(
                 _write_all(fd, line.encode("utf-8"))
             finally:
                 os.close(fd)
-    _publish_expired(state_dir, jid, expired)
+    pub_deadline = time.monotonic() + min(LOCK_WAIT_SECONDS, LIVENESS_BUDGET_SECONDS)
+    _publish_expired(state_dir, jid, expired, deadline=pub_deadline)
+    _retry_pending_owner_dead(state_dir, deadline=pub_deadline)
     return seq, intervals, expired
 
 
-def _publish_expired(state_dir: Path, jid: str, expired: list[Interval]) -> None:
-    """A foreground call the journal closed by age, with no Post: what it
-    changed is unknown, and the age bound is no evidence that it stopped.
-    The gap is published to the call's store, since compaction drops the
-    interval from the journal right away. Best effort, like every append."""
+def _has_pending_owner_dead(state_dir: Path, host: str, session: str, call: str) -> bool:
+    """True when an unpublished `owner-dead` pending record exists for this call."""
+    pending_file = _pending_owner_dead_path(state_dir, host, session, call)
+    if not _io_dir_chain_safe(state_dir / "io", pending_file.parent):
+        return False
+    with contextlib.suppress(OSError):
+        return stat.S_ISREG(os.lstat(pending_file).st_mode)
+    return False
+
+
+def _pending_owner_dead_dir(state_dir: Path) -> Path:
+    return state_dir / "io" / "pending-owner-dead"
+
+
+def _pending_owner_dead_path(state_dir: Path, host: str, session: str, call: str) -> Path:
+    digest = hashlib.sha256(f"{host}\x00{session}\x00{call}".encode("utf-8")).hexdigest()[:32]
+    return _pending_owner_dead_dir(state_dir) / f"{digest}.json"
+
+
+def _write_pending_owner_dead(
+    state_dir: Path, *, host: str, session: str, call: str, record: dict[str, Any]
+) -> None:
     io_root = state_dir / "io"
-    for interval in expired:
-        # Clear the open marker now that the interval has expired and
-        # compaction is dropping it from the journal, so it cannot resurface
-        # as an unjournaled open call on the next observation.
-        marker = _open_marker_path(state_dir, interval.host, interval.session, interval.call)
-        if _io_dir_chain_safe(io_root, marker.parent):
-            with contextlib.suppress(OSError):
-                if stat.S_ISREG(os.lstat(marker).st_mode):
-                    os.unlink(marker)
-        # A background job too: if its launch observation was lost, this is
-        # the only durable trace once compaction drops the interval. Where
-        # the launch observation exists, the index prefers it (it has a
-        # change list), and either way the job's gap stays open-ended.
-        snap = snapshot_path(state_dir, interval.host, interval.session, interval.call)
-        record = {
-            "kind": "observation",
-            "version": OBSERVATION_VERSION,
-            "observation_id": f"{interval.host}:{interval.call}",
-            "host": interval.host,
-            "host_session_id": interval.session,
-            "tool": interval.tool,
-            "status": "unavailable",
-            "reason": "call-expired",
-            "detail": "the call had no Post within the journal's age bound",
-            "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "changes": None,
-            "journal": {"id": jid, "pre_seq": interval.pre_seq, "post_seq": None,
-                        "expired": True, "end_reason": "age"},
-            "repo_root": _snapshot_root(snap) if snap.exists() and not snap.is_symlink()
-            else None,
-        }
+    target = _pending_owner_dead_path(state_dir, host, session, call)
+    _check_dir(io_root, target.parent)
+    fd, temp = tempfile.mkstemp(prefix=".pending.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"host": host, "session": session, "call": call, "record": record}, handle)
+        os.replace(temp, target)
+    except BaseException:
         with contextlib.suppress(OSError):
-            append_line(observations_path(state_dir, interval.host, interval.session),
-                        record, io_root=io_root)
+            os.unlink(temp)
+        raise
+
+
+def _append_observations_batch_once(
+    obs_path: Path, records: list[dict[str, Any]], *, io_root: Path
+) -> None:
+    """Append multiple observations to ``obs_path`` under one lock, skipping any
+    ``observation_id`` already recorded and fixing any torn trailing newline."""
+    if not records:
+        return
+    _check_dir(io_root, obs_path.parent)
+    normalized = [
+        _allowlisted(rec)
+        if rec.get("kind") == "observation" and isinstance(rec.get("bash_cmd"), str)
+        else rec
+        for rec in records
+    ]
+    with _locked(obs_path):
+        existing_ids: set[str] = set()
+        needs_newline = False
+        try:
+            rfd = os.open(obs_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            rfd = -1
+        if rfd >= 0:
+            try:
+                if not stat.S_ISREG(os.fstat(rfd).st_mode):
+                    raise OSError("observation store is not a regular file")
+                with os.fdopen(rfd, "rb") as handle:
+                    rfd = -1
+                    raw = handle.read()
+            finally:
+                if rfd >= 0:
+                    os.close(rfd)
+            needs_newline = bool(raw) and not raw.endswith(b"\n")
+            for existing_line in raw.splitlines():
+                try:
+                    value = json.loads(existing_line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(value, dict)
+                    and value.get("kind") == "observation"
+                    and isinstance(value.get("observation_id"), str)
+                ):
+                    existing_ids.add(value["observation_id"])
+        lines: list[str] = []
+        for rec in normalized:
+            obs_id = rec.get("observation_id")
+            if isinstance(obs_id, str):
+                if obs_id in existing_ids:
+                    continue
+                existing_ids.add(obs_id)
+            lines.append(json.dumps(rec, sort_keys=True) + "\n")
+        if not lines:
+            if needs_newline:
+                wfd = os.open(
+                    obs_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+                try:
+                    if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                        raise OSError("observation store is not a regular file")
+                    _write_all(wfd, b"\n")
+                finally:
+                    os.close(wfd)
+            return
+        wfd = os.open(
+            obs_path,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o644,
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                raise OSError("observation store is not a regular file")
+            payload = ("\n" if needs_newline else "") + "".join(lines)
+            _write_all(wfd, payload.encode("utf-8"))
+        finally:
+            os.close(wfd)
+
+
+def _unlink_open_marker_safe(state_dir: Path, host: str, session: str, call: str) -> None:
+    io_root = state_dir / "io"
+    marker = _open_marker_path(state_dir, host, session, call)
+    if _io_dir_chain_safe(io_root, marker.parent):
+        with contextlib.suppress(OSError):
+            if stat.S_ISREG(os.lstat(marker).st_mode):
+                os.unlink(marker)
+
+
+def _owner_dead_observation(
+    jid: str, interval: Interval, *, repo_root: str | None = None
+) -> dict[str, Any]:
+    return {
+        "kind": "observation",
+        "version": OBSERVATION_VERSION,
+        "observation_id": f"{interval.host}:{interval.call}",
+        "host": interval.host,
+        "host_session_id": interval.session,
+        **({"agent_id": interval.agent} if interval.agent is not None else {}),
+        "tool": interval.tool,
+        "status": "unavailable",
+        "reason": "call-unresolved",
+        "detail": "the host process owning this call exited without a Post",
+        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "changes": None,
+        "journal": {
+            "id": jid,
+            "pre_seq": interval.pre_seq,
+            "post_seq": interval.post_seq,
+            "expired": True,
+            "end_reason": "owner-dead",
+        },
+        "repo_root": repo_root,
+    }
+
+
+def _persist_owner_dead_durable_state(
+    state_dir: Path, jid: str, interval: Interval
+) -> dict[str, Any]:
+    """Write the `.unresolved` stand-in (even for Edit calls with no `.snap`)
+    and durable pending-retry record before journal lock release / compaction."""
+    io_root = state_dir / "io"
+    snap = snapshot_path(state_dir, interval.host, interval.session, interval.call)
+    snap_root: str | None = None
+    if _io_dir_chain_safe(io_root, snap.parent) and snap.exists() and not snap.is_symlink():
+        snap_root = _snapshot_root(snap)
+    record = _owner_dead_observation(jid, interval, repo_root=snap_root)
+    with contextlib.suppress(OSError):
+        _check_dir(io_root, snap.parent)
+        _write_unresolved_stand_in(
+            snap,
+            {
+                "call": interval.call,
+                "reason": "owner-dead",
+                "journal": record["journal"],
+                "repo_root": snap_root,
+                "published": False,
+            },
+        )
+    _write_pending_owner_dead(
+        state_dir,
+        host=interval.host,
+        session=interval.session,
+        call=interval.call,
+        record=record,
+    )
+    return record
+
+
+def _retry_pending_owner_dead(state_dir: Path, *, deadline: float | None = None) -> int:
+    """Retry durable publication of any `owner-dead` gap observations whose
+    initial observation-lock append failed. Instant no-op when no pending dir
+    exists. Filters out temp files before capping and rotates sessions with a
+    per-session lock budget so one locked session never starves others."""
+    pending_dir = _pending_owner_dead_dir(state_dir)
+    io_root = state_dir / "io"
+    if not os.path.lexists(pending_dir) or not _io_dir_chain_safe(io_root, pending_dir):
+        return 0
+    end = (
+        time.monotonic() + min(LOCK_WAIT_SECONDS, LIVENESS_BUDGET_SECONDS)
+        if deadline is None
+        else deadline
+    )
+    grouped: dict[tuple[str, str], list[tuple[Path, str, dict[str, Any]]]] = {}
+    try:
+        raw_entries = sorted(os.scandir(pending_dir), key=lambda e: e.name)
+    except OSError:
+        return 0
+    valid_entries = [
+        entry
+        for entry in raw_entries
+        if (
+            not entry.name.startswith(".")
+            and entry.name.endswith(".json")
+            and entry.is_file(follow_symlinks=False)
+        )
+    ]
+    if valid_entries:
+        entry_offset = (time.time_ns() // 1_000_000) % len(valid_entries)
+        valid_entries = (
+            valid_entries[entry_offset:] + valid_entries[:entry_offset]
+        )[:MAX_EXPIRE_PER_CALL]
+    for entry in valid_entries:
+        p = Path(entry.path)
+        data = _read_unresolved_stand_in(p)
+        if (
+            data is None
+            or not isinstance(data.get("host"), str)
+            or not isinstance(data.get("session"), str)
+            or not isinstance(data.get("call"), str)
+            or not isinstance(data.get("record"), dict)
+            or data["record"].get("kind") != "observation"
+        ):
+            continue
+        grouped.setdefault((data["host"], data["session"]), []).append(
+            (p, data["call"], data["record"])
+        )
+    if not grouped:
+        return 0
+    session_keys = sorted(grouped)
+    offset = (time.time_ns() // 1_000_000) % len(session_keys)
+    session_keys = session_keys[offset:] + session_keys[:offset]
+    published = 0
+    for idx, (host, session) in enumerate(session_keys):
+        rem = end - time.monotonic()
+        if rem <= 0:
+            break
+        remaining_sessions = len(session_keys) - idx
+        per_session = min(rem, max(0.03, rem / remaining_sessions))
+        items = grouped[(host, session)]
+        obs_path = observations_path(state_dir, host, session)
+        try:
+            with lock_deadline(time.monotonic() + per_session):
+                _append_observations_batch_once(
+                    obs_path, [rec for _, _, rec in items], io_root=io_root
+                )
+        except OSError:
+            continue
+        for p, call, rec in items:
+            _unlink_open_marker_safe(state_dir, host, session, call)
+            snap = snapshot_path(state_dir, host, session, call)
+            if _io_dir_chain_safe(io_root, snap.parent):
+                with contextlib.suppress(OSError):
+                    _write_unresolved_stand_in(
+                        snap,
+                        {
+                            "call": call,
+                            "reason": "owner-dead",
+                            "journal": rec.get("journal"),
+                            "repo_root": rec.get("repo_root"),
+                            "published": True,
+                        },
+                    )
+                    if snap.exists() and not snap.is_symlink() and stat.S_ISREG(os.lstat(snap).st_mode):
+                        os.unlink(snap)
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.lstat(p).st_mode):
+                    os.unlink(p)
+            published += 1
+    with contextlib.suppress(OSError):
+        os.rmdir(pending_dir)
+    return published
+
+
+def _publish_expired(
+    state_dir: Path, jid: str, expired: list[Interval], *, deadline: float | None = None
+) -> None:
+    """Publish gap observations for calls expired by `journal_event`.
+
+    - `"age"` expiries keep independent per-call `append_line` with `post_seq:
+      None` (`reason: "call-expired"`) so a contended session never drops
+      another session's age-expired observation.
+    - `"owner-dead"` expiries (already durably persisted in
+      `io/pending-owner-dead/` and `.unresolved` before lock release) are
+      batched per store under a bounded shared deadline; open markers are
+      removed ONLY after observation publication succeeds.
+    """
+    if not expired:
+        return
+    io_root = state_dir / "io"
+    end = (
+        time.monotonic() + min(LOCK_WAIT_SECONDS, LIVENESS_BUDGET_SECONDS)
+        if deadline is None
+        else deadline
+    )
+    owner_dead_groups: dict[
+        tuple[str, str], list[tuple[Interval, dict[str, Any], Path, bool]]
+    ] = {}
+    age_items: list[tuple[Interval, dict[str, Any]]] = []
+    for interval in expired:
+        snap = snapshot_path(state_dir, interval.host, interval.session, interval.call)
+        snap_safe = (
+            _io_dir_chain_safe(io_root, snap.parent)
+            and snap.exists()
+            and not snap.is_symlink()
+        )
+        snap_root = _snapshot_root(snap) if snap_safe else None
+        if interval.end_reason == "owner-dead" and isinstance(interval.post_seq, int):
+            record = _owner_dead_observation(jid, interval, repo_root=snap_root)
+            owner_dead_groups.setdefault((interval.host, interval.session), []).append(
+                (interval, record, snap, snap_safe)
+            )
+        else:
+            # Clear the open marker now that the age-expired interval is being
+            # compacted out of the journal.
+            _unlink_open_marker_safe(state_dir, interval.host, interval.session, interval.call)
+            record = {
+                "kind": "observation",
+                "version": OBSERVATION_VERSION,
+                "observation_id": f"{interval.host}:{interval.call}",
+                "host": interval.host,
+                "host_session_id": interval.session,
+                "tool": interval.tool,
+                "status": "unavailable",
+                "reason": "call-expired",
+                "detail": "the call had no Post within the journal's age bound",
+                "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "changes": None,
+                "journal": {"id": jid, "pre_seq": interval.pre_seq, "post_seq": None,
+                            "expired": True, "end_reason": "age"},
+                "repo_root": snap_root,
+            }
+            age_items.append((interval, record))
+    od_keys = sorted(owner_dead_groups)
+    for idx, (host, session) in enumerate(od_keys):
+        rem = end - time.monotonic()
+        group = owner_dead_groups[(host, session)]
+        obs_path = observations_path(state_dir, host, session)
+        published_ok = False
+        if rem > 0:
+            per_session = min(rem, max(0.03, rem / (len(od_keys) - idx)))
+            try:
+                with lock_deadline(time.monotonic() + per_session):
+                    _append_observations_batch_once(
+                        obs_path, [rec for _, rec, _, _ in group], io_root=io_root
+                    )
+                published_ok = True
+            except OSError:
+                published_ok = False
+        if published_ok:
+            for interval, rec, snap, snap_safe in group:
+                _unlink_open_marker_safe(state_dir, host, session, interval.call)
+                pending_file = _pending_owner_dead_path(state_dir, host, session, interval.call)
+                if _io_dir_chain_safe(io_root, pending_file.parent):
+                    with contextlib.suppress(OSError):
+                        if stat.S_ISREG(os.lstat(pending_file).st_mode):
+                            os.unlink(pending_file)
+                with contextlib.suppress(OSError):
+                    _check_dir(io_root, snap.parent)
+                    _write_unresolved_stand_in(
+                        snap,
+                        {
+                            "call": interval.call,
+                            "reason": "owner-dead",
+                            "journal": rec.get("journal"),
+                            "repo_root": rec.get("repo_root"),
+                            "published": True,
+                        },
+                    )
+                    if snap_safe and stat.S_ISREG(os.lstat(snap).st_mode):
+                        os.unlink(snap)
+        else:
+            for interval, rec, _, _ in group:
+                with contextlib.suppress(OSError):
+                    _write_pending_owner_dead(
+                        state_dir, host=host, session=session, call=interval.call, record=rec
+                    )
+    # Age-expired observations each keep their own independent lock budget so a
+    # contended session can never cause another session's age-expiry to be dropped.
+    for interval, record in age_items:
+        with contextlib.suppress(OSError):
+            append_line(
+                observations_path(state_dir, interval.host, interval.session),
+                record,
+                io_root=io_root,
+            )
 
 
 _TASK_ID_RX = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -1351,10 +2241,14 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                         # A call promoted to background via `launch` (or owned by
                         # a subagent) keeps its open marker untouched.
                         continue
-                    if existing.expired and existing.end_reason == "turn-ended":
-                        # Crash recovery: a prior turn_end appended the journal
-                        # expiry before crashing prior to unlinking the marker /
-                        # publishing the snapshot's unresolved observation.
+                    if existing.expired and existing.end_reason in ("turn-ended", "owner-dead"):
+                        # Crash recovery: a prior turn_end or owner-dead expiry
+                        # recorded the journal expiry before crashing prior to
+                        # unlinking the marker / publishing the observation.
+                        if existing.end_reason == "owner-dead":
+                            # Leave marker for durable owner-dead retry unless
+                            # observation publication succeeds.
+                            continue
                         if call not in closed_set:
                             closed_set.add(call)
                             closed.append(call)
@@ -1370,6 +2264,22 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                     else:
                         stale_markers.append(marker_path)
                     continue
+                # If journal compaction already dropped an `owner-dead` interval
+                # while its observation publication is still pending, do NOT
+                # synthesize a `start_unknown` interval or drop its marker.
+                pending_od = _pending_owner_dead_path(state_dir, host, session, call)
+                if _io_dir_chain_safe(io_root, pending_od.parent) and os.path.lexists(pending_od):
+                    continue
+                snap_od = snapshot_path(state_dir, host, session, call)
+                if _io_dir_chain_safe(io_root, snap_od.parent):
+                    stand_in_od = snap_od.with_name(snap_od.name[: -len(".snap")] + ".unresolved")
+                    od_data = _read_unresolved_stand_in(stand_in_od)
+                    if (
+                        od_data is not None
+                        and od_data.get("reason") == "owner-dead"
+                        and od_data.get("published") is False
+                    ):
+                        continue
                 if key not in synthesized:
                     synthesized.add(key)
                     if jid is None:
@@ -1567,15 +2477,25 @@ def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[s
 # exited session before the turn ends, Codex fires PreToolUse (`Bash`) and
 # never fires PostToolUse, but records `event_msg` / `item_completed` /
 # `CommandExecution` with an integer `exit_code` in its rollout transcript.
-# Reconciliation runs only at Stop (`turn-end`), never mid-turn, because a
-# yielded command can write `item_completed` before the agent polls it and
-# triggers its real PostToolUse.
+# Same-turn calls are reconciled ONLY at Stop (`turn-end`) because a yielded
+# command can write `item_completed` mid-turn before the agent polls it and
+# triggers its real PostToolUse. Prior-turn calls (those with a recorded
+# non-empty `turn_id` strictly preceding a subsequent turn's `PreToolUse` or
+# `PostToolUse` and matching `payload.turn_id` when present) may also be
+# reconciled mid-turn (`only_prior_turn`) so a missed Stop hook does not leave
+# prior-turn intervals open.
 
 _CODEX_DONE_STATUSES = frozenset({"completed", "failed"})
 
 
 def codex_transcript_completed(
-    transcript: Any, session: str, calls: set[str], *, require_idle: bool = False
+    transcript: Any,
+    session: str,
+    calls: set[str],
+    *,
+    require_idle: bool = False,
+    expected_turns: dict[str, str] | None = None,
+    require_turn_ended: bool = False,
 ) -> set[str]:
     """The ids in ``calls`` that this session's Codex rollout transcript shows
     exited (`event_msg` / `item_completed` / `CommandExecution` with a done
@@ -1599,14 +2519,19 @@ def codex_transcript_completed(
     completed: set[str] = set()
     seen_completed: dict[str, tuple[str, int]] = {}
     doubtful: set[str] = set()
+    ended_turns: set[str] = set()
     for raw in lines:
         stripped = raw.strip()
         if not stripped:
             continue
+        has_turn_end = require_turn_ended and (
+            b"task_complete" in stripped or b"turn_aborted" in stripped
+        )
         has_lifecycle = (
             b"CommandExecution" in stripped
             or b"item_completed" in stripped
             or b"item_started" in stripped
+            or has_turn_end
         )
         if not has_lifecycle:
             # Fast O(len(line)) skip for intact non-lifecycle JSON objects.
@@ -1634,6 +2559,11 @@ def codex_transcript_completed(
         if not isinstance(payload, dict):
             continue
         ptype = payload.get("type")
+        if require_turn_ended and ptype in ("task_complete", "turn_aborted"):
+            t_id = payload.get("turn_id")
+            if isinstance(t_id, str) and t_id:
+                ended_turns.add(t_id)
+            continue
         if ptype not in ("item_completed", "item_started"):
             continue
         item = payload.get("item")
@@ -1649,8 +2579,14 @@ def codex_transcript_completed(
             continue
         status = item.get("status")
         exit_code = item.get("exit_code")
+        payload_turn = payload.get("turn_id")
+        turn_ok = True
+        if expected_turns is not None and call_id in expected_turns:
+            if payload_turn is not None:
+                turn_ok = isinstance(payload_turn, str) and payload_turn == expected_turns[call_id]
         done = (
             payload.get("thread_id") == session
+            and turn_ok
             and isinstance(status, str)
             and status in _CODEX_DONE_STATUSES
             and isinstance(exit_code, int)
@@ -1666,7 +2602,10 @@ def codex_transcript_completed(
                 completed.add(call_id)
         else:
             doubtful.add(call_id)
-    return completed - doubtful
+    result = completed - doubtful
+    if require_turn_ended and expected_turns is not None:
+        result = {c for c in result if expected_turns.get(c) in ended_turns}
+    return result
 
 
 # A Codex thread id as it appears in a rollout file name (`rollout-<time>-<id>.jsonl`).
@@ -1886,6 +2825,8 @@ def close_codex_completed(
     exclude: str | None = None,
     agent: str | None = None,
     require_idle: bool = False,
+    only_prior_turn: str | None = None,
+    max_pre_seq: int | None = None,
 ) -> list[str]:
     """Close this Codex session's open non-background, non-detached Bash calls
     for ``agent`` (`None` for the main agent, or a subagent thread id; whose
@@ -1906,19 +2847,68 @@ def close_codex_completed(
     from an earlier Stop whose `append_line` failed and retries steps 3–4 (a
     subagent Stop retries only its own stand-ins; a main-agent Stop also
     recovers any subagent stand-in stranded when that subagent exited).
-    Called only at Stop (`turn-end`). Returns the closed/retried call ids.
+    When ``only_prior_turn`` is set (called mid-turn at a subsequent turn's
+    PreToolUse/PostToolUse), closes ONLY open intervals that recorded a
+    non-empty `turn_id` strictly different from ``only_prior_turn`` (never
+    same-turn calls that may still be polled, and never legacy calls without
+    `turn_id`), and skips scanning `io/pre` for pending stand-ins.
+    Returns the closed/retried call ids.
     """
     if host != "codex":
         return []
     if agent is not None and (not isinstance(agent, str) or not agent or "\0" in agent):
         return []
+    if only_prior_turn is not None and (
+        not isinstance(only_prior_turn, str)
+        or not only_prior_turn
+        or "\0" in only_prior_turn
+    ):
+        return []
     path = journal_path(state_dir)
     io_root = state_dir / "io"
 
-    def open_candidates(records: list[dict[str, Any]]) -> dict[str, Interval]:
-        return {
+    def open_candidates(records: list[dict[str, Any]]) -> tuple[dict[str, Interval], bool]:
+        ivs = _intervals(records)
+        # Inspect ALL `pre` records (not just overwritten intervals) so a
+        # replayed Pre for the same call ID cannot hide the turn's earliest seq.
+        turn_seq_cap = max_pre_seq
+        need_turn_ended = False
+        if only_prior_turn is not None:
+            cur_seqs = [
+                r["seq"]
+                for r in records
+                if (
+                    r.get("ev") == "pre"
+                    and r.get("host") == host
+                    and r.get("session") == session
+                    and (r.get("agent") if isinstance(r.get("agent"), str) else None) == agent
+                    and r.get("turn_id") == only_prior_turn
+                    and type(r.get("seq")) is int
+                    and r["seq"] > 0
+                    and not r.get("start_unknown")
+                )
+            ]
+            if cur_seqs:
+                earliest = min(cur_seqs)
+                turn_seq_cap = earliest if turn_seq_cap is None else min(turn_seq_cap, earliest)
+            # If compaction advanced `floor > 0`, earlier records of
+            # `only_prior_turn` may have been discarded (and a replayed Pre
+            # could repopulate `cur_seqs` at a higher seq); always require
+            # explicit rollout termination (`task_complete`/`turn_aborted`) for
+            # the candidate call's turn before closing it mid-turn.
+            floor = max(
+                (
+                    r["floor"]
+                    for r in records
+                    if r.get("ev") == "floor" and type(r.get("floor")) is int
+                ),
+                default=0,
+            )
+            if floor > 0:
+                need_turn_ended = True
+        found = {
             i.call: i
-            for i in _intervals(records).values()
+            for i in ivs.values()
             if (
                 i.post_seq is None
                 and i.agent == agent
@@ -1929,8 +2919,14 @@ def close_codex_completed(
                 and i.host == host
                 and i.session == session
                 and i.call != exclude
+                and (
+                    only_prior_turn is None
+                    or (i.turn_id is not None and i.turn_id != only_prior_turn)
+                )
+                and (turn_seq_cap is None or (i.pre_seq > 0 and i.pre_seq < turn_seq_cap))
             )
         }
+        return found, need_turn_ended
 
     def pending_stand_ins() -> list[tuple[str, dict[str, Any] | None, str | None, str | None, Path]]:
         found: list[tuple[str, dict[str, Any] | None, str | None, str | None, Path]] = []
@@ -1977,12 +2973,23 @@ def close_codex_completed(
 
     done: set[str] = set()
     if path.exists() and _io_dir_chain_safe(io_root, path.parent):
-        open_calls = open_candidates(_journal_records(path))  # lock-free: a hint only
+        open_calls, need_turn_ended = open_candidates(_journal_records(path))  # lock-free: a hint only
         if open_calls:
             transcript_thread = agent if agent is not None else session
-            done = codex_transcript_completed(transcript, transcript_thread, set(open_calls),
-                                              require_idle=require_idle)
-    retries = pending_stand_ins()
+            expected_turns = (
+                {c: i.turn_id for c, i in open_calls.items() if i.turn_id is not None}
+                if only_prior_turn is not None
+                else None
+            )
+            done = codex_transcript_completed(
+                transcript,
+                transcript_thread,
+                set(open_calls),
+                require_idle=require_idle,
+                expected_turns=expected_turns,
+                require_turn_ended=need_turn_ended,
+            )
+    retries = pending_stand_ins() if only_prior_turn is None else []
     if not done and not retries:
         return []
 
@@ -1991,14 +2998,20 @@ def close_codex_completed(
     bounds: dict[str, dict[str, Any] | None] = {}
     if done:
         with _locked(path):
-            records = _journal_records(path)
+            records, needs_newline = _read_journal_strict(path)
             seq = max((r["seq"] for r in records), default=0)
             jid = next(
                 (r["jid"] for r in reversed(records) if isinstance(r.get("jid"), str)), None
             )
             now_ns = time.time_ns()
             lines = []
-            for call, interval in sorted(open_candidates(records).items()):
+            locked_candidates, locked_need_ended = open_candidates(records)
+            if locked_need_ended and not need_turn_ended:
+                # Compaction raced between the hint read and lock acquisition:
+                # skip closing this call now so the next attempt re-verifies with
+                # `require_turn_ended=True`.
+                locked_candidates = {}
+            for call, interval in sorted(locked_candidates.items()):
                 if call not in done:
                     continue
                 seq += 1
@@ -2031,7 +3044,8 @@ def close_codex_completed(
                 try:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         raise OSError("journal is not a regular file")
-                    _write_all(fd, "".join(lines).encode("utf-8"))
+                    payload_bytes = (("\n" if needs_newline else "") + "".join(lines)).encode("utf-8")
+                    _write_all(fd, payload_bytes)
                 finally:
                     os.close(fd)
 
@@ -2426,6 +3440,10 @@ def pre(
     detached: bool = False,
     command_checked: bool = False,
     walk_seconds: float = DEFAULT_WALK_SECONDS,
+    owner_pid: int | None = None,
+    owner_start: str | None = None,
+    owner_domain: str | None = None,
+    turn_id: str | None = None,
 ) -> None:
     """Open the call's interval; for Bash, snapshot the watched scope.
 
@@ -2440,6 +3458,20 @@ def pre(
     io_root = state_dir / "io"
     write_open_marker(state_dir, host, session, call_id, tool=tool, background=background,
                       agent=agent)
+    resolved_pid, resolved_start, resolved_domain = _resolve_owner(
+        host=host,
+        tool=tool,
+        background=background,
+        detached=detached,
+        owner_pid=owner_pid,
+        owner_start=owner_start,
+        owner_domain=owner_domain,
+    )
+    current_owner = (
+        (resolved_pid, resolved_start, resolved_domain)
+        if resolved_pid is not None and resolved_start is not None and resolved_domain is not None
+        else None
+    )
     seq: int | None = None
     journal_error: str | None = None
     try:
@@ -2447,6 +3479,9 @@ def pre(
             state_dir, "pre", call_id, host=host, session=session, agent=agent,
             tool=tool, background=background, detached=detached,
             command_checked=command_checked,
+            owner_pid=resolved_pid, owner_start=resolved_start,
+            owner_domain=resolved_domain,
+            turn_id=turn_id, current_owner=current_owner,
         )
     except LockTimeout:
         journal_error = "lock-timeout"
@@ -2790,6 +3825,7 @@ def post(
     single_path: bool = False,
     transcript: Any = None,
     once: bool = False,
+    turn_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Close the call's interval and, for Bash, build its observation.
 
@@ -2797,8 +3833,9 @@ def post(
     during the walk still overlaps this one. Returns the observation (also
     appended to the session's observation store), or None for a tool call
     that only needed its interval closed. ``transcript`` is a Claude
-    session's transcript path: a call it shows refused (one run in parallel
-    with this one) is closed first, so it is not listed as overlapping.
+    session's transcript path (refused calls close first) or a Codex rollout
+    transcript path (when ``turn_id`` is also given, prior-turn completed
+    Bash calls close first).
     With ``once`` (see `journal_event`), a call another post already closed
     is left as it is: nothing is journaled or published, and None returned.
     So is a ``once`` post that cannot reach the journal: unable to check for
@@ -2809,6 +3846,38 @@ def post(
         with contextlib.suppress(Exception):
             close_denied(state_dir, host=host, session=session, transcript=transcript,
                          exclude=call_id)
+    if (
+        host == "codex"
+        and transcript is not None
+        and isinstance(turn_id, str)
+        and turn_id
+        and "\0" not in turn_id
+    ):
+        # Only reconcile prior-turn calls opened strictly before this call's own
+        # Pre (`max_pre_seq=own_iv.pre_seq`), so a delayed prior-turn Post can
+        # never close a newer turn's command.
+        with contextlib.suppress(Exception):
+            jpath = journal_path(state_dir)
+            if jpath.exists() and _io_dir_chain_safe(state_dir / "io", jpath.parent):
+                own_iv = _intervals(_journal_records(jpath)).get(
+                    interval_key(host, session, call_id)
+                )
+                if (
+                    own_iv is not None
+                    and own_iv.pre_seq > 0
+                    and own_iv.turn_id == turn_id
+                ):
+                    with lock_deadline(time.monotonic() + min(LOCK_WAIT_SECONDS, 0.15)):
+                        close_codex_completed(
+                            state_dir,
+                            host=host,
+                            session=session,
+                            transcript=transcript,
+                            exclude=call_id,
+                            agent=agent,
+                            only_prior_turn=turn_id,
+                            max_pre_seq=own_iv.pre_seq,
+                        )
     if bash_cmd and starts_background_job(bash_cmd):
         background = True
     snap_file = snapshot_path(state_dir, host, session, call_id)
@@ -2825,6 +3894,15 @@ def post(
     loaded = (read_snapshot(snap_file)
               if repo_root is not None and edited is None else None)
     post_snap = walk(repo_root) if loaded is not None else None
+    # Flush any pending `owner-dead` gap observations whose lock contention has
+    # cleared BEFORE scanning open markers, so an already-dead edit whose
+    # interval was compacted out no longer appears as an unjournaled open call.
+    if repo_root is not None:
+        with contextlib.suppress(OSError):
+            _retry_pending_owner_dead(
+                state_dir,
+                deadline=time.monotonic() + min(LOCK_WAIT_SECONDS, 0.1),
+            )
     # Open markers are scanned before the journal is read (see
     # `filter_unjournaled`), after the walk so a call starting during the
     # walk is still seen in one of the two.
@@ -2935,6 +4013,7 @@ def post(
         )
         or journal_meta.get("was_confirmed_expired") is True
         or has_unresolved_stand_in
+        or _has_pending_owner_dead(state_dir, host, session, call_id)
     )
     if confirmed_expired:
         # The journal already closed this call at an earlier Stop; a late Post
@@ -6200,10 +7279,27 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
     if call_id is None or tool is None or event is None:
         return 0
     agent = _payload_string(payload, "agent_id")
+    turn_id = _payload_string(payload, "turn_id")
     is_bash = tool == "Bash"
     if not is_bash and tool not in _EDIT_TOOLS:
         return 0
     if event == "PreToolUse":
+        if host == "codex" and turn_id is not None:
+            # Reconcile completed non-detached Bash calls from *earlier* turns
+            # whose Stop hook was missed BEFORE opening this call's interval, so
+            # their expire_seq strictly precedes this call's pre_seq, bounded so
+            # the current call retains its hook budget.
+            with contextlib.suppress(Exception):
+                with lock_deadline(time.monotonic() + min(LOCK_WAIT_SECONDS, 0.15)):
+                    close_codex_completed(
+                        state_dir,
+                        host=host,
+                        session=session,
+                        transcript=payload.get("transcript_path"),
+                        exclude=call_id,
+                        agent=agent,
+                        only_prior_turn=turn_id,
+                    )
         background = False
         detached = False
         command_checked = False
@@ -6220,7 +7316,7 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
             background = tool_input.get("run_in_background") is True or detached
         pre(state_dir, host=host, session=session, call_id=call_id, tool=tool, agent=agent,
             repo_root=repo_root, snapshot=is_bash, background=background, detached=detached,
-            command_checked=command_checked)
+            command_checked=command_checked, turn_id=turn_id)
     elif event in ("PostToolUse", "PostToolUseFailure") and not is_bash:
         edited = None
         edit_result = "success"
@@ -6269,6 +7365,7 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
              bytes_unknown=withheld.get(BYTES_UNKNOWN_KEY) is True,
              single_path=adapter.get(SINGLE_PATH_KEY) is True,
              transcript=payload.get("transcript_path"),
+             turn_id=turn_id,
              # These adapters may close an edit early, from the next call's PreToolUse
              # (`close_settled_app_edits`): a callback or Stop recovery after that must
              # not close it again with bytes hashed later.
@@ -6657,6 +7754,15 @@ def sweep_stale_snapshots(
                     if (
                         data is not None
                         and data.get("published") is False
+                        and data.get("reason") == "owner-dead"
+                    ):
+                        # Unpublished owner-dead stand-in: keep intact until
+                        # `_retry_pending_owner_dead` publishes its observation
+                        # and marks `published: True`.
+                        continue
+                    if (
+                        data is not None
+                        and data.get("published") is False
                         and data.get("reason") == "host-completed"
                     ):
                         # Unpublished host-completed stand-in (e.g. a subagent
@@ -6759,11 +7865,13 @@ def sweep_stale_snapshots(
             with contextlib.suppress(OSError):
                 os.rmdir(session_entry.path)  # only succeeds when empty
     _sweep_temp_files(state_dir / "io", now)
+    with contextlib.suppress(OSError):
+        _retry_pending_owner_dead(state_dir)
     return swept
 
 
 def _sweep_temp_files(io_root: Path, now: float) -> None:
-    """Remove temp files a killed writer left beside the journal or cache."""
+    """Remove temp files a killed writer left beside the journal, cache, or pending dir."""
     with contextlib.suppress(OSError):
         for entry in os.scandir(io_root):
             if not entry.name.startswith((".calls.", ".hash-cache.")):
@@ -6772,10 +7880,43 @@ def _sweep_temp_files(io_root: Path, now: float) -> None:
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISREG(info.st_mode) and now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
                     os.unlink(entry.path)
+    pending_dir = io_root / "pending-owner-dead"
+    if _io_dir_chain_safe(io_root, pending_dir):
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(pending_dir):
+                if not entry.name.startswith(".pending."):
+                    continue
+                with contextlib.suppress(OSError):
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
+                        os.unlink(entry.path)
 
 
 def done_snapshot_path(snap_file: Path) -> Path:
     return snap_file.with_name(snap_file.name[: -len(".snap")] + ".done")
+
+
+def _observation_already_confirmed_expired(
+    state_dir: Path, host: str, session: str, call_id: str
+) -> bool:
+    """Return True if the session's observation store already records an expired
+    gap observation for `host:call_id`. Called only when a late Edit Post finds
+    its interval missing/synthesized (`pre_seq == 0`) after compaction."""
+    obs_path = observations_path(state_dir, host, session)
+    io_root = state_dir / "io"
+    if not _io_dir_chain_safe(io_root, obs_path.parent):
+        return False
+    target_id = f"{host}:{call_id}"
+    for rec in _read_lines(obs_path):
+        if rec.get("kind") != "observation" or rec.get("observation_id") != target_id:
+            continue
+        j = rec.get("journal")
+        if isinstance(j, dict) and (
+            j.get("expired") is True
+            or (isinstance(j.get("end_reason"), str) and j["end_reason"] in CONFIRMED_EXPIRE_REASONS)
+        ):
+            return True
+    return False
 
 
 def _publish_edit(
@@ -6807,11 +7948,27 @@ def _publish_edit(
     written, deleted, refused = edit_changes
     own_key = interval_key(host, session, call_id)
     own = intervals.get(own_key)
-    if own is not None and own.expired:
-        # The journal closed this call before its Post (a turn end or the age
-        # bound): the target may since hold a later call's bytes, and that
-        # call is not recorded as overlapping. Its writes keep their paths
-        # only, and it asserts nothing about other paths.
+    snap_file = snapshot_path(state_dir, host, session, call_id)
+    has_unresolved_stand_in = False
+    if _io_dir_chain_safe(state_dir / "io", snap_file.parent):
+        stand_in = snap_file.with_name(snap_file.name[: -len(".snap")] + ".unresolved")
+        with contextlib.suppress(OSError):
+            has_unresolved_stand_in = stat.S_ISREG(os.lstat(stand_in).st_mode)
+    prior_expired = (
+        (own is not None and own.expired)
+        or has_unresolved_stand_in
+        or _has_pending_owner_dead(state_dir, host, session, call_id)
+        or (
+            (own is None or own.pre_seq == 0)
+            and _observation_already_confirmed_expired(state_dir, host, session, call_id)
+        )
+    )
+    if prior_expired:
+        # The journal closed this call before its Post (a turn end, owner-dead,
+        # or the age bound — even if compaction already dropped the interval,
+        # its `.unresolved` stand-in stays): the target may since hold a later
+        # call's bytes, and that call is not recorded as overlapping. Its writes
+        # keep their paths only, and it asserts nothing about other paths.
         written = [{"path": w["path"], "after": {"sha256": None, "hash_status": "unavailable"}}
                    for w in written]
         single_path = False
@@ -6925,8 +8082,11 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--agent-id")
         p.add_argument("--repo-root", type=Path)
         p.add_argument("--background", action="store_true")
+        p.add_argument("--turn-id", help="Host turn id (Codex prior-turn reconciliation).")
         if name == "pre":
             p.add_argument("--snapshot", action="store_true")
+            p.add_argument("--owner-pid", type=int,
+                           help="Owning host PID for in-process edit liveness tracking.")
         else:
             p.add_argument("--outcome", default="unknown",
                            choices=("success", "failure", "unknown"))
@@ -6934,7 +8094,7 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument("--bash-cmd")
             p.add_argument("--task-id", help="The host's id for a background job.")
             p.add_argument("--transcript-path",
-                           help="Claude's session transcript: refused calls close first.")
+                           help="Session transcript: Claude refused calls or Codex prior-turn completed calls close first.")
             p.add_argument("--inputs-json", type=Path,
                            help="File holding a JSON list of inferred input paths.")
     return parser
@@ -7006,7 +8166,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "pre":
         pre(args.state_dir, host=args.host, session=args.session, call_id=args.call_id,
             tool=args.tool, agent=args.agent_id, repo_root=args.repo_root,
-            snapshot=args.snapshot, background=args.background)
+            snapshot=args.snapshot, background=args.background,
+            owner_pid=args.owner_pid, turn_id=args.turn_id)
         return 0
     inputs: list[str] = []
     if args.inputs_json is not None:
@@ -7022,6 +8183,7 @@ def main(argv: list[str] | None = None) -> int:
         background=args.background, inputs=inputs,
         task_id=args.task_id if args.task_id and _TASK_ID_RX.fullmatch(args.task_id) else None,
         transcript=args.transcript_path,
+        turn_id=args.turn_id,
     )
     if observation is not None:
         # The calling hook reads this one line to link its lineage record.

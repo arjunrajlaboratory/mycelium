@@ -139,7 +139,7 @@ _mycelium_data_tracker_on_exit() {
   mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_id' \
     'get:agent_id' 'get:agent_type' 'exit:' 'opt:tool_use_id' 'opt:hook_event_name' \
     'get:tool_input.run_in_background' 'opt:error' 'get:tool_response.backgroundTaskId' \
-    'opt:transcript_path'
+    'opt:transcript_path' 'opt:turn_id'
   if mycelium_python_stalled; then exit 0; fi
 
   COMMAND=$(mycelium_json_get 'tool_input.command' INPUT)
@@ -197,12 +197,20 @@ _mycelium_data_tracker_on_exit() {
       --repo-root "$REPO_ROOT" --outcome "$OUTCOME" --bash-cmd "$COMMAND")
     if [[ -n "$AGENT_ID" ]]; then OBS_ARGS+=(--agent-id "$AGENT_ID"); fi
     # Claude's transcript names calls the host refused (one run beside this
-    # one in parallel): they are closed first, so they never count as overlap.
-    if [[ "$OBS_HOST" == "claude" ]]; then
+    # one in parallel); Codex's transcript + turn_id lets prior-turn completed
+    # calls whose Stop hook was missed close before subsequent calls.
+    if [[ "$OBS_HOST" == "claude" || "$OBS_HOST" == "codex" ]]; then
       OBS_TRANSCRIPT=$(mycelium_json_get_optional_string 'transcript_path' INPUT) \
         || OBS_TRANSCRIPT=""
       if [[ "$OBS_TRANSCRIPT" == /* ]]; then
-        OBS_ARGS+=(--transcript-path "$OBS_TRANSCRIPT")
+        OBS_ARGS+=(--transcript-path="$OBS_TRANSCRIPT")
+      fi
+    fi
+    if [[ "$OBS_HOST" == "codex" ]]; then
+      OBS_TURN_ID=$(mycelium_json_get_optional_string 'turn_id' INPUT) \
+        || OBS_TURN_ID=""
+      if [[ -n "$OBS_TURN_ID" ]]; then
+        OBS_ARGS+=(--turn-id="$OBS_TURN_ID")
       fi
     fi
     if [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]]; then OBS_ARGS+=(--bash-exit "$BASH_EXIT"); fi

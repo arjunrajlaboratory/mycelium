@@ -2034,7 +2034,9 @@ for key in sys.argv[1].split("."):
     value = value[key]
 if value is missing or value is None:
     raise SystemExit(0)
-if not isinstance(value, str):
+if not isinstance(value, str) or "\0" in value:
+    raise SystemExit(1)
+if sys.argv[1] == "turn_id" and ("\n" in value or "\r" in value):
     raise SystemExit(1)
 sys.stdout.write(value)
 '
