@@ -43,6 +43,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple
 
+_HERE_DIR = str(Path(__file__).resolve().parent)
+if _HERE_DIR not in sys.path:
+    sys.path.insert(0, _HERE_DIR)
+
+import shell_ast as _shell_ast  # noqa: E402
+
 SNAPSHOT_VERSION = 2
 OBSERVATION_VERSION = 2  # 2: adds `journal` (id, pre_seq, post_seq) for write ordering
 
@@ -3804,34 +3810,8 @@ _TEMP_REDIRECT_DISALLOWED_BASENAMES = frozenset({
 })
 
 
-def _redir_operand_is_plain(tok: str) -> bool:
-    """True when a 2-token redirection operand contains no chained
-    redirection or pipeline/subshell metacharacters (e.g. rejects
-    ``> /dev/null>``)."""
-    return bool(tok) and not any(ch in tok for ch in "<>&|()")
-
-
-def _parse_output_redir_token(tok: str) -> tuple[str, str | None]:
-    """Classify one shell token's output-redirection role strictly:
-
-    - ``("none", None)``: no ``>`` in token
-    - ``("dup", None)``: exact stdout/stderr fd duplication (``2>&1``, ``1>&2``, ``>&1``, ``>&2``)
-    - ``("op", None)``: exact 2-token output redirect operator (``>``, ``>>``, ``N>``, ``N>>``, ``&>``, ``&>>``)
-    - ``("attached", target)``: exact 1-token attached output redirect with non-operator target (e.g. ``>/tmp/tc``, ``&>/tmp/log``)
-    - ``("unknown", None)``: any other ``>`` token (such as ``9>&``, ``>&``, ``>!``, ``&>!``, ``&>>!``, ``>>&``, ``&>(sh)``) — callers fail closed.
-    """
-    if ">" not in tok:
-        return ("none", None)
-    if tok in ("2>&1", "1>&2", ">&1", ">&2"):
-        return ("dup", None)
-    if _REDIRECT_OP_RX.fullmatch(tok) or tok in ("&>", "&>>"):
-        return ("op", None)
-    m = _STRICT_ATTACHED_OUTPUT_REDIR_RX.fullmatch(tok)
-    if m is not None:
-        target = m.group("target")
-        if "(" not in target and ")" not in target:
-            return ("attached", target)
-    return ("unknown", None)
+_redir_operand_is_plain = _shell_ast.redir_operand_is_plain
+_parse_output_redir_token = _shell_ast.parse_output_redir_token
 
 
 def _has_poison(text: str) -> bool:

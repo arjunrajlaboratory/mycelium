@@ -1038,6 +1038,7 @@ _EXTRACTOR_DIAG_ALLOWED_MODULES = frozenset({
     "mycelium_guards.py",
     "mycelium_locks.py",
     "path_class.py",
+    "shell_ast.py",
 })
 
 _SHIPPED_MODULE_FUNCTIONS_CACHE: dict[str, frozenset[str]] = {}
