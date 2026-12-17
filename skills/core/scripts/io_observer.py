@@ -4880,8 +4880,16 @@ def _segment_is_safe_beside_dot_sh(
     if base == "git":
         if not args or arg_pairs[0][0] != arg_pairs[0][1] or args[0] not in _READONLY_GIT_SUBCMDS:
             return False
-        for raw_a, _top_a in arg_pairs[1:]:
-            if "$" in raw_a or "`" in raw_a:
+        after_double_dash = False
+        for raw_a, top_a in arg_pairs[1:]:
+            if "`" in raw_a:
+                return False
+            if after_double_dash:
+                continue
+            if raw_a == "--" and top_a == "--":
+                after_double_dash = True
+                continue
+            if "$" in raw_a:
                 return False
             deq = raw_a.replace("'", "").replace('"', "").replace("\\", "")
             if (

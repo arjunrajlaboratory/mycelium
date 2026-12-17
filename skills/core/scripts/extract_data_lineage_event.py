@@ -1312,6 +1312,44 @@ def _literal_statement(command: str, start: int) -> tuple[str | None, bool]:
             end.group().endswith("&&"))
 
 
+_ZSH_PARAM_MOD_CHARS = frozenset("#+~=^")
+_SCALAR_SPECIAL_PARAM_CHARS = frozenset("?#$!-_" )
+_ALL_SPECIAL_PARAM_CHARS = frozenset("@*?#$!-_")
+
+
+def _scan_dollar_param_end(text: str, dollar_pos: int) -> int | None:
+    """If ``text[dollar_pos:]`` begins an unbraced parameter expansion
+    (``$IDENT``, ``$0``, ``$1``, ``$?``, or zsh modified forms like ``$#x``,
+    ``$~x``, ``$=x``, ``$+x``, ``$^x``), return the offset immediately after
+    the parameter token; else None."""
+    n = len(text)
+    j = dollar_pos + 1
+    if j >= n:
+        return None
+    saw_mod = False
+    while j < n and text[j] in _ZSH_PARAM_MOD_CHARS:
+        saw_mod = True
+        j += 1
+    if j >= n:
+        return (dollar_pos + 2) if saw_mod and text[dollar_pos + 1] == "#" else None
+    ch = text[j]
+    if _is_ident_start(ch):
+        j += 1
+        while j < n and _is_ident_char(text[j]):
+            j += 1
+        return j
+    if "0" <= ch <= "9":
+        j += 1
+        while j < n and "0" <= text[j] <= "9":
+            j += 1
+        return j
+    if ch in _ALL_SPECIAL_PARAM_CHARS:
+        return j + 1
+    if saw_mod and text[dollar_pos + 1] == "#":
+        return dollar_pos + 2
+    return None
+
+
 def _is_ident_start(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch == "_"
 
@@ -1441,13 +1479,11 @@ def _first_assigning_expansion_offset(
                         return _cap(i)
                     i = j + 1
                     continue
-                if _is_ident_start(nxt):
-                    j = i + 2
-                    while j < n and _is_ident_char(visible[j]):
-                        j += 1
-                    if j < n and visible[j] == "[":
+                param_end = _scan_dollar_param_end(visible, i)
+                if param_end is not None:
+                    if param_end < n and visible[param_end] == "[":
                         return _cap(i)
-                    i = j
+                    i = param_end
                     continue
             if ch == "[" and i > 0 and _is_ident_char(visible[i - 1]):
                 hazard, end_pos = _scan_subscript_hazard(visible, i, None)
@@ -1509,13 +1545,11 @@ def _first_assigning_expansion_offset(
                     return _cap(q_start)
                 i = j + 1
                 continue
-            if _is_ident_start(nxt):
-                j = i + 2
-                while j < n and _is_ident_char(visible[j]):
-                    j += 1
-                if j < n and visible[j] == "[":
+            param_end = _scan_dollar_param_end(visible, i)
+            if param_end is not None:
+                if param_end < n and visible[param_end] == "[":
                     return _cap(q_start)
-                i = j
+                i = param_end
                 continue
         if ch == "[" and i > q_start + 1 and _is_ident_char(visible[i - 1]):
             hazard, end_pos = _scan_subscript_hazard(visible, i, '"')
@@ -1539,7 +1573,11 @@ _SAFE_TEST_BINARY_OPS = frozenset({
 
 
 _UNSET_M_FLAG_RX = re.compile(r"(?:^|[ \t])-[A-Za-z]*m")
-_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^-[eux]+$")
+_SAFE_SET_SHORT_FLAG_RX = re.compile(r"^[-+][EeuxvTC]+$")
+_SAFE_SET_LONG_OPTS = frozenset({
+    "pipefail", "errexit", "nounset", "xtrace", "errtrace",
+    "functrace", "verbose", "noclobber",
+})
 _UNQUOTED_SCALAR_VAR_RX = re.compile(
     rf"^\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))$"
 )
@@ -1590,23 +1628,23 @@ def _set_cmd_is_untrackable(
                 return True
             ns, ne = spans[idx + 1]
             opt_raw = safe_raw[ns:ne]
-            if opt_raw != masked[ns:ne] or opt_raw != "pipefail":
+            if opt_raw != masked[ns:ne] or opt_raw not in _SAFE_SET_LONG_OPTS:
                 return True
             idx += 2
             continue
-        if raw_tok.startswith("-") and "o" in raw_tok:
-            # Combined flags like `-euo pipefail`.
+        if raw_tok.startswith(("-", "+")) and "o" in raw_tok:
+            # Combined flags like `-Eeuo pipefail` or `+eo errexit`.
             if raw_tok.endswith("o") and _SAFE_SET_SHORT_FLAG_RX.fullmatch(raw_tok[:-1]):
                 if idx + 1 >= len(spans):
                     return True
                 ns, ne = spans[idx + 1]
                 opt_raw = safe_raw[ns:ne]
-                if opt_raw != masked[ns:ne] or opt_raw != "pipefail":
+                if opt_raw != masked[ns:ne] or opt_raw not in _SAFE_SET_LONG_OPTS:
                     return True
                 idx += 2
                 continue
             return True
-        if raw_tok.startswith("+"):
+        if raw_tok.startswith(("-", "+")):
             return True
         idx += 1
     return False
@@ -1667,20 +1705,38 @@ def _is_safe_test_operand(raw_tok: str) -> bool:
                     nxt = raw_tok[j + 1]
                     if nxt == "{":
                         k = j + 2
-                        if k >= n or not _is_ident_start(raw_tok[k]):
+                        if k >= n:
                             return False
-                        k += 1
-                        while k < n and _is_ident_char(raw_tok[k]):
+                        if _is_ident_start(raw_tok[k]):
                             k += 1
+                            while k < n and _is_ident_char(raw_tok[k]):
+                                k += 1
+                        elif "0" <= raw_tok[k] <= "9":
+                            k += 1
+                            while k < n and "0" <= raw_tok[k] <= "9":
+                                k += 1
+                        elif raw_tok[k] in _SCALAR_SPECIAL_PARAM_CHARS:
+                            k += 1
+                        else:
+                            return False
                         if k >= n or raw_tok[k] != "}":
                             return False
                         j = k + 1
                         continue
-                    if not _is_ident_start(nxt):
+                    if _is_ident_start(nxt):
+                        k = j + 2
+                        while k < n and _is_ident_char(raw_tok[k]):
+                            k += 1
+                    elif "0" <= nxt <= "9":
+                        k = j + 2
+                        while k < n and "0" <= raw_tok[k] <= "9":
+                            k += 1
+                    elif nxt in _SCALAR_SPECIAL_PARAM_CHARS:
+                        k = j + 2
+                    else:
                         return False
-                    k = j + 2
-                    while k < n and _is_ident_char(raw_tok[k]):
-                        k += 1
+                    if k < n and raw_tok[k] == "[":
+                        return False
                     j = k
                     continue
                 if c2 == '"':
@@ -2176,10 +2232,7 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                 else:
                     values.clear()
                     chained.clear()
-                    if (
-                        tok_raw[0] in _COMPUTED_WORD_START
-                        or any(ch in tok_raw for ch in "$`{<>")
-                    ):
+                    if any(ch in tok_raw for ch in "$`{<>"):
                         poisoned_computed = True
                         break
         if poisoned_computed:
