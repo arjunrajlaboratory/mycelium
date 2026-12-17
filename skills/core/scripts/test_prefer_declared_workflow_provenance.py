@@ -682,6 +682,56 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     res17 = cpv.verify_ledger_provenance(ledger, r17, default_mode="strict")["claims"]["C1"]
     assert res17["status"] == "unverified", res17
 
+    # 18. Round-4 P1: Standalone DVC directory output verification (with no dvc.lock) MUST
+    #     validate parent `.dir` cryptographic digest (valid -> verified; wrong parent digest
+    #     or incomplete member list -> unverified).
+    ledger_dir = cl.ClaimLedger(claims=[
+        cl.Claim(id="C1", title="Dir member check", scripts=["scripts/build.py"], tables=["out/dir/a.csv"])
+    ])
+    for mode, expected in (
+        ("valid", "verified"),
+        ("wrong_parent_md5", "unverified"),
+        ("incomplete_members", "unverified"),
+    ):
+        rd = _fresh(f"dir_member_{mode}")
+        a_p, a_sha = _write_file(rd, "out/dir/a.csv", "a,1\n")
+        b_p, b_sha = _write_file(rd, "out/dir/b.csv", "b,2\n")
+        _write_file(rd, "scripts/build.py", "print('ok')\n")
+        a_md5 = hashlib.md5(a_p.read_bytes()).hexdigest()
+        b_md5 = hashlib.md5(b_p.read_bytes()).hexdigest()
+        full_dir_md5 = (
+            hashlib.md5(
+                json.dumps(
+                    [
+                        {"md5": a_md5, "relpath": "a.csv"},
+                        {"md5": b_md5, "relpath": "b.csv"},
+                    ],
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()
+            + ".dir"
+        )
+        all_members = [
+            {"path": "out/dir/a.csv", "sha256": a_sha, "tool_hash": {"md5": a_md5}, "hash_status": "matches-run"},
+            {"path": "out/dir/b.csv", "sha256": b_sha, "tool_hash": {"md5": b_md5}, "hash_status": "matches-run"},
+        ]
+        dir_md5 = ("0" * 32 + ".dir") if mode == "wrong_parent_md5" else full_dir_md5
+        members = all_members[:1] if mode == "incomplete_members" else all_members
+        _write_store(rd, [_make_obs(rd, "c1", created=[("out/dir/a.csv", a_sha)], pre=1, post=2)])
+        _write_declared_record(rd, [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[{
+                    "path": "out/dir",
+                    "hash_status": "directory",
+                    "tool_hash": {"md5": dir_md5},
+                    "members": members,
+                }],
+            )
+        ])
+        resd = cpv.verify_ledger_provenance(ledger_dir, rd, default_mode="strict")["claims"]["C1"]
+        assert resd["status"] == expected, (mode, resd)
+
 
 # ---------------------------------------------------------------------------
 # Part 2: extract_data_lineage + mycelium-stop-check LINEAGE GAP reconciliation

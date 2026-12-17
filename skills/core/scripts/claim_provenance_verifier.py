@@ -8093,6 +8093,48 @@ def _collect_restored_declared_steps_for_observed(
     return restored_joined
 
 
+def _declared_output_dir_membership_valid(
+    raw_step: dict[str, Any],
+    canonical_path: str,
+    repo_root: Path,
+    dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+) -> bool:
+    """Return True iff ``raw_step`` declares ``canonical_path`` directly as a
+    non-directory output OR via a DVC directory output whose exported `members`
+    list cryptographically matches its `.dir` MD5 digest."""
+    outputs = raw_step.get("outputs")
+    if not isinstance(outputs, list):
+        return False
+    root_real = os.path.realpath(repo_root)
+    for out in outputs:
+        if not isinstance(out, dict):
+            continue
+        raw_p = li._declared_path(out.get("path"))
+        if raw_p is None:
+            continue
+        canon_p = _canonical_repo_rel(raw_p, root_real, dir_cache=dir_cache) or raw_p
+        if out.get("hash_status") != "directory":
+            if canon_p == canonical_path or raw_p == canonical_path:
+                return True
+            continue
+        members = out.get("members")
+        if not isinstance(members, list):
+            continue
+        norm_dir = _normalize_repo_rel_posix(out.get("path"))
+        if norm_dir is None or not claim_declared_dag._dir_members_match_digest(out, norm_dir):
+            continue
+        for mem in members:
+            if not isinstance(mem, dict) or mem.get("hash_status") != "matches-run":
+                continue
+            m_raw = li._declared_path(mem.get("path"))
+            if m_raw is None:
+                continue
+            m_canon = _canonical_repo_rel(m_raw, root_real, dir_cache=dir_cache) or m_raw
+            if m_canon == canonical_path or m_raw == canonical_path:
+                return True
+    return False
+
+
 def _evaluate_standalone_declared_tool_verified(
     matching_tool_verified: list[dict[str, Any]],
     *,
@@ -8113,6 +8155,7 @@ def _evaluate_standalone_declared_tool_verified(
     chosen_verified: dict[str, Any] | None = initial_verified
     new_contradictions: list[dict[str, Any]] = []
     step_unverified: dict[str, Any] | None = None
+    dir_cache = declared_graph._dir_cache if declared_graph is not None else None
     for dw in matching_tool_verified:
         step_ids = [
             e.get("event_id")
@@ -8152,6 +8195,14 @@ def _evaluate_standalone_declared_tool_verified(
                     "path": norm_table,
                     "hash_status": "invalid-step-metadata",
                     "code": "declared_step_metadata_invalid",
+                })
+            elif not _declared_output_dir_membership_valid(
+                raw_step, canonical_path, repo_root, dir_cache=dir_cache
+            ):
+                unv_all.append({
+                    "path": norm_table,
+                    "hash_status": "invalid-dir-members-digest",
+                    "code": "declared_dir_membership_unverified",
                 })
             dr, uv = _check_declared_step_chain(
                 sid,
