@@ -209,6 +209,9 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
         # R3 Sec P2-2: GIT_EXTERNAL_DIFF and quoted git --output=
         "cat > f.py <<'EOF'\nsleep 10 &\nEOF\nGIT_EXTERNAL_DIFF='sh f.py #' git diff --no-index /dev/null f.py\nbash run.sh",
         "cat > f.py <<'EOF'\nsleep 10 &\nEOF\ngit diff '--output=run.sh'\nbash run.sh",
+        # R5 P1-2: git option argument masquerading as `--` terminator
+        "cat > f.py <<'EOF'\n:; echo child &\nEOF\ngit diff --no-index -I -- --output=run.sh /dev/null f.py\nbash run.sh",
+        'cat > f.py <<\'EOF\'\n:; echo child &\nEOF\ngit diff -I -- "$OPT" /dev/null f.py\nbash run.sh',
     ],
 )
 def test_starts_background_job_rejects_attack_neighbors(command: str) -> None:
@@ -407,8 +410,8 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
     out_qexe = ev._expand_script_variables(cmd_quoted_exe, sample_repo)
     assert "python3 analysis/skeletal-imaging/scripts/fit.py" in out_qexe
 
-    # R4 P2-3: safe quoted scalar special/positional parameters in `test`/`[`
-    for test_guard in ('true; [ "$?" = 0 ]', '[ -z "$1" ]', '[ "$#" = 0 ]'):
+    # R4 P2-3 + R5 P2-1: safe quoted scalar special/positional parameters in `test`/`[`
+    for test_guard in ('true; [ "$?" = 0 ]', '[ -z "$1" ]', '[ -z "${1}" ]', '[ "$#" = 0 ]', '[ "${?}" = 0 ]'):
         cmd_scalar = (
             f'S=analysis/skeletal-imaging/scripts/fit.py; {test_guard} && python3 "$S"'
         )
@@ -483,6 +486,10 @@ def test_script_var_expands_beside_non_mutating_brackets_and_trailing_compound(
         "Y='D=1'; x=q; D=analysis/skeletal-imaging; echo \"$#x[Y]\"; python3 \"$D/scripts/fit.py\"",
         "Y='D=1'; D=analysis/skeletal-imaging; echo \"$0[Y]\"; python3 \"$D/scripts/fit.py\"",
         "Y='D=1'; x=q; D=analysis/skeletal-imaging; echo \"$~x[Y]\"; python3 \"$D/scripts/fit.py\"",
+        # R5 P1-1: adjacent dollar expansions (`$+$x[Y]`, `$+${D::=1}`, `$#${D::=1}`)
+        "Y='D=1'; x=q; D=analysis/skeletal-imaging; echo \"$+$x[Y]\"; python3 \"$D/scripts/fit.py\"",
+        "D=analysis/skeletal-imaging; echo \"$+${D::=1}\"; python3 \"$D/scripts/fit.py\"",
+        "D=analysis/skeletal-imaging; echo \"$#${D::=1}\"; python3 \"$D/scripts/fit.py\"",
         # R3 Sec-4: zsh clobber `>!` in `_scan_simple_command_token_spans` hiding `test -t`
         "S=a.py; test -t >! = 'S=5'; python \"$S\"",
         # R3 Sec-5: backtick quote-polarity inversion (double-quoted & unquoted)
@@ -546,9 +553,11 @@ def test_script_var_still_refuses_preceding_mutating_or_untrackable_constructs(
         "- eval 'S=/tmp/evil';",
         # R3 P1-1: zsh `$x[Y]` inside double quotes
         "Y='S=/tmp/evil'; x=q; test -n \"$x[Y]\";",
-        # R4 P1-1: zsh `$#x[Y]` and `$0[Y]`
+        # R4 P1-1 + R5 P1-1: zsh `$#x[Y]`, `$0[Y]`, `$+$x[Y]`, `$+${S::=/tmp/evil}`
         "Y='S=/tmp/evil'; x=q; echo \"$#x[Y]\";",
         "Y='S=/tmp/evil'; echo \"$0[Y]\";",
+        "Y='S=/tmp/evil'; x=q; echo \"$+$x[Y]\";",
+        'echo "$+${S::=/tmp/evil}";',
         # R3 Sec-4: zsh clobber `>!` hiding `test -t`
         "test -t >! = 'S=0';",
         # R3 Sec P2-1: zsh `zparseopts`

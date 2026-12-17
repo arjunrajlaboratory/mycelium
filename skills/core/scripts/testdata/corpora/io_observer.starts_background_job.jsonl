@@ -318,3 +318,4 @@
 {"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n{ 'sh' a; }"], "expect": true, "note": "attack R3 Sec-3: leading brace hiding quoted sh"}
 {"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nGIT_EXTERNAL_DIFF='sh f.py #' git diff --no-index /dev/null f.py\nbash run.sh"], "expect": true, "note": "attack R3 Sec P2-2: GIT_EXTERNAL_DIFF executing heredoc via git diff"}
 {"args": ["D=analysis/pilot\ncat > \"$D/f.py\" <<'EOF'\nx = 1 & 2\nEOF\ngit diff -- \"$D/f.py\"\nbash \"$D/run.sh\""], "expect": false, "note": "R4 P2-4: quoted variable pathspec after -- on readonly git diff"}
+{"args": ["cat > f.py <<'EOF'\n:; echo child &\nEOF\ngit diff --no-index -I -- --output=run.sh /dev/null f.py\nbash run.sh"], "expect": true, "note": "attack R5 P1-2: git -I consuming -- before --output=run.sh"}

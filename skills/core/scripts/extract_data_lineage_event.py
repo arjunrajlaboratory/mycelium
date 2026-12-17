@@ -1313,15 +1313,46 @@ def _literal_statement(command: str, start: int) -> tuple[str | None, bool]:
 
 
 _ZSH_PARAM_MOD_CHARS = frozenset("#+~=^")
-_SCALAR_SPECIAL_PARAM_CHARS = frozenset("?#$!-_" )
+_SCALAR_SPECIAL_PARAM_CHARS = frozenset("?#$!-_")
 _ALL_SPECIAL_PARAM_CHARS = frozenset("@*?#$!-_")
+
+
+def _scan_braced_plain_param_end(text: str, lbrace_pos: int) -> int | None:
+    """If ``text[lbrace_pos:]`` is a plain braced scalar parameter
+    (``{IDENT}``, ``{0}``..``{99}``, or ``{?}``/``{#}``/``{$}``/``{!}``/
+    ``{-}``/``{_}`` — never ``{@}``, ``{*}``, ``{x:=...}``, ``{x[...]}``,
+    or zsh flags ``{(e)X}``), return the offset immediately after ``}``;
+    else None."""
+    n = len(text)
+    k = lbrace_pos + 1
+    if k >= n:
+        return None
+    if _is_ident_start(text[k]):
+        k += 1
+        while k < n and _is_ident_char(text[k]):
+            k += 1
+    elif "0" <= text[k] <= "9":
+        k += 1
+        while k < n and "0" <= text[k] <= "9":
+            k += 1
+    elif text[k] in _SCALAR_SPECIAL_PARAM_CHARS:
+        k += 1
+    else:
+        return None
+    if k >= n or text[k] != "}":
+        return None
+    return k + 1
 
 
 def _scan_dollar_param_end(text: str, dollar_pos: int) -> int | None:
     """If ``text[dollar_pos:]`` begins an unbraced parameter expansion
-    (``$IDENT``, ``$0``, ``$1``, ``$?``, or zsh modified forms like ``$#x``,
-    ``$~x``, ``$=x``, ``$+x``, ``$^x``), return the offset immediately after
-    the parameter token; else None."""
+    (``$IDENT``, ``$0``, ``$1``, ``$?``, ``$$``, or zsh modified forms like
+    ``$#x``, ``$~x``, ``$=x``, ``$+x``, ``$^x``), return the offset
+    immediately after the parameter token; else None.
+
+    Never skips over a subsequent ``$`` (or ``{``/``(``/quote) after a zsh
+    modifier char so adjacent expansions like ``$+$x[Y]`` or ``$+${D::=1}``
+    are always scanned starting at the second ``$``."""
     n = len(text)
     j = dollar_pos + 1
     if j >= n:
@@ -1343,9 +1374,9 @@ def _scan_dollar_param_end(text: str, dollar_pos: int) -> int | None:
         while j < n and "0" <= text[j] <= "9":
             j += 1
         return j
-    if ch in _ALL_SPECIAL_PARAM_CHARS:
+    if ch in _ALL_SPECIAL_PARAM_CHARS and (not saw_mod or ch != "$"):
         return j + 1
-    if saw_mod and text[dollar_pos + 1] == "#":
+    if saw_mod and ch not in ("$", "{", "(", "`", "'", '"') and text[dollar_pos + 1] == "#":
         return dollar_pos + 2
     return None
 
@@ -1469,15 +1500,10 @@ def _first_assigning_expansion_offset(
                 if nxt == "(" and i + 2 < n and visible[i + 2] == "(":
                     return _cap(i)
                 if nxt == "{":
-                    j = i + 2
-                    if j >= n or not _is_ident_start(visible[j]):
+                    braced_end = _scan_braced_plain_param_end(visible, i + 1)
+                    if braced_end is None:
                         return _cap(i)
-                    j += 1
-                    while j < n and _is_ident_char(visible[j]):
-                        j += 1
-                    if j >= n or visible[j] != "}":
-                        return _cap(i)
-                    i = j + 1
+                    i = braced_end
                     continue
                 param_end = _scan_dollar_param_end(visible, i)
                 if param_end is not None:
@@ -1535,15 +1561,10 @@ def _first_assigning_expansion_offset(
             if nxt == "(" and i + 2 < n and visible[i + 2] == "(":
                 return _cap(q_start)
             if nxt == "{":
-                j = i + 2
-                if j >= n or not _is_ident_start(visible[j]):
+                braced_end = _scan_braced_plain_param_end(visible, i + 1)
+                if braced_end is None:
                     return _cap(q_start)
-                j += 1
-                while j < n and _is_ident_char(visible[j]):
-                    j += 1
-                if j >= n or visible[j] != "}":
-                    return _cap(q_start)
-                i = j + 1
+                i = braced_end
                 continue
             param_end = _scan_dollar_param_end(visible, i)
             if param_end is not None:
@@ -1704,24 +1725,10 @@ def _is_safe_test_operand(raw_tok: str) -> bool:
                         return False
                     nxt = raw_tok[j + 1]
                     if nxt == "{":
-                        k = j + 2
-                        if k >= n:
+                        braced_end = _scan_braced_plain_param_end(raw_tok, j + 1)
+                        if braced_end is None:
                             return False
-                        if _is_ident_start(raw_tok[k]):
-                            k += 1
-                            while k < n and _is_ident_char(raw_tok[k]):
-                                k += 1
-                        elif "0" <= raw_tok[k] <= "9":
-                            k += 1
-                            while k < n and "0" <= raw_tok[k] <= "9":
-                                k += 1
-                        elif raw_tok[k] in _SCALAR_SPECIAL_PARAM_CHARS:
-                            k += 1
-                        else:
-                            return False
-                        if k >= n or raw_tok[k] != "}":
-                            return False
-                        j = k + 1
+                        j = braced_end
                         continue
                     if _is_ident_start(nxt):
                         k = j + 2

@@ -4468,6 +4468,11 @@ _SAFE_SUBST_ASSIGN_RX = re.compile(
 _READONLY_GIT_SUBCMDS = frozenset({
     "status", "diff", "log", "rev-parse", "show", "branch",
 })
+_READONLY_GIT_ZERO_ARG_FLAGS = frozenset({
+    "--stat", "--numstat", "--shortstat", "--name-only", "--name-status",
+    "--cached", "--staged", "--short", "--porcelain", "--no-index",
+    "--quiet", "-q", "-s", "--oneline", "--all", "--list",
+})
 _SAFE_SET_FLAG_RX = re.compile(r"^-[eux]+$")
 
 
@@ -4881,15 +4886,9 @@ def _segment_is_safe_beside_dot_sh(
         if not args or arg_pairs[0][0] != arg_pairs[0][1] or args[0] not in _READONLY_GIT_SUBCMDS:
             return False
         after_double_dash = False
+        saw_unknown_flag = False
         for raw_a, top_a in arg_pairs[1:]:
             if "`" in raw_a:
-                return False
-            if after_double_dash:
-                continue
-            if raw_a == "--" and top_a == "--":
-                after_double_dash = True
-                continue
-            if "$" in raw_a:
                 return False
             deq = raw_a.replace("'", "").replace('"', "").replace("\\", "")
             if (
@@ -4897,6 +4896,15 @@ def _segment_is_safe_beside_dot_sh(
                 or deq.startswith(("--output=", "--config-env=", "-o", "-c"))
             ):
                 return False
+            if after_double_dash:
+                continue
+            if raw_a == "--" and top_a == "--" and not saw_unknown_flag:
+                after_double_dash = True
+                continue
+            if "$" in raw_a:
+                return False
+            if deq.startswith("-") and deq not in _READONLY_GIT_ZERO_ARG_FLAGS:
+                saw_unknown_flag = True
         return True
     if _SCRIPT_READER_RX.fullmatch(base) is not None and base.startswith("python"):
         if len(args) >= 2 and args[0] == "-m" and args[1] == "pytest":
