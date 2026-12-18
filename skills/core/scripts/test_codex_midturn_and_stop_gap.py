@@ -806,3 +806,380 @@ def test_format_lineage_gap_overlap_still_fails_closed_on_all_negative_controls(
         )
         assert msg.startswith("LINEAGE GAP:"), f"expected LINEAGE GAP for {(reason, obs_id)}, got {msg!r}"
         assert f"{reason} x1" in msg
+
+
+# ---------------------------------------------------------------------------
+# Codex CLI Review Round 1 Regressions (3 P1 + 5 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_stand_in_persisted_under_journal_lock_before_compaction_can_run(
+    repo: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #1: `.unresolved` must be written and `.snap` unlinked BEFORE the
+    journal lock is released, so an intervening compaction cannot drop the
+    `expire` record and let a late Post diff the stale snapshot."""
+    state = repo / ".mycelium"
+    now_s = time.time()
+    old_pre_ns = int((now_s - (io.CODEX_SAME_TURN_GRACE_SECONDS + 60.0)) * 1e9)
+    old_comp_s = now_s - (io.CODEX_SAME_TURN_GRACE_SECONDS + 20.0)
+    tr = _write_transcript(
+        codex_home,
+        _item_completed("exec-race", turn_id="turn-1", completed_at_s=old_comp_s),
+    )
+
+    io.pre(
+        state,
+        host="codex",
+        session=SID,
+        call_id="exec-race",
+        tool="Bash",
+        repo_root=repo,
+        snapshot=True,
+        command_checked=True,
+        turn_id="turn-1",
+    )
+    _backdate_pre_wall_ns(state, "exec-race", old_pre_ns)
+
+    snap = io.snapshot_path(state, "codex", SID, "exec-race")
+    stand_in = snap.with_name(snap.name[: -len(".snap")] + ".unresolved")
+    assert snap.exists()
+
+    # Probe the exact moment `_locked(journal_path)` exits!
+    real_locked = io._locked
+    observed_at_unlock: dict[str, bool] = {}
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def _spy_locked(path: Path):
+        with real_locked(path):
+            yield
+        if path == io.journal_path(state):
+            observed_at_unlock["stand_in_exists"] = stand_in.exists()
+            observed_at_unlock["snap_removed"] = not snap.exists()
+
+    monkeypatch.setattr(io, "_locked", _spy_locked)
+    closed = io.close_codex_completed(
+        state,
+        host="codex",
+        session=SID,
+        transcript=str(tr),
+        exclude="exec-new",
+        only_prior_turn="turn-1",
+        allow_same_turn_grace_seconds=io.CODEX_SAME_TURN_GRACE_SECONDS,
+    )
+    assert closed == ["exec-race"]
+    assert observed_at_unlock.get("stand_in_exists") is True
+    assert observed_at_unlock.get("snap_removed") is True
+
+
+def test_p1_2_and_p2_7_overlap_metadata_touch_and_incomplete_evidence_never_suppress(
+    repo: Path,
+) -> None:
+    """P1 #2 + P2 #7:
+    - Metadata-only touch (`modified` with `before.sha256=None`) MUST NOT satisfy
+      `covered_declared > 0` under `status="overlap"`.
+    - `rewritten`-only entry missing `before` MUST NOT satisfy `covered_declared > 0`.
+    - `overlapping=[{}]`, missing `journal.id`, `pre_seq == post_seq`, and
+      `after.hash_status == "unstable"` (even with a digest) MUST ALL fail closed."""
+    out_path, out_sha = _write_file(repo, "out/result.csv", "a,b\n1,2\n")
+    out_md5 = hashlib.md5(out_path.read_bytes()).hexdigest()
+    _write_declared(
+        repo,
+        [
+            {
+                "path": "out/result.csv",
+                "sha256": out_sha,
+                "hash_status": "matches-run",
+                "tool_hash": {"md5": out_md5},
+            }
+        ],
+    )
+
+    obs_touch = _make_obs(
+        repo,
+        "ov_touch",
+        status="overlap",
+        modified_raw=[
+            {
+                "path": "out/result.csv",
+                "before": {"sha256": None, "bytes": 10},
+                "after": {"sha256": out_sha, "bytes": 10, "hash_status": "hashed"},
+            }
+        ],
+    )
+    obs_rewritten_no_before = _make_obs(repo, "ov_rew", status="overlap")
+    obs_rewritten_no_before["changes"]["rewritten"] = [
+        {"path": "out/result.csv", "after": {"sha256": out_sha, "hash_status": "hashed"}}
+    ]
+    obs_empty_ov_dict = _make_obs(
+        repo, "ov_empty_dict", status="overlap", overlapping=[{}], created=[("out/result.csv", out_sha)]
+    )
+    obs_no_jid = _make_obs(
+        repo, "ov_no_jid", status="overlap", created=[("out/result.csv", out_sha)]
+    )
+    obs_no_jid["journal"].pop("id")
+    obs_eq_seq = _make_obs(
+        repo, "ov_eq_seq", status="overlap", created=[("out/result.csv", out_sha)]
+    )
+    obs_eq_seq["journal"]["post_seq"] = obs_eq_seq["journal"]["pre_seq"]
+    obs_unstable = _make_obs(
+        repo, "ov_unstable", status="overlap", created=[("out/result.csv", out_sha)]
+    )
+    obs_unstable["changes"]["created"][0]["after"]["hash_status"] = "unstable"
+
+    _write_obs_store(
+        repo,
+        [
+            obs_touch,
+            obs_rewritten_no_before,
+            obs_empty_ov_dict,
+            obs_no_jid,
+            obs_eq_seq,
+            obs_unstable,
+        ],
+    )
+    events = repo / ".mycelium" / "mycelium-data-events.tmp"
+    for cid in (
+        "ov_touch",
+        "ov_rew",
+        "ov_empty_dict",
+        "ov_no_jid",
+        "ov_eq_seq",
+        "ov_unstable",
+    ):
+        _write_events(
+            events,
+            [
+                {
+                    "kind": "skip",
+                    "skip_id": f"sk-{cid}",
+                    "skip_reason": "script-unreadable",
+                    "observation_id": f"codex:{cid}",
+                    "host_session_id": "s1",
+                }
+            ],
+        )
+        msg = edl.format_lineage_gap_from_stream(
+            events, repo_root=repo, state_dir=repo / ".mycelium"
+        )
+        assert msg.startswith("LINEAGE GAP:"), f"{cid} unexpectedly suppressed LINEAGE GAP!"
+
+
+def test_p1_3_duplicate_completions_validate_full_range_and_apply_grace_to_max(
+    codex_home: Path,
+) -> None:
+    """P1 #3:
+    - Completions at 84.9s and 85.1s (now=100.0s, grace=15.0s) must NOT qualify
+      in either order because max_ts=85.1s is only 14.9s old.
+    - Stepwise 0.8s increments (70.0, 70.8, 71.6 -> span 1.6s > 1.0s) MUST be
+      rejected as contradictory."""
+    tr1 = _write_transcript(
+        codex_home,
+        _item_completed("c-asc", turn_id="t1", completed_at_s=84.9),
+        _item_completed("c-asc", turn_id="t1", completed_at_s=85.1),
+        _item_completed("c-desc", turn_id="t1", completed_at_s=85.1),
+        _item_completed("c-desc", turn_id="t1", completed_at_s=84.9),
+        _item_completed("c-drift", turn_id="t1", completed_at_s=70.0),
+        _item_completed("c-drift", turn_id="t1", completed_at_s=70.8),
+        _item_completed("c-drift", turn_id="t1", completed_at_s=71.6),
+        _item_completed("c-ok", turn_id="t1", completed_at_s=84.0),
+        _item_completed("c-ok", turn_id="t1", completed_at_s=84.5),
+        name="2026/rollout-dup-ts.jsonl",
+    )
+    cands = {"c-asc", "c-desc", "c-drift", "c-ok"}
+    got = io.codex_transcript_completed(
+        str(tr1),
+        SID,
+        cands,
+        expected_turns={c: "t1" for c in cands},
+        same_turn_calls=cands,
+        same_turn_min_age_seconds=15.0,
+        now_s=100.0,
+    )
+    assert got == {"c-ok"}
+
+
+def test_p2_4_compaction_replay_and_stale_pre_predating_completion_fail_closed(
+    repo: Path, codex_home: Path
+) -> None:
+    """P2 #4:
+    - Replaying `Pre(a)` after `Pre(a), Post(a), Pre(b)` + compaction drops `a`
+      from `calls.ndjson` MUST NOT expire newer aged `b`.
+    - A stale `item_completed` predating candidate `c`'s own `Pre` wall time
+      MUST NOT close `c`."""
+    state = repo / ".mycelium"
+    now_s = time.time()
+    t_a_pre = now_s - 120.0
+    t_b_pre = now_s - 90.0
+    t_b_comp = now_s - 60.0
+    t_c_comp = now_s - 100.0
+    t_c_pre = now_s - 40.0  # c started AFTER t_c_comp (stale completion!)
+    tr = _write_transcript(
+        codex_home,
+        _item_completed("exec-b", turn_id="turn-1", completed_at_s=t_b_comp),
+        _item_completed("exec-c", turn_id="turn-1", completed_at_s=t_c_comp),
+    )
+
+    io.pre(state, host="codex", session=SID, call_id="exec-a", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="turn-1")
+    _backdate_pre_wall_ns(state, "exec-a", int(t_a_pre * 1e9))
+    io.post(state, host="codex", session=SID, call_id="exec-a", tool="Bash",
+            repo_root=repo, outcome="success", bash_exit=0, transcript=str(tr), turn_id="turn-1")
+
+    io.pre(state, host="codex", session=SID, call_id="exec-b", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="turn-1")
+    _backdate_pre_wall_ns(state, "exec-b", int(t_b_pre * 1e9))
+    io.pre(state, host="codex", session=SID, call_id="exec-c", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="turn-1")
+    _backdate_pre_wall_ns(state, "exec-c", int(t_c_pre * 1e9))
+
+    # Simulate compaction dropping exec-a's pre/post records while leaving floor > 0.
+    jpath = io.journal_path(state)
+    kept = [
+        json.dumps({"ev": "floor", "floor": 2, "seq": 0}),
+        *[
+            raw
+            for raw in jpath.read_text(encoding="utf-8").splitlines()
+            if raw.strip() and json.loads(raw).get("call") != "exec-a"
+        ],
+    ]
+    jpath.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    # 1. Replaying Pre(exec-a) after compaction must NOT close newer exec-b.
+    assert io.hook(state, repo, "codex", json.dumps({
+        "session_id": SID,
+        "turn_id": "turn-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-a",
+        "cwd": str(repo),
+        "transcript_path": str(tr),
+        "tool_input": {"command": "echo a"},
+    })) == 0
+    ivs = io._intervals(io._journal_records(jpath))
+    assert ivs[io.interval_key("codex", SID, "exec-b")].post_seq is None
+
+    # 2. Fresh Pre(exec-d) closes exec-b (comp > pre), NEVER exec-c (comp < pre)!
+    closed = io.close_codex_completed(
+        state,
+        host="codex",
+        session=SID,
+        transcript=str(tr),
+        exclude="exec-d",
+        only_prior_turn="turn-1",
+        allow_same_turn_grace_seconds=io.CODEX_SAME_TURN_GRACE_SECONDS,
+    )
+    assert closed == ["exec-b"]
+    ivs2 = io._intervals(io._journal_records(jpath))
+    assert ivs2[io.interval_key("codex", SID, "exec-c")].post_seq is None
+
+
+def test_p2_5_6_8_malformed_timestamps_identities_booleans_and_torn_or_escaped_lines(
+    repo: Path, codex_home: Path
+) -> None:
+    """P2 #5, #6, #8:
+    - 401-digit `completed_at_ms` must NOT raise OverflowError and must NOT block
+      unrelated valid prior-turn calls.
+    - Malformed offset `+00:99` must fail closed.
+    - `agent_id=[]` in `hook()` must NOT fall back to main agent.
+    - Boolean `wall_ns=True` / `seq=True` in journal must NOT pass positive checks.
+    - Torn `item_sta` prefix and JSON-escaped `item_started`/`CommandExecution`
+      after completion must fail closed."""
+    now_s = time.time()
+    old_comp_s = now_s - 60.0
+
+    # P2 #5: huge int + malformed offset alongside a valid prior-turn call
+    huge_rec = _item_completed("c-huge", turn_id="t2", completed_at_ms=10**400)
+    bad_off = _item_completed("c-badoff", turn_id="t2", timestamp="2026-01-01T00:00:00+00:99")
+    valid_prior = _item_completed("c-prior", turn_id="t1")
+    tr5 = _write_transcript(codex_home, huge_rec, bad_off, valid_prior, name="2026/r5.jsonl")
+    got5 = io.codex_transcript_completed(
+        str(tr5),
+        SID,
+        {"c-huge", "c-badoff", "c-prior"},
+        expected_turns={"c-huge": "t2", "c-badoff": "t2", "c-prior": "t1"},
+        same_turn_calls={"c-huge", "c-badoff"},
+        same_turn_min_age_seconds=15.0,
+        now_s=now_s,
+    )
+    assert got5 == {"c-prior"}
+
+    # P2 #8a: torn `item_sta` prefix after completion
+    tr8a = codex_home / "sessions" / "2026" / "r8a.jsonl"
+    tr8a.write_text(
+        json.dumps(_item_completed("c-torn", turn_id="t1", completed_at_s=old_comp_s))
+        + '\n{"type":"event_msg","payload":{"type":"item_sta\n',
+        encoding="utf-8",
+    )
+    assert io.codex_transcript_completed(
+        str(tr8a),
+        SID,
+        {"c-torn"},
+        expected_turns={"c-torn": "t1"},
+        same_turn_calls={"c-torn"},
+        same_turn_min_age_seconds=15.0,
+        now_s=now_s,
+    ) == set()
+
+    # P2 #8b: subsequent `item_started` with BOTH lifecycle strings JSON-escaped
+    tr8b = codex_home / "sessions" / "2026" / "r8b.jsonl"
+    tr8b.write_text(
+        json.dumps(_item_completed("c-esc", turn_id="t1", completed_at_s=old_comp_s))
+        + '\n{"type":"event_msg","payload":{"type":"\\u0069tem_started","thread_id":"'
+        + SID
+        + '","item":{"type":"\\u0043ommandExecution","id":"c-esc"}}}\n',
+        encoding="utf-8",
+    )
+    assert io.codex_transcript_completed(
+        str(tr8b),
+        SID,
+        {"c-esc"},
+        expected_turns={"c-esc": "t1"},
+        same_turn_calls={"c-esc"},
+        same_turn_min_age_seconds=15.0,
+        now_s=now_s,
+    ) == set()
+
+    # P2 #6a: `agent_id=[]` in hook() must NOT fall back to main agent and expire main calls
+    state = repo / ".mycelium"
+    tr6 = _write_transcript(
+        codex_home,
+        _item_completed("exec-main", turn_id="turn-1", completed_at_s=old_comp_s),
+        name="2026/r6.jsonl",
+    )
+    io.pre(state, host="codex", session=SID, call_id="exec-main", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="turn-1")
+    _backdate_pre_wall_ns(state, "exec-main", int((now_s - 120.0) * 1e9))
+    assert io.hook(state, repo, "codex", json.dumps({
+        "session_id": SID,
+        "agent_id": [],
+        "turn_id": "turn-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-bad-agent",
+        "cwd": str(repo),
+        "transcript_path": str(tr6),
+        "tool_input": {"command": "echo bad"},
+    })) == 0
+    ivs6 = io._intervals(io._journal_records(io.journal_path(state)))
+    assert ivs6[io.interval_key("codex", SID, "exec-main")].post_seq is None
+
+    # P2 #6b: boolean wall_ns=True and seq=True must fail closed (never produce valid intervals)
+    with pytest.raises(ValueError):
+        io._intervals([
+            {
+                "seq": True, "ev": "pre", "call": "c-bool-seq", "host": "codex",
+                "session": SID, "tool": "Bash", "wall_ns": 1000,
+                "command_checked": True, "turn_id": "t1",
+            },
+        ])
+    with pytest.raises(ValueError):
+        io._intervals([
+            {
+                "seq": 5, "ev": "pre", "call": "c-bool-wall", "host": "codex",
+                "session": SID, "tool": "Bash", "wall_ns": True,
+                "command_checked": True, "turn_id": "t1",
+            },
+        ])

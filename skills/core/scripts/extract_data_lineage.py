@@ -1320,15 +1320,24 @@ def _is_clean_covered_script_unreadable(
         if len(overlapping) != 0:
             return False
     else:
-        if len(overlapping) == 0 or not all(isinstance(item, dict) for item in overlapping):
+        if len(overlapping) == 0 or not all(
+            isinstance(item, dict)
+            and all(
+                isinstance(item.get(k), str) and bool(item.get(k))
+                for k in ("host", "session", "call", "tool")
+            )
+            for item in overlapping
+        ):
             return False
     journal = obs.get("journal")
     if (
         not isinstance(journal, dict)
+        or not isinstance(journal.get("id"), str)
+        or not journal["id"]
         or type(journal.get("pre_seq")) is not int
         or journal["pre_seq"] <= 0
         or type(journal.get("post_seq")) is not int
-        or journal["post_seq"] < journal["pre_seq"]
+        or journal["post_seq"] <= journal["pre_seq"]
         or journal.get("expired") is not False
     ):
         return False
@@ -1382,12 +1391,14 @@ def _is_clean_covered_script_unreadable(
         why = entry.get("why")
         if not isinstance(why, str) or why in _DISQUALIFYING_UNWATCHED_REASONS:
             return False
-    written: list[Any] = list(changes["created"]) + list(changes["modified"])
+    written: list[tuple[str, Any]] = [
+        ("created", e) for e in changes["created"]
+    ] + [("modified", e) for e in changes["modified"]]
     rewritten = changes.get("rewritten")
     if rewritten is not None:
         if not isinstance(rewritten, list):
             return False
-        written.extend(rewritten)
+        written.extend(("rewritten", e) for e in rewritten)
     if not written:
         # Zero-write overlap stays fail-closed (no affirmative matches-run
         # declared output covers what happened during the overlap).
@@ -1400,7 +1411,7 @@ def _is_clean_covered_script_unreadable(
         return False
     folded_index: dict[str, list[str]] | None = None
     covered_declared = 0
-    for entry in written:
+    for bucket, entry in written:
         if not isinstance(entry, dict):
             return False
         rel = declared_note._relative(entry.get("path"))
@@ -1409,14 +1420,30 @@ def _is_clean_covered_script_unreadable(
         if declared_note._bookkeeping(rel):
             continue
         after = entry.get("after")
-        sha = after.get("sha256") if isinstance(after, dict) else None
+        if not isinstance(after, dict):
+            return False
+        after_status = after.get("hash_status")
+        if after_status is not None and after_status != "hashed":
+            return False
+        sha = after.get("sha256")
         if not isinstance(sha, str) or not declared_note._SHA.match(sha):
             return False
         before = entry.get("before")
-        if isinstance(before, dict) and before.get("sha256") == sha:
+        before_sha = before.get("sha256") if isinstance(before, dict) else None
+        if isinstance(before_sha, str) and before_sha == sha:
             continue
+        # Under `overlap`, only newly created files or modified/rewritten files
+        # with an affirmative proven before-SHA != after-SHA count as covered
+        # writes (metadata-only touches with `before.sha256=None` or rewritten
+        # entries missing `before` cannot satisfy `covered_declared > 0`).
+        affirmative_change = bucket == "created" or (
+            isinstance(before_sha, str)
+            and bool(declared_note._SHA.match(before_sha))
+            and before_sha != sha
+        )
         if sha in declared_outputs.get(rel, set()):
-            covered_declared += 1
+            if affirmative_change:
+                covered_declared += 1
             continue
         # Only accept a case/Unicode-folded alternate spelling when the OS
         # confirms both paths refer to the exact same file on disk.
@@ -1432,7 +1459,8 @@ def _is_clean_covered_script_unreadable(
         )
         if not matched_alias:
             return False
-        covered_declared += 1
+        if affirmative_change:
+            covered_declared += 1
     if status == "overlap" and covered_declared == 0:
         return False
     return True
