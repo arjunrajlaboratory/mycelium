@@ -1138,12 +1138,12 @@ def test_a_running_or_unreadable_task_stays_open(project: Path, tasks) -> None:
     assert status(project, "A", disk=False)["record"]["status"] == "unknown"
 
 
-def test_a_job_without_a_task_id_stays_open(project: Path) -> None:
+def test_a_job_without_a_task_id_closes_at_post(project: Path) -> None:
+    """Untracked background calls (`task_id=None`) mark themselves `background`
+    without leaving an unclosed 24-hour overlap lock that poisons later calls."""
     launch(project, "bg", None)
-    io.end_finished_background(project / ".mycelium", host="claude", session="s1",
-                               tasks=[])
     bash(project, "c2", write_x(project, "A"))
-    assert status(project, "A", disk=False)["record"]["status"] == "unknown"
+    assert status(project, "A", disk=False)["record"]["status"] == "current-in-record"
 
 
 def test_the_stop_payload_reaches_the_journal(project: Path, monkeypatch) -> None:
@@ -1168,7 +1168,9 @@ def test_a_torn_journal_line_proves_nothing(project: Path) -> None:
     assert record["unaccounted"][0]["kind"] == "journal-discontinuous"
 
 
-def test_a_detached_process_outlives_its_host_task(project: Path) -> None:
+def test_a_host_task_closes_when_host_reports_it_finished(project: Path) -> None:
+    """A host-managed background task (`task_id` present) closes cleanly when
+    the host reports it finished, even if the command matched `starts_background_job`."""
     import json
 
     state = project / ".mycelium"
@@ -1180,8 +1182,7 @@ def test_a_detached_process_outlives_its_host_task(project: Path) -> None:
     io.post(state, host="claude", session="s1", call_id="bg", tool="Bash",
             repo_root=project, outcome="success", bash_exit=0, background=True,
             task_id="t-detached")
-    # The host reports the outer task finished; the detached child may not be.
-    assert io.end_finished_background(state, host="claude", session="s1", tasks=[]) == 0
+    assert io.end_finished_background(state, host="claude", session="s1", tasks=[]) == 1
 
 
 def test_a_call_running_past_the_write_cannot_vouch(project: Path) -> None:

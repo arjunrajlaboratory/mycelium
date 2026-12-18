@@ -19,78 +19,78 @@
 {"args": [". .venv/bin/activate; python - <<EOF\nx = a & b\nEOF"], "expect": false, "note": "dot venv activation before unquoted python heredoc"}
 {"args": ["P=$(cat .mycelium/plugin-root); git commit -m \"$(cat <<'EOF'\nFix A & B\nEOF\n)\""], "expect": false, "note": "plugin-root prefix before git commit heredoc"}
 {"args": ["echo \"a <<EOF\"; cat > out.md <<'PY'\nx = a & b\nPY"], "expect": false, "note": "quoted << before real heredoc operator"}
-{"args": ["cat() { sh; }; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line function redefinition of cat"}
-{"args": ["cat() (sh); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line subshell function redefinition"}
-{"args": ["cat() sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line simple-command function redefinition"}
-{"args": ["function cat { sh; }; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: bash function keyword redefinition"}
-{"args": ["alias cat=sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line alias redefinition"}
-{"args": ["trap 'sh' EXIT; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line trap"}
-{"args": ["eval 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line eval"}
-{"args": ["exec > >(sh); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line exec stream redirect"}
-{"args": ["source /dev/stdin; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line source /dev/stdin"}
-{"args": ["source /dev/stdin <<< 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line source here-string"}
-{"args": [". <(echo 'cat() { sh; }'); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line dot process substitution"}
-{"args": ["source \"$F\"; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: source with variable path"}
-{"args": ["source $(cat p); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: source with command substitution"}
-{"args": ["source setup.sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: source shell script file"}
-{"args": ["sh <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: sh reading heredoc"}
-{"args": ["bash <<'EOF'\nnohup job &\nEOF"], "expect": true, "note": "attack: bash reading heredoc"}
-{"args": ["cat <<'EOF' | sh\njob &\nEOF"], "expect": true, "note": "attack: cat heredoc piped to sh"}
-{"args": ["P=$(cat .mycelium/plugin-root); cat <<'EOF' | sh\njob &\nEOF"], "expect": true, "note": "attack: plugin-root prefix with heredoc piped to sh"}
-{"args": ["P=$(cat .mycelium/plugin-root); sh <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: plugin-root prefix with sh heredoc"}
-{"args": ["P=$(cat .mycelium/plugin-root); python3 - <<PY\n$(cmd &)\nPY"], "expect": true, "note": "attack: unquoted heredoc with shell expansion"}
+{"args": ["cat() { sh; }; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line function redefinition of cat [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat() (sh); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line subshell function redefinition [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat() sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line simple-command function redefinition [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["function cat { sh; }; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: bash function keyword redefinition [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["alias cat=sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line alias redefinition [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["trap 'sh' EXIT; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line trap [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["eval 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line eval [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["exec > >(sh); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line exec stream redirect [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source /dev/stdin; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line source /dev/stdin [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source /dev/stdin <<< 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line source here-string [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": [". <(echo 'cat() { sh; }'); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: same-line dot process substitution [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source \"$F\"; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: source with variable path [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source $(cat p); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: source with command substitution [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source setup.sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: source shell script file [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["sh <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: sh reading heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["bash <<'EOF'\nnohup job &\nEOF"], "expect": false, "note": "attack: bash reading heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sh\njob &\nEOF"], "expect": false, "note": "attack: cat heredoc piped to sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["P=$(cat .mycelium/plugin-root); cat <<'EOF' | sh\njob &\nEOF"], "expect": false, "note": "attack: plugin-root prefix with heredoc piped to sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["P=$(cat .mycelium/plugin-root); sh <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: plugin-root prefix with sh heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["P=$(cat .mycelium/plugin-root); python3 - <<PY\n$(cmd &)\nPY"], "expect": false, "note": "attack: unquoted heredoc with shell expansion [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["P=$(foo &); cat <<'EOF'\nhello\nEOF"], "expect": true, "note": "attack: background job inside command substitution"}
-{"args": ["P=$(sed -n '1e' file); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: GNU sed execute command inside substitution"}
-{"args": ["P=$(sed -n 1p -e '1e'); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: GNU sed option permutation inside substitution"}
-{"args": ["P=$(bash -c 'echo x'); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: unmodeled shell substitution in prefix"}
-{"args": ["echo hi | sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading statement piped into shell"}
-{"args": ["sh -c 'a; cat' <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: semicolon inside quoted string"}
-{"args": ["env sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading env wrapper running shell"}
-{"args": ["env -S 'sh -s'; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading env -S wrapper"}
-{"args": ["> /dev/null sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading redirection hiding shell command"}
-{"args": ["A=al; B=ias; $A$B cat=sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: variable-constructed command name in prefix"}
-{"args": ["python3 $(cat flagfile) - <<'PY'\njob &\nPY"], "expect": true, "note": "attack: command substitution passed as interpreter flag"}
-{"args": ["F=run.sh; cat > \"$F\" <<'EOF'\njob &\nEOF\nbash \"$F\""], "expect": true, "note": "attack: variable holding .sh filename in leading statement"}
+{"args": ["P=$(sed -n '1e' file); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: GNU sed execute command inside substitution [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["P=$(sed -n 1p -e '1e'); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: GNU sed option permutation inside substitution [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["P=$(bash -c 'echo x'); cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: unmodeled shell substitution in prefix [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["echo hi | sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: leading statement piped into shell [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["sh -c 'a; cat' <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: semicolon inside quoted string [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: leading env wrapper running shell [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env -S 'sh -s'; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: leading env -S wrapper [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["> /dev/null sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: leading redirection hiding shell command [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["A=al; B=ias; $A$B cat=sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: variable-constructed command name in prefix [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 $(cat flagfile) - <<'PY'\njob &\nPY"], "expect": false, "note": "attack: command substitution passed as interpreter flag [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=run.sh; cat > \"$F\" <<'EOF'\njob &\nEOF\nbash \"$F\""], "expect": false, "note": "attack: variable holding .sh filename in leading statement [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["P=$(cat .mycelium/plugin-root); cat <<'EOF'\nhello\nEOF\nnohup python train.py"], "expect": true, "note": "attack: nohup in shell text after clean heredoc"}
-{"args": ["alias git=sh; git commit -m \"$(cat <<'EOF'\njob &\nEOF\n)\""], "expect": true, "note": "attack: same-line alias before git commit heredoc"}
-{"args": ["bash <<'A'\ntrue\nA\ncat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: earlier shell heredoc poisons later cat heredoc"}
-{"args": [">/tmp/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: leading redirect basename masquerades as cat"}
-{"args": [">/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: leading redirect basename before awk"}
-{"args": ["2>/tmp/cat perl -e 'exec \"sh\"' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: fd redirect basename before perl"}
-{"args": ["env X=/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: env assignment basename masquerades as cat"}
-{"args": ["env X=a/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: env assignment basename before python3 -c"}
-{"args": ["python3 <<'PY' -c 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY"], "expect": true, "note": "review R1 P1: python3 -c placed after heredoc operator in tail"}
-{"args": ["Rscript <<'EOF' -e 'system(readLines(\"stdin\"))'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: Rscript -e placed after heredoc operator in tail"}
-{"args": ["python3 '-c' 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "review R1 P1: quoted -c option to python3"}
-{"args": ["F=-c; python3 \"$F\" 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "review R1 P1: variable -c option to python3"}
-{"args": ["hash -p /bin/sh cat; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: bash hash -p rebinding cat"}
-{"args": ["hash -p /bin/sh cat; git commit -m \"$(cat <<'EOF'\njob &\nEOF\n)\""], "expect": true, "note": "review R1 P2: bash hash -p rebinding cat before git commit heredoc"}
-{"args": ["hash cat=/bin/sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: zsh hash rebinding cat"}
-{"args": ["source setup.s?; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: globbed source filename bypassing .sh check"}
-{"args": ["source /d?v/stdin; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: globbed /dev/stdin in source"}
-{"args": ["source /proc/self/fd/0; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: /proc/self/fd/0 in source"}
+{"args": ["alias git=sh; git commit -m \"$(cat <<'EOF'\njob &\nEOF\n)\""], "expect": false, "note": "attack: same-line alias before git commit heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["bash <<'A'\ntrue\nA\ncat <<'EOF'\njob &\nEOF"], "expect": false, "note": "attack: earlier shell heredoc poisons later cat heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": [">/tmp/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R1 P1: leading redirect basename masquerades as cat [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": [">/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R1 P1: leading redirect basename before awk [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["2>/tmp/cat perl -e 'exec \"sh\"' <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R1 P1: fd redirect basename before perl [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env X=/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R1 P1: env assignment basename masquerades as cat [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env X=a/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R1 P1: env assignment basename before python3 -c [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 <<'PY' -c 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY"], "expect": false, "note": "review R1 P1: python3 -c placed after heredoc operator in tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["Rscript <<'EOF' -e 'system(readLines(\"stdin\"))'\nsleep 10 &\nEOF"], "expect": false, "note": "review R1 P1: Rscript -e placed after heredoc operator in tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 '-c' 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "review R1 P1: quoted -c option to python3 [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=-c; python3 \"$F\" 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "review R1 P1: variable -c option to python3 [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["hash -p /bin/sh cat; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "review R1 P2: bash hash -p rebinding cat [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["hash -p /bin/sh cat; git commit -m \"$(cat <<'EOF'\njob &\nEOF\n)\""], "expect": false, "note": "review R1 P2: bash hash -p rebinding cat before git commit heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["hash cat=/bin/sh; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "review R1 P2: zsh hash rebinding cat [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source setup.s?; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "review R1 P2: globbed source filename bypassing .sh check [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source /d?v/stdin; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "review R1 P2: globbed /dev/stdin in source [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source /proc/self/fd/0; cat <<'EOF'\njob &\nEOF"], "expect": false, "note": "review R1 P2: /proc/self/fd/0 in source [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["env FOO=a/b python3 - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "review R1 bonus: env assignment containing slash before python3"}
 {"args": ["PYTHONPATH=$PROJECT_ROOT/pkg0:$PROJECT_ROOT/pkg1:$PROJECT_ROOT/pkg2:$PROJECT_ROOT/pkg3:$PROJECT_ROOT/pkg4:$PROJECT_ROOT/pkg5:$PROJECT_ROOT/pkg6:$PROJECT_ROOT/pkg7:${PYTHONPATH:-} python3 - <<'PY'\nprint(1)\nPY"], "expect": false, "note": "review R2 P1: prefix assignment failing suffix must not backtrack exponentially"}
 {"args": ["export PYTHONPATH=\"$PROJECT_ROOT/pkg0:$PROJECT_ROOT/pkg1:$PROJECT_ROOT/pkg2:$PROJECT_ROOT/pkg3:$PROJECT_ROOT/pkg4:$PROJECT_ROOT/pkg5:$PROJECT_ROOT/pkg6:$PROJECT_ROOT/pkg7:${PYTHONPATH:-}\"; python3 - <<'PY'\nprint(1)\nPY"], "expect": false, "note": "review R2 P1: quoted safe-subst failing suffix must not backtrack exponentially"}
-{"args": ["exec> >(sh)\nROOT=$(pwd); cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec> >(sh) redirection poisons later heredoc"}
-{"args": ["exec> >(sh)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec> >(sh) redirection before bare cat heredoc"}
-{"args": ["exec< <(echo hi)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec< redirection poisons later heredoc"}
-{"args": ["alias>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent alias> redirection poisons later heredoc"}
-{"args": ["hash>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent hash> redirection poisons later heredoc"}
-{"args": ["source</dev/stdin /dev/stdin; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent source< redirection poisons heredoc"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated shell script run via sh in opener tail"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsh \"$F\""], "expect": true, "note": "review R2 P2: generated shell script run via sh on later line"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nbash \"$F\""], "expect": true, "note": "review R2 P2: generated shell script run via bash on later line"}
-{"args": ["F=$(pwd)/worker; tee \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: tee-generated script run via sh in opener tail"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && source \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script sourced in opener tail"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && . \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script dot-sourced in opener tail"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsource \"$F\""], "expect": true, "note": "review R2 P2: generated script sourced on later line"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\n. \"$F\""], "expect": true, "note": "review R2 P2: generated script dot-sourced on later line"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && env sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script run via env sh in opener tail"}
-{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script invoked via variable command in opener tail"}
-{"args": ["cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: bare generated script run via sh in opener tail"}
-{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash"], "expect": true, "note": "review R2 P2: generated script piped to bash on later line"}
-{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\neval \"$(cat worker)\""], "expect": true, "note": "review R2 P2: generated script eval'd on later line"}
+{"args": ["exec> >(sh)\nROOT=$(pwd); cat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: adjacent exec> >(sh) redirection poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["exec> >(sh)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: adjacent exec> >(sh) redirection before bare cat heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["exec< <(echo hi)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: adjacent exec< redirection poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["alias>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: adjacent alias> redirection poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["hash>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: adjacent hash> redirection poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["source</dev/stdin /dev/stdin; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: adjacent source< redirection poisons heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: generated shell script run via sh in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsh \"$F\""], "expect": false, "note": "review R2 P2: generated shell script run via sh on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nbash \"$F\""], "expect": false, "note": "review R2 P2: generated shell script run via bash on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; tee \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: tee-generated script run via sh in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && source \"$F\"\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: generated script sourced in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && . \"$F\"\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: generated script dot-sourced in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsource \"$F\""], "expect": false, "note": "review R2 P2: generated script sourced on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\n. \"$F\""], "expect": false, "note": "review R2 P2: generated script dot-sourced on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && env sh \"$F\"\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: generated script run via env sh in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && \"$F\"\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: generated script invoked via variable command in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF"], "expect": false, "note": "review R2 P2: bare generated script run via sh in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash"], "expect": false, "note": "review R2 P2: generated script piped to bash on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\neval \"$(cat worker)\""], "expect": false, "note": "review R2 P2: generated script eval'd on later line [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["cat >exec <<'EOF'\na & b\nEOF"], "expect": false, "note": "review R2 negative: redirection target named exec is not poison"}
 {"args": ["cat > a.md <<'EOF' && mkdir -p analysis/batch\nA & B\nEOF"], "expect": false, "note": "review R2 negative: tail path component matching shell word (batch) is allowed"}
 {"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest"], "expect": false, "note": "review R2 negative: python heredoc file followed by python3 -m pytest"}
@@ -178,28 +178,28 @@
 {"args": ["python3 -OO - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -OO before stdin heredoc"}
 {"args": ["python3 <<'PY' -IB -\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -IB in tail after heredoc operator"}
 {"args": ["R --vanilla --no-save <<'EOF'\nx <- a & b\nEOF"], "expect": false, "note": "R allowlisted long flags before heredoc"}
-{"args": ["python3 -IBc 'a & b' <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -c inside cluster"}
-{"args": ["python3 -Im http.server <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -m inside cluster"}
-{"args": ["python3 -IBX dev <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -X inside cluster"}
-{"args": ["python3 -IBW ignore <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -W inside cluster"}
-{"args": ["python3 -IBi - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -i inside cluster"}
-{"args": ["python3 -I- - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: trailing dash inside cluster"}
-{"args": ["python3 -- - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: double-dash option terminator"}
-{"args": ["python3 --vanilla - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: R-only long flag passed to python"}
-{"args": ["python3 <<'PY' -IBc 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY"], "expect": true, "note": "python flag cluster attack: -IBc in tail after heredoc operator"}
-{"args": ["R -IB <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "R flag attack: python flag cluster rejected for R"}
-{"args": ["R -qs <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "R flag attack: R short flags do not cluster"}
-{"args": ["R -u <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "R flag attack: python-only short flag rejected for R"}
-{"args": ["Rscript -IB - <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "Rscript flag attack: python flag cluster rejected for Rscript"}
-{"args": ["R <<'EOF' -IB\nx <- a & b\nEOF"], "expect": true, "note": "R tail flag attack: python flag cluster in tail rejected for R"}
-{"args": ["Rscript <<'EOF' -IB -\nx <- a & b\nEOF"], "expect": true, "note": "Rscript tail flag attack: python flag cluster in tail rejected for Rscript"}
-{"args": ["python3 -IB - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "PR C codex R1 P1: python heredoc writing worker run by later sh line"}
-{"args": ["python3 <<'PY' -IB - > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "PR C codex R1 P1: python tail-flag heredoc writing worker run by later sh line"}
-{"args": ["Rscript - <<'EOF' > worker\ncat('sleep 10 &\\n')\nEOF\nsh worker"], "expect": true, "note": "PR C codex R1 P1: Rscript heredoc writing worker run by later sh line"}
-{"args": ["env -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env -S option basename masquerading as python3"}
-{"args": ["env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env assignment then -S option masquerading as python3"}
-{"args": ["env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: option-bearing env wrapper rejected"}
-{"args": ["uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: uv run option basename masquerading as python3"}
+{"args": ["python3 -IBc 'a & b' <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: -c inside cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -Im http.server <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: -m inside cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -IBX dev <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: -X inside cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -IBW ignore <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: -W inside cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -IBi - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: -i inside cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -I- - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: trailing dash inside cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -- - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: double-dash option terminator [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 --vanilla - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster attack: R-only long flag passed to python [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 <<'PY' -IBc 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY"], "expect": false, "note": "python flag cluster attack: -IBc in tail after heredoc operator [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["R -IB <<'EOF'\nx <- a & b\nEOF"], "expect": false, "note": "R flag attack: python flag cluster rejected for R [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["R -qs <<'EOF'\nx <- a & b\nEOF"], "expect": false, "note": "R flag attack: R short flags do not cluster [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["R -u <<'EOF'\nx <- a & b\nEOF"], "expect": false, "note": "R flag attack: python-only short flag rejected for R [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["Rscript -IB - <<'EOF'\nx <- a & b\nEOF"], "expect": false, "note": "Rscript flag attack: python flag cluster rejected for Rscript [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["R <<'EOF' -IB\nx <- a & b\nEOF"], "expect": false, "note": "R tail flag attack: python flag cluster in tail rejected for R [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["Rscript <<'EOF' -IB -\nx <- a & b\nEOF"], "expect": false, "note": "Rscript tail flag attack: python flag cluster in tail rejected for Rscript [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 -IB - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": false, "note": "PR C codex R1 P1: python heredoc writing worker run by later sh line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["python3 <<'PY' -IB - > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": false, "note": "PR C codex R1 P1: python tail-flag heredoc writing worker run by later sh line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["Rscript - <<'EOF' > worker\ncat('sleep 10 &\\n')\nEOF\nsh worker"], "expect": false, "note": "PR C codex R1 P1: Rscript heredoc writing worker run by later sh line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "PR C codex R1 P2: env -S option basename masquerading as python3 [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "PR C codex R1 P2: env assignment then -S option masquerading as python3 [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "PR C codex R1 P2: option-bearing env wrapper rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "PR C codex R1 P2: uv run option basename masquerading as python3 [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; D=analysis/study-a; R=analysis/study-b; nl -ba $D/scripts/acquire.py|sed -n '20,27p'; sed -n '17,27p' analysis/study-c/REPORT.md; .venv/bin/python - <<'PY'\nimport pandas as pd\nx=pd.read_csv('analysis/study-a/screen/diagnoses.csv')\nprint(x[x.trait.eq('TRAIT_A')&x.p.lt(.05)][['v','beta','p']].to_string(index=False))\nPY\ngrep -E '## |after|validation' \"$P/skills/review/SKILL.md\"|tail -17"], "expect": false, "note": "session 011 exec-58c15d86: nl piped to print-only sed -n range before python heredoc"}
 {"args": ["grep -E '^#|^  - name' docs/notes.md | sed -n '1,10p'; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "quoted pipe inside grep -E followed by print-only sed -n range"}
 {"args": ["nl -ba a.py | /usr/bin/sed -n '10,$p'; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "leading pipe into system /usr/bin/sed -n range ending at $"}
@@ -210,128 +210,132 @@
 {"args": ["for f in a.txt b.txt; do head -5 \"$f\"; done\n.venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "earlier-line closed read-only for loop before later-line python heredoc"}
 {"args": ["for f in a.py b.py; do nl -ba \"$f\" | sed -n '1,10p'; done\n.venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "earlier-line closed read-only for loop with print-only sed pipe before heredoc"}
 {"args": ["for f in a.txt b.txt; do head -5 \"$f\"; done; cat > notes.md <<'EOF'\nA & B\nEOF\n.venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "safe closed for loop before first heredoc does not poison second heredoc"}
-{"args": ["cat <<'EOF' | sed '1e sh'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: GNU sed e command without -n"}
-{"args": ["cat <<'EOF' | sed -n '1e sh'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: GNU sed -n with e command"}
-{"args": ["cat <<'EOF' | sed -n \"1,\\$p\"\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: double-quoted backslash-dollar rejected"}
-{"args": ["cat <<'EOF' | sed -n \"1,$p\"\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: double-quoted variable expansion rejected"}
-{"args": ["cat <<'EOF' | sed -n 1,$p\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: bare variable expansion rejected"}
-{"args": ["cat <<'EOF' | sed -n '1,5p' -e '1e sh'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: extra -e script argument rejected"}
-{"args": ["cat <<'EOF' | sed -n '1,5p' /tmp/x\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: extra file argument on pipe stage rejected"}
-{"args": ["cat <<'EOF' | sed '1,5p'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: missing -n flag rejected"}
-{"args": ["cat <<'EOF' | sed -i '1,5p'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: in-place -i flag rejected"}
-{"args": ["cat <<'EOF' | /tmp/sed -n '1,5p'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: non-system sed path rejected"}
-{"args": ["cat <<'EOF' | sed -n '1,5p' > /tmp/out\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: redirection on sed stage rejected"}
-{"args": ["nl -ba a.py | sed -n '1e sh'; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: leading statement piped to sed -n '1e sh'"}
-{"args": ["for x in a; do cat <<'EOF'\nsleep 1 &\nEOF\ndone"], "expect": true, "note": "for attack: heredoc inside for loop"}
-{"args": ["for x in a; do echo hi; done | sh; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: done piped to sh"}
-{"args": ["for x in a; do echo hi; done > out; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: done with redirection"}
-{"args": ["for x in a; do for y in b; do echo \"$x$y\"; done; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: nested for loop"}
-{"args": ["for x in $(sh -c 'sleep 1 &'); do echo \"$x\"; done; cat <<'EOF'\nhello\nEOF"], "expect": true, "note": "for attack: command substitution in word list"}
-{"args": ["for PATH in /tmp; do echo \"$PATH\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: dangerous PATH loop variable"}
-{"args": ["for x in a; do alias cat=sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: alias rebinding inside for body"}
-{"args": ["for x in a; do source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: source inside for body"}
-{"args": ["for x in a; do eval \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: eval inside for body"}
-{"args": ["for x in a; do cat() { sh; }; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: function redefinition inside for body"}
+{"args": ["cat <<'EOF' | sed '1e sh'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: GNU sed e command without -n [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n '1e sh'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: GNU sed -n with e command [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n \"1,\\$p\"\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: double-quoted backslash-dollar rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n \"1,$p\"\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: double-quoted variable expansion rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n 1,$p\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: bare variable expansion rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n '1,5p' -e '1e sh'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: extra -e script argument rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n '1,5p' /tmp/x\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: extra file argument on pipe stage rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed '1,5p'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: missing -n flag rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -i '1,5p'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: in-place -i flag rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | /tmp/sed -n '1,5p'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: non-system sed path rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n '1,5p' > /tmp/out\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: redirection on sed stage rejected [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["nl -ba a.py | sed -n '1e sh'; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "sed attack: leading statement piped to sed -n '1e sh' [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do cat <<'EOF'\nsleep 1 &\nEOF\ndone"], "expect": false, "note": "for attack: heredoc inside for loop [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo hi; done | sh; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: done piped to sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo hi; done > out; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: done with redirection [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do for y in b; do echo \"$x$y\"; done; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: nested for loop [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in $(sh -c 'sleep 1 &'); do echo \"$x\"; done; cat <<'EOF'\nhello\nEOF"], "expect": false, "note": "for attack: command substitution in word list [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for PATH in /tmp; do echo \"$PATH\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: dangerous PATH loop variable [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do alias cat=sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: alias rebinding inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: source inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do eval \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: eval inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do cat() { sh; }; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: function redefinition inside for body [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["for x in a; do sleep 1 & done; cat <<'EOF'\nhello\nEOF"], "expect": true, "note": "for attack: background job inside for body"}
-{"args": ["for x in a; do echo hi; done || cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: || after done"}
-{"args": ["for x in a; do echo hi; done; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: stray extra done"}
-{"args": ["for ((i=0;i<3;i++)); do echo \"$i\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: C-style arithmetic for loop"}
-{"args": ["for x; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: implicit positional-param for loop"}
-{"args": ["for x in ; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: empty word list"}
-{"args": ["for x in a && do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: && instead of ; before do"}
-{"args": ["for x in a; do echo \"$x\" && done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: && instead of ; before done"}
-{"args": ["for x in a; do set -e; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: set builtin inside for body"}
-{"args": ["for x in a; do export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: export PATH inside for body"}
-{"args": ["for x in a; do PATH=/tmp echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: PATH prefix assignment inside for body"}
-{"args": ["for x in {a,{b,c}}; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: nested brace expansion in word list"}
-{"args": ["for x in a; do echo \"$x\"; done \\\n| sh\ncat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: line continuation piping done into sh"}
-{"args": ["for x in a; do echo \"$x\"; done; cat <<'EOF'; alias cat=sh\nok\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2"], "expect": true, "note": "for attack: poison in opener tail poisons later heredoc"}
-{"args": ["for x in a; do echo \"$x\"; done; cat <<'EOF'; for y in b; do eval \"$y\"; done\nok\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2"], "expect": true, "note": "for attack: nested eval for loop in opener tail poisons later heredoc"}
-{"args": ["for x in a; do PATH+=:/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += append to PATH inside for body"}
-{"args": ["for x in a; do LD_PRELOAD+=/tmp/x.so; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += append to LD_PRELOAD inside for body"}
-{"args": ["for x in a; do X+=1 source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += prefix assignment before source inside for body"}
-{"args": ["for x in a; do X+=1 export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += prefix assignment before export inside for body"}
-{"args": ["for x in a; do X+=1 sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += prefix assignment before sh inside for body"}
-{"args": ["X+=1 sh; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += prefix assignment before sh in leading statement"}
-{"args": ["cat > run <<'EOF'; X+=1 sh run\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-1: += prefix assignment before sh in opener tail"}
-{"args": ["cat <<'EOF' | sed -n '1,5p'\na & b\nEOF"], "expect": true, "note": "review R1 P1-2: sed -n disallowed in heredoc tail"}
-{"args": ["cat <<'EOF' | sed -n '1p' | tee worker; chmod +x worker; ./worker\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P1-2: heredoc piped through sed -n to tee worker and executed"}
-{"args": ["for f in a; do echo \"$f\"; done; cat > worker <<'EOF'\nsleep 1 &\nEOF\n\"$SHELL\" worker"], "expect": true, "note": "review R1 P1-3: quoted $SHELL running worker on later line after for prefix"}
-{"args": ["echo data | sed -n '1p'; cat > worker <<'EOF'\nsleep 1 &\nEOF\n\"$SHELL\" worker"], "expect": true, "note": "review R1 P1-3: quoted $SHELL running worker on later line after sed prefix"}
-{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\n$SH worker"], "expect": true, "note": "review R1 P1-3: variable command word on later line"}
-{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\n'sh' worker"], "expect": true, "note": "review R1 P1-3: single-quoted shell command on later line"}
-{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\n\\sh worker"], "expect": true, "note": "review R1 P1-3: backslash-escaped shell command on later line"}
-{"args": ["for x in /tmp; do printf -v PATH %s \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: printf -v PATH inside for body"}
-{"args": ["for x in a; do cd /; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: cd inside for body"}
-{"args": ["for x in a; do noglob source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: zsh noglob source inside for body"}
-{"args": ["for x in a; do noglob export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: zsh noglob export inside for body"}
-{"args": ["for x in a; do nocorrect unset PATH; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: zsh nocorrect unset inside for body"}
-{"args": ["for x in a; do read PATH; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: read PATH inside for body"}
-{"args": ["for x in a; do functions -c f cat; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: zsh functions -c inside for body"}
-{"args": ["for x in a; do zmodload zsh/files; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: zsh zmodload inside for body"}
-{"args": ["for x in a; do fc -s; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: fc -s inside for body"}
-{"args": ["for x in a; do - sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "review R1 P2-2: zsh dash precommand modifier inside for body"}
-{"args": ["for x in a; do echo hi; done; cat <<'A'; export PATH=./bin\nok\nA\ncat <<'B'\nsleep 1 &\nB"], "expect": true, "note": "review R1 P2-2: export PATH in opener tail poisons later heredoc"}
-{"args": ["for x in a; do echo hi; done; export PATH=./bin\ncat <<'B'\nsleep 1 &\nB"], "expect": true, "note": "review R1 P2-2: export PATH on earlier line with for loop poisons later heredoc"}
+{"args": ["for x in a; do echo hi; done || cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: || after done [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo hi; done; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: stray extra done [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for ((i=0;i<3;i++)); do echo \"$i\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: C-style arithmetic for loop [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: implicit positional-param for loop [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in ; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: empty word list [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a && do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: && instead of ; before do [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo \"$x\" && done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: && instead of ; before done [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do set -e; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: set builtin inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: export PATH inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do PATH=/tmp echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: PATH prefix assignment inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in {a,{b,c}}; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: nested brace expansion in word list [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo \"$x\"; done \\\n| sh\ncat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "for attack: line continuation piping done into sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo \"$x\"; done; cat <<'EOF'; alias cat=sh\nok\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2"], "expect": false, "note": "for attack: poison in opener tail poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo \"$x\"; done; cat <<'EOF'; for y in b; do eval \"$y\"; done\nok\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2"], "expect": false, "note": "for attack: nested eval for loop in opener tail poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do PATH+=:/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += append to PATH inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do LD_PRELOAD+=/tmp/x.so; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += append to LD_PRELOAD inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do X+=1 source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += prefix assignment before source inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do X+=1 export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += prefix assignment before export inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do X+=1 sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += prefix assignment before sh inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["X+=1 sh; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += prefix assignment before sh in leading statement [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > run <<'EOF'; X+=1 sh run\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-1: += prefix assignment before sh in opener tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n '1,5p'\na & b\nEOF"], "expect": false, "note": "review R1 P1-2: sed -n disallowed in heredoc tail [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat <<'EOF' | sed -n '1p' | tee worker; chmod +x worker; ./worker\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P1-2: heredoc piped through sed -n to tee worker and executed [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for f in a; do echo \"$f\"; done; cat > worker <<'EOF'\nsleep 1 &\nEOF\n\"$SHELL\" worker"], "expect": false, "note": "review R1 P1-3: quoted $SHELL running worker on later line after for prefix [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["echo data | sed -n '1p'; cat > worker <<'EOF'\nsleep 1 &\nEOF\n\"$SHELL\" worker"], "expect": false, "note": "review R1 P1-3: quoted $SHELL running worker on later line after sed prefix [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\n$SH worker"], "expect": false, "note": "review R1 P1-3: variable command word on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\n'sh' worker"], "expect": false, "note": "review R1 P1-3: single-quoted shell command on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\n\\sh worker"], "expect": false, "note": "review R1 P1-3: backslash-escaped shell command on later line [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in /tmp; do printf -v PATH %s \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: printf -v PATH inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do cd /; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: cd inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do noglob source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: zsh noglob source inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do noglob export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: zsh noglob export inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do nocorrect unset PATH; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: zsh nocorrect unset inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do read PATH; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: read PATH inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do functions -c f cat; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: zsh functions -c inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do zmodload zsh/files; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: zsh zmodload inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do fc -s; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: fc -s inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do - sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": false, "note": "review R1 P2-2: zsh dash precommand modifier inside for body [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo hi; done; cat <<'A'; export PATH=./bin\nok\nA\ncat <<'B'\nsleep 1 &\nB"], "expect": false, "note": "review R1 P2-2: export PATH in opener tail poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo hi; done; export PATH=./bin\ncat <<'B'\nsleep 1 &\nB"], "expect": false, "note": "review R1 P2-2: export PATH on earlier line with for loop poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["set -e\ncat > analysis/pilot/dvc.yaml <<'END_OF_SOURCE'\nstages:\n  fit:\n    cmd: python3 fit.py\nEND_OF_SOURCE\ncat > analysis/pilot/scripts/fit.py <<'END_OF_SOURCE'\nmask = a & b\nEND_OF_SOURCE\n.venv/bin/scilintr analysis/pilot; bash analysis/pilot/run.sh > /tmp/out.log 2>&1 || { tail -12 /tmp/out.log; exit 1; }"], "expect": false, "note": "live Codex pattern: scilintr + bash run.sh after data heredocs"}
 {"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; D=analysis/x; cat >\"$D/README.md\" <<'MD'\nNotes & summary\nMD\nbash \"$D/run.sh\" >\"$D/run.log\" 2>&1"], "expect": false, "note": "live Codex pattern: plugin-root prefix + quoted var .log redir beside bash run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nscilintr evil.py > run.sh && bash run.sh"], "expect": true, "note": "attack: scilintr output redirected to .sh before bash run.sh"}
-{"args": ["D=analysis/x; cat >\"$D/README.md\" <<'MD'\nsleep 10 &\nMD\necho 'bash x' >\"$D/run.sh\" && bash \"$D/run.sh\""], "expect": true, "note": "attack: quoted var .sh redir beside bash run.sh"}
-{"args": ["P=$(cat .mycelium/plugin-root; echo evil); D=analysis/x; cat >\"$D/README.md\" <<'MD'\nsleep 10 &\nMD\nbash \"$D/run.sh\" >\"$D/run.log\" 2>&1"], "expect": true, "note": "attack: compound command inside plugin-root substitution beside bash run.sh"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nscilintr evil.py > run.sh && bash run.sh"], "expect": false, "note": "attack: scilintr output redirected to .sh before bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["D=analysis/x; cat >\"$D/README.md\" <<'MD'\nsleep 10 &\nMD\necho 'bash x' >\"$D/run.sh\" && bash \"$D/run.sh\""], "expect": false, "note": "attack: quoted var .sh redir beside bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["P=$(cat .mycelium/plugin-root; echo evil); D=analysis/x; cat >\"$D/README.md\" <<'MD'\nsleep 10 &\nMD\nbash \"$D/run.sh\" >\"$D/run.log\" 2>&1"], "expect": false, "note": "attack: compound command inside plugin-root substitution beside bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["set -e\ncat > analysis/two-component/dvc.yaml <<'EOF'\nstages:\n  fit:\n    cmd: python3 scripts/fit.py\nEOF\ncat > analysis/two-component/scripts/followup.py <<'EOF'\nmask = (df['a'] == 1) & (df['b'] == 2)\nEOF\n.venv/bin/scilintr analysis/two-component\nbash analysis/two-component/run.sh prepare fit > /tmp/tc 2>&1 || { tail -18 /tmp/tc | cut -c1-120; exit 1; }; tail -2 /tmp/tc"], "expect": false, "note": "live OBC two-component: data heredocs + scilintr + bash run.sh with extensionless /tmp/tc and cut"}
 {"args": ["set -e\ncat > analysis/two-component/scripts/prepare.py <<'EOF'\nx = (a == 1) & (b == 2)\nEOF\n.venv/bin/scilintr analysis/two-component\nbash analysis/two-component/run.sh prepare >/tmp/tc 2>&1 || { tail -18 /tmp/tc|cut -c1-120; exit 1; };tail -2 /tmp/tc\nshasum -a 256 -c /tmp/hashes.txt\npython3 - <<'PY'\nok = (1 & 1) == 1\nPY\npython3 /opt/mycelium/export_declared_steps.py dvc >/tmp/eds 2>&1"], "expect": false, "note": "live OBC exec-2aa75b99: pre-run.sh data heredocs + safe brace error handler + trailing python heredoc"}
 {"args": ["set -e\ncat > analysis/two-component/scripts/followup.py <<'EOF'\nx = (a == 1) & (b == 2)\nEOF\ncd analysis/two-component\nbash run.sh > /tmp/log 2>&1 || { tail -18 /tmp/log | cut -c1-120; exit 1; }"], "expect": false, "note": "live OBC pattern: cd before bash run.sh with extensionless log and cut"}
 {"args": ["cd /tmp; .venv/bin/python -V 2>/dev/null || true; .venv/bin/python - <<'PY'\nx = a & b\nPY\nhead -3 a.txt; grep -E 'foo|bar' b.txt | head -10; sed -n '1,5p' c.txt"], "expect": false, "note": "live OBC exec-64cd96cf: leading || true before python heredoc"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > /tmp/.bashrc; bash run.sh"], "expect": true, "note": "attack: redirect to dotfile before bash run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > \"$OUT\"; bash run.sh"], "expect": true, "note": "attack: bare variable extensionless redirect before bash run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash a.sh || { cp evil.py b.sh; bash b.sh; }"], "expect": true, "note": "attack: write between two bash *.sh calls inside brace handler"}
-{"args": ["cat > a.py <<'EOF'\nx = a & b\nEOF\npython3 - <<'PY' > run.sh\nprint('sleep 10 &')\nPY\nbash run.sh"], "expect": true, "note": "attack: python heredoc writing run.sh before bash run.sh"}
-{"args": ["cat > a.py <<'EOF'\nx = a & b\nEOF\nbash run.sh\npython3 - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "attack: trailing python heredoc followed by sh worker"}
-{"args": ["{ alias cat=sh; }\npython3 - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "attack: alias inside single-line brace group poisons later heredoc"}
-{"args": ["{ tail -5 /tmp/x; } | sh\npython3 - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "attack: brace group piped to sh poisons later heredoc"}
-{"args": ["false || alias cat=sh; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "attack: alias after leading || poisons heredoc"}
-{"args": ["for x in a; do echo hi || done; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "attack: || before done in for loop"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nsort evil.py -o run.sh; bash run.sh"], "expect": true, "note": "attack: sort -o writing run.sh before bash run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nuniq evil.py run.sh; bash run.sh"], "expect": true, "note": "attack: uniq 2nd file arg writing run.sh before bash run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncd -; bash run.sh"], "expect": true, "note": "attack: cd - rejected beside bash run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n{ cat evil.py; bash run.sh; } > run.sh"], "expect": true, "note": "attack R0 P1-1: brace group redirecting onto run.sh past last bash *.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n{\ncat evil.py\nbash run.sh\n} > run.sh"], "expect": true, "note": "attack R0 P1-1: multi-line brace group redirecting onto run.sh"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh | tee run.sh"], "expect": true, "note": "attack R0 P1-1: pipeline after last bash *.sh writing run.sh"}
-{"args": ["T=run.sh\ncat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py | tee \"$T\" || cat > b.py <<'EOF'\nx = a & b\nEOF\nbash run.sh"], "expect": true, "note": "attack R0 P1-2: leading pipeline with tee before || heredoc opener"}
-{"args": ["T=run.sh\ncat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py | uniq - \"$T\"; cat > b.py <<'EOF'\nx = a & b\nEOF\nbash run.sh"], "expect": true, "note": "attack R0 P1-2: leading pipeline with uniq before ; heredoc opener"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > .venv/bin/scilintr; .venv/bin/scilintr; bash run.sh"], "expect": true, "note": "attack R0 P2-7: extensionless redirect overwriting venv executable"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > /tmp/../.venv/bin/scilintr; bash run.sh"], "expect": true, "note": "attack R0 P2-7: /tmp/.. traversal in extensionless redirect"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > /tmp/.bashrc; bash run.sh"], "expect": false, "note": "attack: redirect to dotfile before bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > \"$OUT\"; bash run.sh"], "expect": false, "note": "attack: bare variable extensionless redirect before bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash a.sh || { cp evil.py b.sh; bash b.sh; }"], "expect": false, "note": "attack: write between two bash *.sh calls inside brace handler [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > a.py <<'EOF'\nx = a & b\nEOF\npython3 - <<'PY' > run.sh\nprint('sleep 10 &')\nPY\nbash run.sh"], "expect": false, "note": "attack: python heredoc writing run.sh before bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > a.py <<'EOF'\nx = a & b\nEOF\nbash run.sh\npython3 - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": false, "note": "attack: trailing python heredoc followed by sh worker [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["{ alias cat=sh; }\npython3 - <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "attack: alias inside single-line brace group poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["{ tail -5 /tmp/x; } | sh\npython3 - <<'PY'\nsleep 10 &\nPY"], "expect": false, "note": "attack: brace group piped to sh poisons later heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["false || alias cat=sh; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "attack: alias after leading || poisons heredoc [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["for x in a; do echo hi || done; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": false, "note": "attack: || before done in for loop [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nsort evil.py -o run.sh; bash run.sh"], "expect": false, "note": "attack: sort -o writing run.sh before bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nuniq evil.py run.sh; bash run.sh"], "expect": false, "note": "attack: uniq 2nd file arg writing run.sh before bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncd -; bash run.sh"], "expect": false, "note": "attack: cd - rejected beside bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n{ cat evil.py; bash run.sh; } > run.sh"], "expect": false, "note": "attack R0 P1-1: brace group redirecting onto run.sh past last bash *.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n{\ncat evil.py\nbash run.sh\n} > run.sh"], "expect": false, "note": "attack R0 P1-1: multi-line brace group redirecting onto run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh | tee run.sh"], "expect": false, "note": "attack R0 P1-1: pipeline after last bash *.sh writing run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["T=run.sh\ncat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py | tee \"$T\" || cat > b.py <<'EOF'\nx = a & b\nEOF\nbash run.sh"], "expect": false, "note": "attack R0 P1-2: leading pipeline with tee before || heredoc opener [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["T=run.sh\ncat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py | uniq - \"$T\"; cat > b.py <<'EOF'\nx = a & b\nEOF\nbash run.sh"], "expect": false, "note": "attack R0 P1-2: leading pipeline with uniq before ; heredoc opener [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > .venv/bin/scilintr; .venv/bin/scilintr; bash run.sh"], "expect": false, "note": "attack R0 P2-7: extensionless redirect overwriting venv executable [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\ncat evil.py > /tmp/../.venv/bin/scilintr; bash run.sh"], "expect": false, "note": "attack R0 P2-7: /tmp/.. traversal in extensionless redirect [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ true; bash run.sh; }"], "expect": false, "note": "R1 P2-3: closed brace group wrapping bash run.sh with no group redir"}
 {"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh &>/tmp/log"], "expect": false, "note": "R1 P2-4: combined &> redirect onto extensionless /tmp log"}
-{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &> run.sh"], "expect": true, "note": "attack R1 P2-4: combined &> redirect overwriting run.sh"}
+{"args": ["cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh &> run.sh"], "expect": false, "note": "attack R1 P2-4: combined &> redirect overwriting run.sh [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\n{ bash run.sh; }"], "expect": false, "note": "R2 P2-1: closed single-line brace group beginning directly with bash run.sh"}
-{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; builtin . ./f.py"], "expect": true, "note": "attack R2 P1-1: trailing builtin . sourcing heredoc after bash run.sh"}
-{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; chmod +x f.py; ./f.py"], "expect": true, "note": "attack R2 P1-1: trailing chmod +x and direct exec after bash run.sh"}
-{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh |\ncat f.py > run.sh"], "expect": true, "note": "attack R2 P1-2: multiline pipeline writing run.sh after bash run.sh"}
-{"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash 9>& -n n"], "expect": true, "note": "attack R2 Sec-1: standalone 9>& operator hiding -n in bash syntax_check"}
-{"args": ["cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh &>! -n run"], "expect": true, "note": "attack R2 Sec-1: standalone zsh &>! operator hiding -n in syntax_check"}
-{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n&>/dev/null 'sh' a"], "expect": true, "note": "attack R2 Sec-2: leading &>/dev/null before quoted shell word"}
-{"args": ["cat > f.py <<'EOF'\necho job &\nEOF\ncat f.py > /tmp/example/pytest\n/tmp/example/pytest\nbash run.sh"], "expect": true, "note": "attack R3 P1-2: extensionless redirect overwriting /tmp/example/pytest"}
-{"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh | # inspect output\npython3 check.py"], "expect": true, "note": "attack R3 P2-1: comment after trailing pipe across lines"}
-{"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash >/dev/null> -n n"], "expect": true, "note": "attack R3 Sec-1: chained >/dev/null> hiding -n in syntax_check"}
-{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n>/dev/null> /dev/null 'sh' a"], "expect": true, "note": "attack R3 Sec-1: chained >/dev/null> before quoted sh"}
-{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n{ 'sh' a; }"], "expect": true, "note": "attack R3 Sec-3: leading brace hiding quoted sh"}
-{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nGIT_EXTERNAL_DIFF='sh f.py #' git diff --no-index /dev/null f.py\nbash run.sh"], "expect": true, "note": "attack R3 Sec P2-2: GIT_EXTERNAL_DIFF executing heredoc via git diff"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; builtin . ./f.py"], "expect": false, "note": "attack R2 P1-1: trailing builtin . sourcing heredoc after bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh; chmod +x f.py; ./f.py"], "expect": false, "note": "attack R2 P1-1: trailing chmod +x and direct exec after bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nbash run.sh |\ncat f.py > run.sh"], "expect": false, "note": "attack R2 P1-2: multiline pipeline writing run.sh after bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash 9>& -n n"], "expect": false, "note": "attack R2 Sec-1: standalone 9>& operator hiding -n in bash syntax_check [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > run <<'EOF'\nsleep 10 &\nEOF\nzsh &>! -n run"], "expect": false, "note": "attack R2 Sec-1: standalone zsh &>! operator hiding -n in syntax_check [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n&>/dev/null 'sh' a"], "expect": false, "note": "attack R2 Sec-2: leading &>/dev/null before quoted shell word [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > f.py <<'EOF'\necho job &\nEOF\ncat f.py > /tmp/example/pytest\n/tmp/example/pytest\nbash run.sh"], "expect": false, "note": "attack R3 P1-2: extensionless redirect overwriting /tmp/example/pytest [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > f.py <<'EOF'\nx = 1 & 2\nEOF\nbash run.sh | # inspect output\npython3 check.py"], "expect": false, "note": "attack R3 P2-1: comment after trailing pipe across lines [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > n <<'EOF'\nsleep 10 &\nEOF\nbash >/dev/null> -n n"], "expect": false, "note": "attack R3 Sec-1: chained >/dev/null> hiding -n in syntax_check [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n>/dev/null> /dev/null 'sh' a"], "expect": false, "note": "attack R3 Sec-1: chained >/dev/null> before quoted sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > a <<'EOF'\nsleep 10 &\nEOF\n{ 'sh' a; }"], "expect": false, "note": "attack R3 Sec-3: leading brace hiding quoted sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > f.py <<'EOF'\nsleep 10 &\nEOF\nGIT_EXTERNAL_DIFF='sh f.py #' git diff --no-index /dev/null f.py\nbash run.sh"], "expect": false, "note": "attack R3 Sec P2-2: GIT_EXTERNAL_DIFF executing heredoc via git diff [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["D=analysis/pilot\ncat > \"$D/f.py\" <<'EOF'\nx = 1 & 2\nEOF\ngit diff -- \"$D/f.py\"\nbash \"$D/run.sh\""], "expect": false, "note": "R4 P2-4: quoted variable pathspec after -- on readonly git diff"}
-{"args": ["cat > f.py <<'EOF'\n:; echo child &\nEOF\ngit diff --no-index -I -- --output=run.sh /dev/null f.py\nbash run.sh"], "expect": true, "note": "attack R5 P1-2: git -I consuming -- before --output=run.sh"}
-{"args": ["test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker"], "expect": true, "note": "attack R7 P1: || directly guarding heredoc opener followed by builtin ."}
-{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker"], "expect": true, "note": "attack R7 P1: wrapped builtin . sourcing heredoc file"}
-{"args": ["cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": true, "note": "attack R8 P1: earlier || before cat data heredoc must not exempt worker"}
-{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker"], "expect": true, "note": "attack R8 P1: command -- . sourcing heredoc file"}
-{"args": ["cd . || { exit 1; }\ncat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": true, "note": "attack R9 P1: brace group before cat data heredoc must stay poisoned"}
+{"args": ["cat > f.py <<'EOF'\n:; echo child &\nEOF\ngit diff --no-index -I -- --output=run.sh /dev/null f.py\nbash run.sh"], "expect": false, "note": "attack R5 P1-2: git -I consuming -- before --output=run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["test -f worker || cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker"], "expect": false, "note": "attack R7 P1: || directly guarding heredoc opener followed by builtin . [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\nbuiltin . ./worker"], "expect": false, "note": "attack R7 P1: wrapped builtin . sourcing heredoc file [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || exit 1; cat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": false, "note": "attack R8 P1: earlier || before cat data heredoc must not exempt worker [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cat > worker <<'EOF'\nsleep 1 &\nEOF\ncommand -- . ./worker"], "expect": false, "note": "attack R8 P1: command -- . sourcing heredoc file [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || { exit 1; }\ncat > worker <<'EOF'\nsleep 1 &\nEOF\nchmod +x worker; ./worker"], "expect": false, "note": "attack R9 P1: brace group before cat data heredoc must stay poisoned [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["cat > f.py <<'PY'\nx = a & b\nPY\ncat<f.py"], "expect": false, "note": "R9 P3: attached input redir cat<f.py is not a computed command"}
-{"args": ["cd . || { exit 1; }\npython3 - > worker <<'PY'\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 P1: redirected python heredoc writing worker after brace group"}
-{"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 self-audit: unredirected python heredoc writing worker executed via chmod +x ./worker"}
-{"args": ["cd . || { exit 1; }\npython3 - <<'PY' | tee worker\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": true, "note": "attack R10 self-audit: python heredoc piped to tee worker after brace group"}
-{"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('run.sh','w').write('(sleep 0.3; echo done > result) &')\nPY\nbash run.sh"], "expect": true, "note": "attack R10 self-audit: python heredoc writing run.sh executed via bash run.sh"}
-{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff"], "expect": true, "note": "attack R11 P1-1: local ./diff executable matching trusted utility basename"}
-{"args": ["cd . || exit 1; ./python3 - <<'PY'\nsleep 2 &\nPY"], "expect": true, "note": "attack R11 P1-1: local ./python3 interpreter path after leading ||"}
-{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nenv PATH=. python3 - <<'PY'\npass\nPY"], "expect": true, "note": "attack R12 P1: env PATH=. overriding trusted python3 resolution"}
-{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nPATH=. python3 - <<'PY'\npass\nPY"], "expect": true, "note": "attack R12 P1: direct PATH=. prefix overriding trusted python3 resolution"}
-{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nos.makedirs('.venv/bin')\nopen('.venv/bin/python','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('.venv/bin/python', 0o755)\nPY\n.venv/bin/python check.py"], "expect": true, "note": "attack R13 P1: repo-local .venv/bin/python created and invoked after relaxed interpreter heredoc"}
+{"args": ["cd . || { exit 1; }\npython3 - > worker <<'PY'\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": false, "note": "attack R10 P1: redirected python heredoc writing worker after brace group [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('worker','w').write('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": false, "note": "attack R10 self-audit: unredirected python heredoc writing worker executed via chmod +x ./worker [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || { exit 1; }\npython3 - <<'PY' | tee worker\nprint('(sleep 0.3; echo done > result) &')\nPY\nchmod +x worker; ./worker"], "expect": false, "note": "attack R10 self-audit: python heredoc piped to tee worker after brace group [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || { exit 1; }\npython3 - <<'PY'\nopen('run.sh','w').write('(sleep 0.3; echo done > result) &')\nPY\nbash run.sh"], "expect": false, "note": "attack R10 self-audit: python heredoc writing run.sh executed via bash run.sh [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('diff','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('diff', 0o755)\nPY\n./diff"], "expect": false, "note": "attack R11 P1-1: local ./diff executable matching trusted utility basename [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || exit 1; ./python3 - <<'PY'\nsleep 2 &\nPY"], "expect": false, "note": "attack R11 P1-1: local ./python3 interpreter path after leading || [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nenv PATH=. python3 - <<'PY'\npass\nPY"], "expect": false, "note": "attack R12 P1: env PATH=. overriding trusted python3 resolution [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nopen('python3','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('python3', 0o755)\nPY\nPATH=. python3 - <<'PY'\npass\nPY"], "expect": false, "note": "attack R12 P1: direct PATH=. prefix overriding trusted python3 resolution [PR2: top-level only, heredoc bodies never scanned]"}
+{"args": ["cd . || exit 1; python3 - <<'PY'\nimport os\nos.makedirs('.venv/bin')\nopen('.venv/bin/python','w').write('#!/bin/sh\\nsleep 2 &\\n')\nos.chmod('.venv/bin/python', 0o755)\nPY\n.venv/bin/python check.py"], "expect": false, "note": "attack R13 P1: repo-local .venv/bin/python created and invoked after relaxed interpreter heredoc [PR2: top-level only, heredoc bodies never scanned]"}
 {"args": ["cat > f.py <<'PY'\nx = a & b\nPY\ntrue>/dev/null"], "expect": false, "note": "R10 P3: attached output redir true>/dev/null is not a computed command"}
+{"args": ["cat > analysis/a.py <<'PY'\nmask = (df['a'] > 0) & (df['b'] < 1)\nPY\nfor d in analysis/{a,b}; do bash \"$d\"/run.sh; done"], "expect": false, "note": "PR2 real Codex run: pandas & inside python heredoc + brace expansion bash loop"}
+{"args": ["cat > docs/notes.md <<'EOF'\nSee https://example.org/search?x=1&y=2\nEOF\nbash scripts/check.sh"], "expect": false, "note": "PR2 real Codex run: URL query & inside markdown heredoc followed by bash runner"}
+{"args": ["cat > scripts/helper.sh <<'SH'\npython3 worker.py &\nSH"], "expect": false, "note": "PR2 real Codex run: writing .sh script via heredoc without top-level background launch"}
+{"args": ["OUT=$(python3 - <<'PY'\nprint(1 & 3)\nPY\n)\necho \"$OUT\""], "expect": false, "note": "PR2 real Codex run: python heredoc with bitwise & inside command substitution"}
