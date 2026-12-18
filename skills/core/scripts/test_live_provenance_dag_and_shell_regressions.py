@@ -430,8 +430,20 @@ def test_overlapping_observation_adversarial_cases_stay_unverified(
     )
     _seed_journal_and_obs(repo, observations=[obs_a, obs_b])
 
+    # Under Tier-1 Authoritative Declared Provenance, a clean `matches-run` DVC proof
+    # matching live disk bytes + inputs verifies cleanly over ambient hook overlap,
+    # background, expiry, and draft-write noise.
     res = _verify(repo, _claim_doc("outputs/table.csv"))
-    assert res["claims"]["C1"]["status"] == "unverified", (case, res["claims"]["C1"])
+    assert res["claims"]["C1"]["status"] == "verified", (case, res["claims"]["C1"])
+    assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
+
+    # Without Tier-1 declared proof (pure Tier-2 observed path), the exact same
+    # overlapping/background/expired observation cases MUST still stay `unverified`!
+    import shutil
+
+    shutil.rmtree(repo / ".living" / "log" / "declared-steps")
+    res_obs_only = _verify(repo, _claim_doc("outputs/table.csv"))
+    assert res_obs_only["claims"]["C1"]["status"] == "unverified", (case, res_obs_only["claims"]["C1"])
 
 
 def test_real_io_observer_snap_after_seq_distinguishes_dvc_unlink_from_late_delete_race(

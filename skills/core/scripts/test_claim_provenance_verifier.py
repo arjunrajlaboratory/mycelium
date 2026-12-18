@@ -1073,21 +1073,22 @@ def test_observed_write_joined_with_tool_verified_declared_step_verifies_without
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
 
 
-def test_standalone_declared_write_not_verified_if_unordered_observed_write_differs(repo: Path) -> None:
+def test_standalone_declared_write_verifies_even_if_earlier_observed_write_differs(repo: Path) -> None:
+    """Tier-1 authoritative declared provenance: an earlier observed draft write with
+    different bytes does not veto a clean `declared-tool-verified` step matching disk."""
     _, cur_sha = write_file(repo, "analysis/ef/outputs/clean.csv", "G\n")
     other_sha = sha_text("DIFFERENT\n")
-    # Observed write produced DIFFERENT bytes; declared write says G -> order is unproven.
     write_store(repo, [make_obs(repo, "c1", created=[("analysis/ef/outputs/clean.csv", other_sha)], pre=1, post=2)])
     write_declared_record(
         repo,
         [make_declared_step(outputs=[make_declared_file("analysis/ef/outputs/clean.csv", "G\n", "matches-run")])],
     )
     ledger = cl.ClaimLedger(
-        claims=[cl.Claim(id="C1", title="Unordered vs observed", tables=["analysis/ef/outputs/clean.csv"])]
+        claims=[cl.Claim(id="C1", title="Draft observed vs verified DVC", tables=["analysis/ef/outputs/clean.csv"])]
     )
-    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
-    assert res["claims"]["C1"]["status"] == "unverified"
-    assert res["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "verified"
+    assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
     assert res["claims"]["C1"]["tables"][0]["disk_sha256"] == cur_sha
 
 
@@ -2960,8 +2961,12 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
         ]
     )
 
-    _assert_unverified_three_modes(ledger, repo, "C_COMP", "compound_or_unisolated_shell_call")
-    # Cross-workflow DVC runs are now refused at the lineage_index join layer, so
+    # Tier-1 Authoritative Declared Provenance: compound DVC call whose output and inputs
+    # cryptographically match `dvc.lock` (`matches-run`) verifies cleanly.
+    res_comp = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C_COMP"]
+    assert res_comp["status"] == "verified", res_comp
+    assert res_comp["tables"][0]["code"] == "declared_tool_verified", res_comp
+    # Cross-workflow DVC runs are refused at the lineage_index join layer, so
     # `analysis/other/dvc.yaml` never joins `dvc:analysis/ef/dvc.yaml:s_wrong` and
     # fails verification as a contradiction across all three modes.
     wrong_writes = [
@@ -2974,14 +2979,22 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
         res_wrong = cpv.verify_ledger_provenance(ledger, repo, default_mode=mode)["claims"]["C_WRONG"]
         assert res_wrong["status"] == "contradiction", (mode, res_wrong)
     # Defense-in-depth: a joined workflow with mismatched `workflow_file` still
-    # triggers `joined_workflow_file_mismatch` across all three modes.
+    # triggers `joined_workflow_file_mismatch` across all three modes (even under
+    # unrelated manifest gaps).
     _assert_unverified_three_modes(ledger, repo, "C_WRONG_SMK", "joined_workflow_file_mismatch")
     assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C_OK"]["status"] == "verified"
 
-    # 4. Now inject a manifest coverage gap (unreadable/corrupt manifest JSON): even the isolated
-    #    joined workflow call MUST NOT upgrade to `verified`!
+    # 4. An unrelated corrupt Bash-hook manifest does NOT invalidate Tier-1 `matches-run`
+    #    DVC proof on `C_OK`, while `C_WRONG_SMK` STILL blocks on workflow mismatch;
+    #    by contrast, a corrupt `.living/log/declared-steps/` record MUST block `C_OK`!
     write_file(repo, ".living/log/data-lineage/corrupt.json", "{not valid json")
-    _assert_unverified_three_modes(ledger, repo, "C_OK", "compound_or_unisolated_shell_call")
+    res_ok_gap = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C_OK"]
+    assert res_ok_gap["status"] == "verified", res_ok_gap
+    assert res_ok_gap["tables"][0]["code"] == "declared_tool_verified", res_ok_gap
+    _assert_unverified_three_modes(ledger, repo, "C_WRONG_SMK", "joined_workflow_file_mismatch")
+
+    write_file(repo, ".living/log/declared-steps/dvc/corrupt.json", "{not valid json")
+    _assert_unverified_three_modes(ledger, repo, "C_OK", "declared_workflow_records_incomplete")
     assert tmp_path.exists()
 
 
@@ -13220,15 +13233,17 @@ def test_joined_declared_step_verifies_when_observed_write_has_repo_gap(repo: Pa
     assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_input_drifted"
     write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
 
-    # Negative 2: if the joined observed wrapper call itself exited non-zero, MUST stay `unverified`!
+    # Tier-1 Authoritative Declared Provenance: if the joined observed wrapper exited
+    # non-zero (e.g., post-step reporting failed after DVC updated `dvc.lock`), a clean
+    # `matches-run` DVC lockfile proof still verifies `C1`!
     act_fail = {**act, "bash_exit": 1}
     write_manifest(repo, "m_run", actions=[act_fail])
     res_fail = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
-    assert res_fail["claims"]["C1"]["status"] == "unverified", res_fail["claims"]["C1"]
-    assert res_fail["claims"]["C1"]["unverified"][0]["code"] == "producer_nonzero_exit"
+    assert res_fail["claims"]["C1"]["status"] == "verified", res_fail["claims"]["C1"]
+    assert res_fail["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified", res_fail["claims"]["C1"]
 
-    # Restore exit=0 and confirm declared-at-export joined step STILL stays `unverified`!
-    write_manifest(repo, "m_run", actions=[act])
+    # Negative 2: with `declared-at-export` only (no lockfile proof), a non-zero wrapper
+    # exit AND even a zero wrapper exit MUST stay `unverified`!
     write_declared_record(
         repo,
         [
@@ -13238,6 +13253,9 @@ def test_joined_declared_step_verifies_when_observed_write_has_repo_gap(repo: Pa
             )
         ],
     )
+    res_ae_fail = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ae_fail["claims"]["C1"]["status"] == "unverified", res_ae_fail["claims"]["C1"]
+    write_manifest(repo, "m_run", actions=[act])
     res_ae = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res_ae["claims"]["C1"]["status"] == "unverified", res_ae["claims"]["C1"]
 
@@ -13310,7 +13328,8 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
     assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
 
-    # Negative: if the overlapping call ALSO wrote conflicting bytes (or deleted), MUST stay unverified!
+    # Under Tier-1 authoritative declared provenance, an overlapping observed deletion
+    # does not veto a clean `declared-tool-verified` output matching live disk & inputs.
     shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
     li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
     write_store(
@@ -13336,9 +13355,9 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
             ),
         ],
     )
-    res_conflict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
-    assert res_conflict["claims"]["C1"]["status"] == "unverified", res_conflict["claims"]["C1"]
-    assert res_conflict["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+    res_overlap_del = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_overlap_del["claims"]["C1"]["status"] == "verified", res_overlap_del["claims"]["C1"]
+    assert res_overlap_del["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
 
 
 def test_joined_declared_step_on_current_sole_wrapper_checks_declared_inputs(repo: Path) -> None:
@@ -13442,7 +13461,8 @@ def test_superseded_unverified_observed_write_does_not_block_declared_tool_verif
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
     assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
 
-    # Negative 1: if the LATER write itself has sha256=None (unhashed), MUST stay unverified!
+    # Under Tier-1 authoritative declared provenance, an unhashed Bash observation
+    # does not veto a clean `declared-tool-verified` output matching disk & inputs.
     shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
     li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
     write_store(
@@ -13453,10 +13473,11 @@ def test_superseded_unverified_observed_write_does_not_block_declared_tool_verif
         ],
     )
     res_later_none = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
-    assert res_later_none["claims"]["C1"]["status"] == "unverified", res_later_none["claims"]["C1"]
-    assert res_later_none["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+    assert res_later_none["claims"]["C1"]["status"] == "verified", res_later_none["claims"]["C1"]
+    assert res_later_none["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
 
-    # Negative 2: if the LATER write matching disk_sha256 was a direct Edit tool write, MUST stay unverified!
+    # Negative: if a non-superseded direct Edit tool write matches disk_sha256,
+    # MUST return a hard `table_written_by_direct_edit` contradiction!
     shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
     li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
     write_store(
@@ -13467,8 +13488,8 @@ def test_superseded_unverified_observed_write_does_not_block_declared_tool_verif
         ],
     )
     res_edit = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
-    assert res_edit["claims"]["C1"]["status"] == "unverified", res_edit["claims"]["C1"]
-    assert res_edit["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+    assert res_edit["claims"]["C1"]["status"] == "contradiction", res_edit["claims"]["C1"]
+    assert res_edit["claims"]["C1"]["contradictions"][0]["code"] == "table_written_by_direct_edit"
 
 
 @pytest.mark.parametrize("layer", ["sole", "overlap", "gap"])
@@ -13530,7 +13551,8 @@ def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path,
         claims=[cl.Claim(id="C1", title="Parity check", tables=[table])]
     )
 
-    # 1. Compound shell call (`dvc repro && cp ...`) MUST stay unverified (`compound_or_unisolated_shell_call`).
+    # 1. Compound shell call (`dvc repro && ...`) verifies cleanly under Tier-1 when
+    #    the declared-tool-verified lock/export and all inputs match disk.
     r_comp = _fresh_repo("compound")
     write_file(r_comp, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
     write_file(r_comp, "analysis/ef/scripts/prepare.py", "print('ok')\n")
@@ -13546,7 +13568,7 @@ def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path,
                 "c1",
                 script="analysis/ef/dvc.yaml",
                 script_sha256=None,
-                bash_cmd="dvc repro analysis/ef/dvc.yaml && cp backup.csv analysis/ef/outputs/clean.csv",
+                bash_cmd="dvc repro analysis/ef/dvc.yaml && python export_declared_steps.py dvc",
             )
         ],
     )
@@ -13560,10 +13582,11 @@ def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path,
         ],
     )
     res_comp = cpv.verify_ledger_provenance(ledger, r_comp, default_mode="strict")["claims"]["C1"]
-    assert res_comp["status"] == "unverified", (layer, res_comp)
-    assert res_comp["tables"][0]["code"] == "compound_or_unisolated_shell_call", (layer, res_comp)
+    assert res_comp["status"] == "verified", (layer, res_comp)
+    assert res_comp["tables"][0]["code"] == "declared_tool_verified", (layer, res_comp)
 
-    # 2. Corrupt manifest JSON MUST block certification (`compound_or_unisolated_shell_call`).
+    # 2. Corrupt unrelated data-lineage manifest JSON does NOT veto a clean Tier-1
+    #    `declared-tool-verified` DVC step (corrupt declared-steps still blocks).
     r_corrupt = _fresh_repo("corrupt")
     write_file(r_corrupt, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
     write_file(r_corrupt, "analysis/ef/scripts/prepare.py", "print('ok')\n")
@@ -13594,8 +13617,8 @@ def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path,
     )
     write_file(r_corrupt, ".living/log/data-lineage/corrupt.json", "{bad json")
     res_corrupt = cpv.verify_ledger_provenance(ledger, r_corrupt, default_mode="strict")["claims"]["C1"]
-    assert res_corrupt["status"] == "unverified", (layer, res_corrupt)
-    assert res_corrupt["tables"][0]["code"] == "compound_or_unisolated_shell_call", (layer, res_corrupt)
+    assert res_corrupt["status"] == "verified", (layer, res_corrupt)
+    assert res_corrupt["tables"][0]["code"] == "declared_tool_verified", (layer, res_corrupt)
 
     # 3. Execution-bound workflow script drift (`dvc.yaml` mutated) MUST emit `producer_script_drifted`.
     r_wfdrift = _fresh_repo("wfdrift")
@@ -13746,10 +13769,10 @@ def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path,
         assert res_multi["tables"][0]["code"] == "declared_input_drifted", (layer, swap, res_multi)
 
 
-def test_unfinished_background_workflow_call_stays_unverified_even_with_joined_dvc(repo: Path) -> None:
-    """Codex review P1: an unfinished/background workflow observation (`status='background'`,
-    `post_seq=None`) must NOT verify via its joined DVC step because its own launch snapshot
-    cannot prove the workflow completed."""
+def test_background_tagged_workflow_call_verifies_via_tier1_dvc_and_still_catches_drift(repo: Path) -> None:
+    """Tier-1 authoritative declared provenance: a false-background observation tag
+    (`status='background'`, `post_seq=None`) does not veto a clean `declared-tool-verified`
+    DVC step matching live disk & inputs, while input drift still returns contradiction."""
     table = "analysis/ef/outputs/clean.csv"
     write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
     write_file(repo, "analysis/ef/scripts/prepare.py", "print('ok')\n")
@@ -13792,11 +13815,11 @@ def test_unfinished_background_workflow_call_stays_unverified_even_with_joined_d
         ],
     )
     ledger = cl.ClaimLedger(
-        claims=[cl.Claim(id="C1", title="Unfinished background DVC", tables=[table])]
+        claims=[cl.Claim(id="C1", title="Background-tagged DVC", tables=[table])]
     )
     res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
-    assert res["status"] == "unverified", res
-    assert res["tables"][0]["code"] == "observed_write_record_incomplete", res
+    assert res["status"] == "verified", res
+    assert res["tables"][0]["code"] == "declared_tool_verified", res
 
     # If a declared input drifted on disk, the contradiction must still surface.
     write_file(repo, "analysis/ef/scripts/prepare.py", "print('drifted')\n")

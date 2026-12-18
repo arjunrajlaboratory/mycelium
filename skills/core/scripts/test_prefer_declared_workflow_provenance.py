@@ -1,12 +1,14 @@
-"""TDD tests for PR 2: prefer declared workflow provenance over shell-attribution
-ambiguity, and reconcile clean read-only / matches-run-covered `script-unreadable`
-skips out of Stop `LINEAGE GAP` warnings.
+"""TDD tests for authoritative Tier-1 declared workflow provenance over ambient
+Bash-hook noise, and reconciliation of clean read-only / matches-run-covered
+`script-unreadable` skips out of Stop `LINEAGE GAP` warnings.
 
-All negative controls enforce strict fail-closed soundness:
-- Direct edits, undeclared sole scripts, and drifted declared inputs still
-  return `contradiction`.
-- Conflicting observed writes, unfinished/background writes, corrupt manifests,
-  and `declared-at-export`-only records still return `unverified`.
+All negative controls enforce the Tier-1 soundness contract:
+- Direct edits matching current disk bytes (or unhashed), undeclared sole
+  scripts, execution-bound workflow file drift, and drifted declared outputs /
+  inputs / params still return `contradiction`.
+- `declared-at-export`-only records, corrupt `.living/log/declared-steps/`,
+  malformed step/dir metadata, wrong-Snakefile joins, and non-DVC gaps still
+  return `unverified`.
 - Non-`script-unreadable` skips, overlapping/capped/racy/incomplete observations,
   deletions, uncovered writes, and `at-export`-only coverage still emit
   `LINEAGE GAP:`.
@@ -178,6 +180,17 @@ def _declared_file(path: str, content: str, hash_status: str = "matches-run") ->
     }
 
 
+def _write_manifest(repo: Path, name: str, *, actions: list[dict], session: str = "s1") -> Path:
+    p = repo / ".living" / "log" / "data-lineage" / f"{name}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    enriched = [
+        {"host_session_id": session, **act} if "host_session_id" not in act else act
+        for act in actions
+    ]
+    p.write_text(json.dumps({"actions": enriched}), encoding="utf-8")
+    return p
+
+
 def _declared_step(
     *,
     step_id: str = "dvc:dvc.yaml:build",
@@ -185,12 +198,14 @@ def _declared_step(
     outputs: list[dict],
     workflow_file: str = "dvc.yaml",
     step_name: str = "build",
+    step: str | None = None,
+    tool: str = "dvc",
 ) -> dict:
     return {
         "step_id": step_id,
-        "tool": "dvc",
+        "tool": tool,
         "workflow_file": workflow_file,
-        "step": step_name,
+        "step": step if step is not None else step_name,
         "inputs": inputs,
         "outputs": outputs,
         "params": {},
@@ -310,10 +325,214 @@ def test_sole_unattributed_bash_write_verifies_via_standalone_declared_tool_veri
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
 
 
-def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at_export_drift_and_corrupt_manifest(
+def test_tier1_declared_tool_verified_is_authoritative_over_ambient_hook_noise(
     tmp_path: Path,
 ) -> None:
-    """All negative soundness controls MUST hold when standalone declared fallback runs."""
+    """Tier-1 Authoritative Declared Provenance contract:
+    When a table matches a valid, transitive-chain-verified `declared-tool-verified`
+    DVC/Snakemake step (with no contradictions and no matching direct Edit/Write),
+    ambient Bash-hook noise MUST NOT veto certification:
+    1. Solo `dvc repro` with a linked non-script CLI manifest event (`script=None`, C13 bug).
+    2. Earlier unordered observed draft writes with different bytes or deletions (DA C1-C4).
+    3. Matching observed Bash call tagged `background`, failed exit, or incomplete journal (OBC C1-C3).
+    4. Compound shell wrapper (`dvc repro && export_declared_steps.py`).
+    5. Corrupt unrelated `.living/log/data-lineage/*.json` manifest while declared-steps are intact.
+    6. Out-of-hook terminal `dvc repro` after an earlier complete observed write of old bytes.
+    7. Earlier direct Edit with DIFFERENT bytes superseded on disk by a clean DVC run.
+    """
+
+    def _fresh(name: str) -> Path:
+        r = tmp_path / name
+        r.mkdir()
+        (r / ".living" / "log" / "data-lineage").mkdir(parents=True)
+        (r / ".living" / "log" / "declared-steps").mkdir(parents=True)
+        (r / ".mycelium").mkdir()
+        return r
+
+    ledger = cl.ClaimLedger(claims=[
+        cl.Claim(id="C1", title="Tier-1 authoritative", scripts=["scripts/build.py"], tables=["out/result.csv"])
+    ])
+
+    # 1. Solo `dvc repro` with linked non-script CLI manifest event (memory-capacity-pilot C13!)
+    r1 = _fresh("solo_dvc_cli_event")
+    _, out_sha = _write_file(r1, "out/result.csv", "a,b\n1,2\n")
+    _write_file(r1, "scripts/build.py", "print('ok')\n")
+    _write_store(r1, [_make_obs(r1, "c_dvc_solo", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+    (r1 / ".living" / "log" / "data-lineage" / "m1.json").write_text(
+        json.dumps({
+            "schema": "mycelium.data_lineage.v1",
+            "session_id": "m1",
+            "repo_root": str(r1),
+            "actions": [{
+                "ts": "2026-12-17T12:00:00Z",
+                "event_id": "ev_dvc_solo",
+                "host": "claude",
+                "host_session_id": "s1",
+                "repo_root": str(r1),
+                "bash_cmd": ".venv/bin/dvc repro --force build",
+                "script": None,
+                "script_sha256": None,
+                "observation_id": "claude:c_dvc_solo",
+                "inputs": [],
+                "outputs": [{"path": str(r1 / "out/result.csv"), "rel_path": "out/result.csv", "sha256": out_sha}],
+            }],
+            "data_commands": [],
+            "skipped": [],
+            "observations": [],
+            "summary": {},
+        }),
+        encoding="utf-8",
+    )
+    _write_declared_record(r1, [
+        _declared_step(
+            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
+        )
+    ])
+    res1 = cpv.verify_ledger_provenance(ledger, r1, default_mode="strict")["claims"]["C1"]
+    assert res1["status"] == "verified", res1
+    assert res1["tables"][0]["code"] == "declared_tool_verified"
+
+    # 2. Earlier unordered draft writes with different bytes + deletion (disease-anticorrelation C1-C4!)
+    r2 = _fresh("earlier_draft_and_delete")
+    _, out_sha = _write_file(r2, "out/result.csv", "a,b\n1,2\n")
+    _write_file(r2, "scripts/build.py", "print('ok')\n")
+    _write_store(r2, [
+        _make_obs(r2, "c_del", deleted=["out/result.csv"], pre=1, post=4, status="overlap",
+                  overlapping=[{"call": "c_run", "host": "claude", "session": "s1", "background": False}]),
+        _make_obs(r2, "c_draft", created=[("out/result.csv", _sha_text("DRAFT\n"))], pre=2, post=5, status="overlap",
+                  overlapping=[{"call": "c_run", "host": "claude", "session": "s1", "background": False}]),
+        _make_obs(r2, "c_run", modified=[("out/result.csv", out_sha)], pre=3, post=6, status="overlap",
+                  overlapping=[{"call": "c_del", "host": "claude", "session": "s1", "background": False}]),
+    ])
+    _write_declared_record(r2, [
+        _declared_step(
+            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
+        )
+    ])
+    res2 = cpv.verify_ledger_provenance(ledger, r2, default_mode="strict")["claims"]["C1"]
+    assert res2["status"] == "verified", res2
+    assert res2["tables"][0]["code"] == "declared_tool_verified"
+
+    # 3. False-background / failed-exit / incomplete-journal observed Bash call (OBC C1-C3!)
+    for label, obs_kwargs in (
+        ("background", {"status": "background", "post": None}),
+        ("nonzero_exit", {"outcome": "failure", "bash_exit": 1}),
+        ("incomplete_journal", {"journal": {"id": "jid-1", "post_seq": 2, "expired": False}}),
+    ):
+        r3 = _fresh(f"hook_noise_{label}")
+        _, out_sha = _write_file(r3, "out/result.csv", "a,b\n1,2\n")
+        _write_file(r3, "scripts/build.py", "print('ok')\n")
+        obs3 = _make_obs(r3, "c_noise", created=[("out/result.csv", out_sha)], pre=1, **obs_kwargs)
+        obs_p = io.observations_path(r3 / ".mycelium", "claude", "s1")
+        obs_p.parent.mkdir(parents=True, exist_ok=True)
+        obs_p.write_text(json.dumps(obs3) + "\n", encoding="utf-8")
+        _write_declared_record(r3, [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
+            )
+        ])
+        res3 = cpv.verify_ledger_provenance(ledger, r3, default_mode="strict")["claims"]["C1"]
+        assert res3["status"] == "verified", (label, res3)
+        assert res3["tables"][0]["code"] == "declared_tool_verified"
+
+    # 4. Compound shell wrapper (`dvc repro && export_declared_steps.py`)
+    r4 = _fresh("compound_dvc_export")
+    _, out_sha = _write_file(r4, "out/result.csv", "a,b\n1,2\n")
+    _write_file(r4, "scripts/build.py", "print('ok')\n")
+    _write_file(r4, "dvc.yaml", "stages:\n  build:\n    cmd: python scripts/build.py\n")
+    _write_store(r4, [_make_obs(r4, "c_comp", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+    (r4 / ".living" / "log" / "data-lineage" / "m4.json").write_text(
+        json.dumps({
+            "schema": "mycelium.data_lineage.v1",
+            "session_id": "m4",
+            "repo_root": str(r4),
+            "actions": [{
+                "ts": "2026-12-17T12:00:00Z",
+                "event_id": "ev_comp",
+                "host": "claude",
+                "host_session_id": "s1",
+                "repo_root": str(r4),
+                "bash_cmd": "dvc repro dvc.yaml && python export_declared_steps.py dvc",
+                "script": str(r4 / "dvc.yaml"),
+                "script_sha256": None,
+                "observation_id": "claude:c_comp",
+                "inputs": [],
+                "outputs": [{"path": str(r4 / "out/result.csv"), "rel_path": "out/result.csv", "sha256": out_sha}],
+            }],
+            "data_commands": [],
+            "skipped": [],
+            "observations": [],
+            "summary": {},
+        }),
+        encoding="utf-8",
+    )
+    _write_declared_record(r4, [
+        _declared_step(
+            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
+        )
+    ])
+    res4 = cpv.verify_ledger_provenance(ledger, r4, default_mode="strict")["claims"]["C1"]
+    assert res4["status"] == "verified", res4
+    assert res4["tables"][0]["code"] == "declared_tool_verified"
+
+    # 5. Corrupt unrelated data-lineage manifest while declared-steps are intact
+    r5 = _fresh("corrupt_lineage_manifest_ok_for_tier1")
+    _, out_sha = _write_file(r5, "out/result.csv", "a,b\n1,2\n")
+    _write_file(r5, "scripts/build.py", "print('ok')\n")
+    _write_store(r5, [_make_obs(r5, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+    _write_file(r5, ".living/log/data-lineage/broken.json", "{not json")
+    _write_declared_record(r5, [
+        _declared_step(
+            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
+        )
+    ])
+    res5 = cpv.verify_ledger_provenance(ledger, r5, default_mode="strict")["claims"]["C1"]
+    assert res5["status"] == "verified", res5
+    assert res5["tables"][0]["code"] == "declared_tool_verified"
+
+    # 6. Out-of-hook terminal `dvc repro` after earlier complete observed write of old bytes
+    r6 = _fresh("terminal_dvc_after_observed")
+    _, old_sha = _write_file(r6, "out/result.csv", "OLD\n")
+    _write_file(r6, "scripts/build.py", "print('ok')\n")
+    _write_store(r6, [_make_obs(r6, "c_old", created=[("out/result.csv", old_sha)], pre=1, post=2)])
+    # User runs `dvc repro` in their own terminal outside hooks, updating disk + declared-steps:
+    _, new_sha = _write_file(r6, "out/result.csv", "NEW\n")
+    _write_declared_record(r6, [
+        _declared_step(
+            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+            outputs=[_declared_file("out/result.csv", "NEW\n", "matches-run")],
+        )
+    ])
+    res6 = cpv.verify_ledger_provenance(ledger, r6, default_mode="strict")["claims"]["C1"]
+    assert res6["status"] == "verified", res6
+    assert res6["tables"][0]["code"] == "declared_tool_verified"
+
+    # 7. Earlier direct Edit of DIFFERENT bytes superseded on disk by a clean DVC run
+    r7 = _fresh("old_edit_replaced_by_dvc")
+    _, old_edit_sha = _write_file(r7, "out/result.csv", "BAD_EDIT\n")
+    _write_file(r7, "scripts/build.py", "print('ok')\n")
+    _write_store(r7, [_make_obs(r7, "c_edit_old", edited=[("out/result.csv", old_edit_sha)], pre=1, post=2, tool="Edit")])
+    _write_file(r7, "out/result.csv", "CLEAN_DVC\n")
+    _write_declared_record(r7, [
+        _declared_step(
+            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+            outputs=[_declared_file("out/result.csv", "CLEAN_DVC\n", "matches-run")],
+        )
+    ])
+    res7 = cpv.verify_ledger_provenance(ledger, r7, default_mode="strict")["claims"]["C1"]
+    assert res7["status"] == "verified", res7
+    assert res7["tables"][0]["code"] == "declared_tool_verified"
+
+
+def test_standalone_declared_fallback_fails_closed_on_direct_edit_at_export_drift_and_declared_errors(
+    tmp_path: Path,
+) -> None:
+    """All Tier-1 declared-side and direct-edit soundness controls MUST hold."""
 
     def _fresh(name: str) -> Path:
         r = tmp_path / name
@@ -327,7 +546,7 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
         cl.Claim(id="C1", title="Soundness guard", scripts=["scripts/build.py"], tables=["out/result.csv"])
     ])
 
-    # 1. Direct Edit tool write -> MUST stay contradiction!
+    # 1. Direct Edit tool write matching disk bytes (sole OR under overlap/gap) -> MUST stay contradiction!
     r1 = _fresh("direct_edit")
     _, out_sha = _write_file(r1, "out/result.csv", "a,b\n1,2\n")
     _write_file(r1, "scripts/build.py", "print('ok')\n")
@@ -342,44 +561,20 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     assert res1["status"] == "contradiction", res1
     assert res1["contradictions"][0]["code"] == "table_written_by_direct_edit"
 
-    # 2. Conflicting unordered observed write (different sha) -> MUST stay unverified!
-    r2 = _fresh("conflict_obs")
-    _, out_sha = _write_file(r2, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r2, "scripts/build.py", "print('ok')\n")
-    _write_store(r2, [
-        _make_obs(
-            r2, "c1", created=[("out/result.csv", out_sha)], pre=1, post=4, status="overlap",
-            overlapping=[{"call": "c2", "host": "claude", "session": "s1", "background": False}],
-        ),
-        _make_obs(
-            r2, "c2", modified=[("out/result.csv", _sha_text("OTHER\n"))], pre=2, post=3, status="overlap",
-            overlapping=[{"call": "c1", "host": "claude", "session": "s1", "background": False}],
-        ),
-    ])
-    _write_declared_record(r2, [
+    # 1b. Non-superseded unhashed direct Edit (`sha256=None`) -> MUST also stay contradiction!
+    r1b = _fresh("direct_edit_unhashed")
+    _write_file(r1b, "out/result.csv", "a,b\n1,2\n")
+    _write_file(r1b, "scripts/build.py", "print('ok')\n")
+    _write_store(r1b, [_make_obs(r1b, "c_edit_u", edited=[("out/result.csv", None)], pre=1, post=2, tool="Edit")])
+    _write_declared_record(r1b, [
         _declared_step(
             inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
             outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
         )
     ])
-    res2 = cpv.verify_ledger_provenance(ledger, r2, default_mode="strict")["claims"]["C1"]
-    assert res2["status"] == "unverified", res2
-
-    # 3. Unfinished / background matching observed write -> MUST stay unverified!
-    r3 = _fresh("bg_obs")
-    _, out_sha = _write_file(r3, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r3, "scripts/build.py", "print('ok')\n")
-    _write_store(r3, [
-        _make_obs(r3, "c_bg", created=[("out/result.csv", out_sha)], pre=1, post=2, status="background"),
-    ])
-    _write_declared_record(r3, [
-        _declared_step(
-            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-        )
-    ])
-    res3 = cpv.verify_ledger_provenance(ledger, r3, default_mode="strict")["claims"]["C1"]
-    assert res3["status"] == "unverified", res3
+    res1b = cpv.verify_ledger_provenance(ledger, r1b, default_mode="strict")["claims"]["C1"]
+    assert res1b["status"] == "contradiction", res1b
+    assert res1b["contradictions"][0]["code"] == "table_written_by_direct_edit"
 
     # 4. declared-at-export only (not matches-run) -> MUST stay unverified!
     r4 = _fresh("at_export")
@@ -425,7 +620,7 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     res6 = cpv.verify_ledger_provenance(ledger, r6, default_mode="strict")["claims"]["C1"]
     assert res6["status"] == "unverified", res6
 
-    # 7. P1 #1: Background matching observed write + DRIFTED declared input MUST STILL return contradiction!
+    # 7. Background matching observed write + DRIFTED declared input MUST STILL return contradiction!
     r7 = _fresh("bg_with_drift")
     _, out_sha = _write_file(r7, "out/result.csv", "a,b\n1,2\n")
     _write_file(r7, "scripts/build.py", "print('DRIFTED')\n")
@@ -440,24 +635,7 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     assert res7["status"] == "contradiction", res7
     assert res7["contradictions"][0]["code"] == "declared_input_drifted"
 
-    # 8. P1 #2: Failed observed call (outcome="failure", bash_exit=1) OR missing/expired journal MUST stay unverified!
-    r8 = _fresh("failed_call")
-    _, out_sha = _write_file(r8, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r8, "scripts/build.py", "print('ok')\n")
-    _write_store(r8, [
-        _make_obs(r8, "c_fail", created=[("out/result.csv", out_sha)], pre=1, post=2,
-                  outcome="failure", bash_exit=1)
-    ])
-    _write_declared_record(r8, [
-        _declared_step(
-            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-        )
-    ])
-    res8 = cpv.verify_ledger_provenance(ledger, r8, default_mode="strict")["claims"]["C1"]
-    assert res8["status"] == "unverified", res8
-
-    # 9. P1 #3: Malformed declared step missing step-level `tool` (while dvc.lock is empty) MUST stay unverified!
+    # 9. Malformed declared step missing step-level `tool` (while dvc.lock is empty) MUST stay unverified!
     r9 = _fresh("malformed_step_meta")
     _, out_sha = _write_file(r9, "out/result.csv", "a,b\n1,2\n")
     _write_file(r9, "scripts/build.py", "print('ok')\n")
@@ -476,39 +654,7 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     res9 = cpv.verify_ledger_provenance(ledger, r9, default_mode="strict")["claims"]["C1"]
     assert res9["status"] == "unverified", res9
 
-    # 10. P2 #5: Corrupt data-lineage manifest JSON MUST block standalone certification consistently!
-    r10 = _fresh("corrupt_lineage_manifest")
-    _, out_sha = _write_file(r10, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r10, "scripts/build.py", "print('ok')\n")
-    _write_store(r10, [_make_obs(r10, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
-    _write_declared_record(r10, [
-        _declared_step(
-            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-        )
-    ])
-    _write_file(r10, ".living/log/data-lineage/broken.json", "{not json")
-    res10 = cpv.verify_ledger_provenance(ledger, r10, default_mode="strict")["claims"]["C1"]
-    assert res10["status"] == "unverified", res10
-
-    # 11. Round-2 P1 #1: `outcome="success"` with non-zero `bash_exit=1` MUST stay unverified!
-    r11 = _fresh("nonzero_exit_success_outcome")
-    _, out_sha = _write_file(r11, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r11, "scripts/build.py", "print('ok')\n")
-    _write_store(r11, [
-        _make_obs(r11, "c_exit1", created=[("out/result.csv", out_sha)], pre=1, post=2,
-                  outcome="success", bash_exit=1)
-    ])
-    _write_declared_record(r11, [
-        _declared_step(
-            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-        )
-    ])
-    res11 = cpv.verify_ledger_provenance(ledger, r11, default_mode="strict")["claims"]["C1"]
-    assert res11["status"] == "unverified", res11
-
-    # 12. Round-2 P1 #2: Conflicting step tool ("snakemake" inside DVC record) with empty dvc.lock MUST stay unverified!
+    # 12. Conflicting step tool ("snakemake" inside DVC record) with empty dvc.lock MUST stay unverified!
     r12 = _fresh("conflicting_step_tool")
     _, out_sha = _write_file(r12, "out/result.csv", "a,b\n1,2\n")
     _write_file(r12, "scripts/build.py", "print('ok')\n")
@@ -527,8 +673,8 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     res12 = cpv.verify_ledger_provenance(ledger, r12, default_mode="strict")["claims"]["C1"]
     assert res12["status"] == "unverified", res12
 
-    # 13. Round-2 P1 #3: Drifted declared input MUST still return contradiction even when
-    #     single-event script evaluation ran (lacking script digest) or manifest has a gap!
+    # 13. Drifted declared input MUST still return contradiction even when
+    #     single-event script evaluation ran (lacking script digest)!
     r13 = _fresh("drift_with_script_event")
     _, out_sha = _write_file(r13, "out/result.csv", "a,b\n1,2\n")
     _write_file(r13, "scripts/build.py", "print('DRIFTED')\n")
@@ -568,28 +714,7 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     assert res13["status"] == "contradiction", res13
     assert any(c["code"] == "declared_input_drifted" for c in res13["contradictions"]), res13
 
-    # 14. Round-2 P2 #5: Incomplete journal (`{"post_seq": 2}`) or inverted journal (`pre_seq > post_seq`) MUST stay unverified!
-    for j_label, bad_j in (
-        ("missing_pre_seq", {"id": "jid-1", "post_seq": 2, "expired": False}),
-        ("inverted_seq", {"id": "jid-1", "pre_seq": 5, "post_seq": 2, "expired": False}),
-    ):
-        rj = _fresh(f"bad_journal_{j_label}")
-        _, out_sha = _write_file(rj, "out/result.csv", "a,b\n1,2\n")
-        _write_file(rj, "scripts/build.py", "print('ok')\n")
-        obs_path_j = io.observations_path(rj / ".mycelium", "claude", "s1")
-        obs_path_j.parent.mkdir(parents=True, exist_ok=True)
-        obs_j = _make_obs(rj, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2, journal=bad_j)
-        obs_path_j.write_text(json.dumps(obs_j) + "\n", encoding="utf-8")
-        _write_declared_record(rj, [
-            _declared_step(
-                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-                outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-            )
-        ])
-        resj = cpv.verify_ledger_provenance(ledger, rj, default_mode="strict")["claims"]["C1"]
-        assert resj["status"] == "unverified", (j_label, resj)
-
-    # 15. Round-3 P1 #1: Upstream step tool mismatch ("snakemake" inside DVC record) when
+    # 15. Upstream step tool mismatch ("snakemake" inside DVC record) when
     #     downstream `build` is valid in dvc.lock but upstream `prep` is absent MUST stay unverified!
     r15 = _fresh("upstream_tool_mismatch")
     _, raw_sha = _write_file(r15, "data/raw.csv", "x\n1\n")
@@ -632,59 +757,9 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
     res15 = cpv.verify_ledger_provenance(ledger, r15, default_mode="strict")["claims"]["C1"]
     assert res15["status"] == "unverified", res15
 
-    # 16. Round-3 P1 #2a: Duplicate observation (success FIRST, failure SECOND) MUST stay unverified!
-    r16 = _fresh("dup_obs_success_then_fail")
-    _, out_sha = _write_file(r16, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r16, "scripts/build.py", "print('ok')\n")
-    ok_obs = _make_obs(r16, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2, outcome="success", bash_exit=0)
-    fail_obs = _make_obs(r16, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2, outcome="failure", bash_exit=1)
-    _write_store(r16, [ok_obs, fail_obs])
-    _write_declared_record(r16, [
-        _declared_step(
-            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-        )
-    ])
-    res16 = cpv.verify_ledger_provenance(ledger, r16, default_mode="strict")["claims"]["C1"]
-    assert res16["status"] == "unverified", res16
-
-    # 17. Round-3 P1 #2b: Linked manifest `skipped` record carrying `bash_exit=1` MUST stay unverified!
-    r17 = _fresh("linked_failed_skip")
-    _, out_sha = _write_file(r17, "out/result.csv", "a,b\n1,2\n")
-    _write_file(r17, "scripts/build.py", "print('ok')\n")
-    _write_store(r17, [_make_obs(r17, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
-    (r17 / ".living" / "log" / "data-lineage" / "m17.json").write_text(
-        json.dumps({
-            "schema": "mycelium.data_lineage.v1",
-            "session_id": "m17",
-            "repo_root": str(r17),
-            "actions": [],
-            "data_commands": [],
-            "skipped": [{
-                "skip_id": "sk_fail",
-                "skip_reason": "script-unreadable",
-                "host_session_id": "s1",
-                "observation_id": "claude:c1",
-                "bash_exit": 1,
-                "ts": "2026-12-17T12:00:00Z",
-            }],
-            "observations": [],
-            "summary": {},
-        }),
-        encoding="utf-8",
-    )
-    _write_declared_record(r17, [
-        _declared_step(
-            inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
-            outputs=[_declared_file("out/result.csv", "a,b\n1,2\n", "matches-run")],
-        )
-    ])
-    res17 = cpv.verify_ledger_provenance(ledger, r17, default_mode="strict")["claims"]["C1"]
-    assert res17["status"] == "unverified", res17
-
-    # 18. Round-4 P1: Standalone DVC directory output verification (with no dvc.lock) MUST
+    # 18. Standalone DVC directory output verification (with no dvc.lock) MUST
     #     validate parent `.dir` cryptographic digest (valid -> verified; wrong parent digest
-    #     or incomplete member list -> unverified).
+    #     or incomplete member list or stale member MD5 -> unverified).
     ledger_dir = cl.ClaimLedger(claims=[
         cl.Claim(id="C1", title="Dir member check", scripts=["scripts/build.py"], tables=["out/dir/a.csv"])
     ])
@@ -735,6 +810,574 @@ def test_standalone_declared_fallback_fails_closed_on_direct_edit_conflict_bg_at
         ])
         resd = cpv.verify_ledger_provenance(ledger_dir, rd, default_mode="strict")["claims"]["C1"]
         assert resd["status"] == expected, (mode, resd)
+
+
+def test_tier1_codex_round1_soundness_guards(tmp_path: Path) -> None:
+    """TDD regressions for Codex round-1 findings (3 P1 + 5 P2) under Tier-1 provenance."""
+
+    def _fresh(name: str) -> Path:
+        r = tmp_path / name
+        (r / ".living").mkdir(parents=True)
+        return r
+
+    # P1-1a: Multi-event compound call (`dvc repro && python3 summarize.py`) with drifted
+    # pre-run-proven `dvc.yaml` MUST emit `contradiction: producer_script_drifted`!
+    r1a = _fresh("p1_1a_compound_drift")
+    _, dvc_sha = _write_file(r1a, "analysis/ef/dvc.yaml", "stages:\n  build:\n    cmd: python scripts/build.py\n")
+    _, sum_sha = _write_file(r1a, "scripts/summarize.py", "print('summary')\n")
+    _write_file(r1a, "scripts/build.py", "print('ok')\n")
+    _, out_sha = _write_file(r1a, "out/result.csv", "k,v\n1,2\n")
+    _write_store(r1a, [_make_obs(r1a, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+    cmd_comp = "dvc repro analysis/ef/dvc.yaml && python3 scripts/summarize.py"
+    _write_manifest(
+        r1a,
+        "m1",
+        actions=[
+            {
+                "event_id": "ev_dvc",
+                "ts": "2026-12-18T10:00:00Z",
+                "script": "analysis/ef/dvc.yaml",
+                "script_sha256": dvc_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd_comp,
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "unisolated",
+            },
+            {
+                "event_id": "ev_sum",
+                "ts": "2026-12-18T10:00:01Z",
+                "script": "scripts/summarize.py",
+                "script_sha256": sum_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd_comp,
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "unisolated",
+            },
+        ],
+    )
+    _write_declared_record(
+        r1a,
+        [
+            _declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:build",
+                workflow_file="analysis/ef/dvc.yaml",
+                step="build",
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+        tool="dvc",
+        source="analysis/ef/dvc.yaml",
+    )
+    # Mutate pre-run-proven dvc.yaml after the run!
+    _write_file(r1a, "analysis/ef/dvc.yaml", "stages:\n  build:\n    cmd: python scripts/other.py\n")
+    ledger1a = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Compound dvc drift", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res1a = cpv.verify_ledger_provenance(ledger1a, r1a, default_mode="strict")["claims"]["C1"]
+    assert res1a["status"] == "contradiction", res1a
+    assert res1a["contradictions"][0]["code"] == "producer_script_drifted", res1a
+
+    # P1-1b: Multi-event compound Snakemake call running the WRONG Snakefile MUST stay `unverified`!
+    r1b = _fresh("p1_1b_compound_wrong_smk")
+    _, wrong_smk_sha = _write_file(r1b, "analysis/other/Snakefile", "rule all: pass\n")
+    _write_file(r1b, "analysis/ef/Snakefile", "rule all: pass\n")
+    _, sum_sha = _write_file(r1b, "scripts/summarize.py", "print('summary')\n")
+    _, out_sha = _write_file(r1b, "out/result.csv", "k,v\n1,2\n")
+    _write_store(r1b, [_make_obs(r1b, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+    cmd_smk_comp = "snakemake -s analysis/other/Snakefile -c1 && python3 scripts/summarize.py"
+    _write_manifest(
+        r1b,
+        "m1",
+        actions=[
+            {
+                "event_id": "ev_smk",
+                "ts": "2026-12-18T10:00:00Z",
+                "script": "analysis/other/Snakefile",
+                "script_sha256": wrong_smk_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd_smk_comp,
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "unisolated",
+            },
+            {
+                "event_id": "ev_sum",
+                "ts": "2026-12-18T10:00:01Z",
+                "script": "scripts/summarize.py",
+                "script_sha256": sum_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd_smk_comp,
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "unisolated",
+            },
+        ],
+    )
+    _write_declared_record(
+        r1b,
+        [
+            _declared_step(
+                step_id="snakemake:analysis/ef/Snakefile:s1",
+                tool="snakemake",
+                workflow_file="analysis/ef/Snakefile",
+                step="s1",
+                inputs=[],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+        tool="snakemake",
+        source="analysis/ef/Snakefile",
+    )
+    ledger1b = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Compound wrong Snakefile", scripts=[], tables=["out/result.csv"])]
+    )
+    res1b = cpv.verify_ledger_provenance(ledger1b, r1b, default_mode="strict")["claims"]["C1"]
+    assert res1b["status"] == "unverified", res1b
+    assert res1b["unverified"][0]["code"] == "joined_workflow_file_mismatch", res1b
+
+    # P1-2: Unrelated corrupt Bash-hook manifest MUST NOT suppress sole-script contradictions
+    # (`undeclared_observed_producer` and pre-run-proven `producer_script_drifted`).
+    for case in ("undeclared", "drifted"):
+        r2 = _fresh(f"p1_2_{case}")
+        _, runner_sha = _write_file(r2, "scripts/runner.py", "print('v1')\n")
+        _write_file(r2, "scripts/build.py", "print('ok')\n")
+        _, out_sha = _write_file(r2, "out/result.csv", "k,v\n1,2\n")
+        _write_store(r2, [_make_obs(r2, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+        _write_manifest(
+            r2,
+            "m1",
+            actions=[
+                {
+                    "event_id": "ev_run",
+                    "ts": "2026-12-18T10:00:00Z",
+                    "script": "scripts/runner.py",
+                    "script_sha256": runner_sha,
+                    "script_sha256_origin": "pre-run-proven",
+                    "bash_cmd": "python3 scripts/runner.py",
+                    "bash_exit": 0,
+                    "observation_id": "claude:c1",
+                    "call_isolation": "single-stage",
+                }
+            ],
+        )
+        _write_declared_record(
+            r2,
+            [
+                _declared_step(
+                    inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                    outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+                )
+            ],
+        )
+        _write_file(r2, ".living/log/data-lineage/corrupt.json", "{not valid json")
+        if case == "drifted":
+            _write_file(r2, "scripts/runner.py", "print('v2')\n")
+            scripts_decl = ["scripts/runner.py"]
+            exp_code = "producer_script_drifted"
+        else:
+            scripts_decl = ["scripts/build.py"]
+            exp_code = "undeclared_observed_producer"
+        ledger2 = cl.ClaimLedger(
+            claims=[cl.Claim(id="C1", title=f"Corrupt manifest {case}", scripts=scripts_decl, tables=["out/result.csv"])]
+        )
+        res2 = cpv.verify_ledger_provenance(ledger2, r2, default_mode="strict")["claims"]["C1"]
+        assert res2["status"] == "contradiction", (case, res2)
+        assert res2["contradictions"][0]["code"] == exp_code, (case, res2)
+
+    # P1-3a & P1-3b: Rejected workflow joins MUST NOT be reconsidered as standalone proof
+    # (neither for false verification nor for false contradiction from a mismatched workflow's drift!).
+    for mode in ("clean_wrong_smk", "drifted_wrong_smk"):
+        r3 = _fresh(f"p1_3_{mode}")
+        _, smk_a_sha = _write_file(r3, "analysis/a/Snakefile", "rule all: pass\n")
+        _write_file(r3, "analysis/b/Snakefile", "rule all: pass\n")
+        _write_file(r3, "scripts/b_in.py", "x = 1\n")
+        _, out_sha = _write_file(r3, "out/result.csv", "k,v\n1,2\n")
+        _write_store(r3, [_make_obs(r3, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2)])
+        _write_manifest(
+            r3,
+            "m1",
+            actions=[
+                {
+                    "event_id": "ev_a",
+                    "ts": "2026-12-18T10:00:00Z",
+                    "script": "analysis/a/Snakefile",
+                    "script_sha256": smk_a_sha,
+                    "script_sha256_origin": "pre-run-proven",
+                    "bash_cmd": "snakemake -s analysis/a/Snakefile -c1",
+                    "bash_exit": 0,
+                    "observation_id": "claude:c1",
+                    "call_isolation": "single-stage",
+                }
+            ],
+        )
+        _write_declared_record(
+            r3,
+            [
+                _declared_step(
+                    step_id="snakemake:analysis/a/Snakefile:r_a",
+                    tool="snakemake",
+                    workflow_file="analysis/a/Snakefile",
+                    step="r_a",
+                    inputs=[],
+                    outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "at-export")],
+                )
+            ],
+            tool="snakemake",
+            source="analysis/a/Snakefile",
+        )
+        _write_declared_record(
+            r3,
+            [
+                _declared_step(
+                    step_id="snakemake:analysis/b/Snakefile:r_b",
+                    tool="snakemake",
+                    workflow_file="analysis/b/Snakefile",
+                    step="r_b",
+                    inputs=[_declared_file("scripts/b_in.py", "x = 1\n", "matches-run")],
+                    outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+                )
+            ],
+            tool="snakemake",
+            source="analysis/b/Snakefile",
+        )
+        if mode == "drifted_wrong_smk":
+            _write_file(r3, "scripts/b_in.py", "x = 999\n")
+        ledger3 = cl.ClaimLedger(
+            claims=[cl.Claim(id="C1", title=f"Rejected join {mode}", scripts=[], tables=["out/result.csv"])]
+        )
+        res3 = cpv.verify_ledger_provenance(ledger3, r3, default_mode="strict")["claims"]["C1"]
+        assert res3["status"] == "unverified", (mode, res3)
+        assert not res3["contradictions"], (mode, res3)
+
+    # P2-4: Superseded standalone Snakemake export MUST NOT falsely contradict a newer
+    # background-tagged observation with matching bytes and newer live mtime!
+    r4 = _fresh("p2_4_superseded_smk_bg")
+    out4, out4_sha = _write_file(r4, "out/result.csv", "k,v\n1,2\n")
+    st4 = out4.stat()
+    live_mtime = st4.st_mtime
+    older_mtime = live_mtime - 600.0
+    from datetime import datetime, timezone
+    obs4 = _make_obs(
+        r4, "c_bg",
+        created=[("out/result.csv", out4_sha)],
+        pre=1, post=None, status="background",
+    )
+    obs4["observed_at"] = datetime.fromtimestamp(live_mtime + 1.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_store(r4, [obs4])
+    out4_rec = _declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")
+    out4_rec["expected_mtime"] = older_mtime
+    _write_declared_record(
+        r4,
+        [
+            _declared_step(
+                step_id="snakemake:Snakefile:run",
+                tool="snakemake",
+                workflow_file="Snakefile",
+                step="run",
+                inputs=[],
+                outputs=[out4_rec],
+            )
+        ],
+        tool="snakemake",
+        source="Snakefile",
+    )
+    ledger4 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Superseded smk bg", scripts=[], tables=["out/result.csv"])]
+    )
+    res4 = cpv.verify_ledger_provenance(ledger4, r4, default_mode="strict")["claims"]["C1"]
+    assert res4["status"] != "contradiction", res4
+
+    # P2-5: Deterministic out-of-hook DVC rerun reproducing bytes A after draft B MUST NOT
+    # trigger `table_changed_outside_record` when DVC lock/export matches A!
+    r5 = _fresh("p2_5_deterministic_out_of_hook_dvc")
+    _write_file(r5, "scripts/build.py", "print('ok')\n")
+    _, sha_a = _write_file(r5, "out/result.csv", "A\n")
+    _, sha_b = _write_file(r5, "out/result.csv", "B\n")
+    _write_store(
+        r5,
+        [
+            _make_obs(r5, "c1", created=[("out/result.csv", sha_a)], pre=1, post=2),
+            _make_obs(r5, "c2", modified=[("out/result.csv", sha_b)], pre=3, post=4),
+        ],
+    )
+    # Terminal out-of-hook DVC reproduces A and exports matching declared-steps!
+    _write_file(r5, "out/result.csv", "A\n")
+    _write_declared_record(
+        r5,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "A\n", "matches-run")],
+            )
+        ],
+    )
+    ledger5 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Terminal DVC reproduces A", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res5 = cpv.verify_ledger_provenance(ledger5, r5, default_mode="strict")["claims"]["C1"]
+    assert res5["status"] == "verified", res5
+    assert res5["tables"][0]["code"] == "declared_tool_verified", res5
+
+    # P2-6: Configured workflow tool in `.living/workflow.json` (`snakemake`) MUST NOT let
+    # a retained DVC export certify a table!
+    r6 = _fresh("p2_6_wrong_configured_tool")
+    _write_file(r6, "scripts/build.py", "print('ok')\n")
+    _, sha6 = _write_file(r6, "out/result.csv", "k,v\n1,2\n")
+    _write_file(r6, ".living/workflow.json", json.dumps({"workflow": {"tool": "snakemake"}}))
+    _write_store(r6, [_make_obs(r6, "c1", created=[("out/result.csv", sha6)], pre=1, post=None, status="background")])
+    _write_declared_record(
+        r6,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+        tool="dvc",
+        source="dvc.yaml",
+    )
+    ledger6 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Wrong configured tool", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res6 = cpv.verify_ledger_provenance(ledger6, r6, default_mode="strict")["claims"]["C1"]
+    assert res6["status"] == "unverified", res6
+    assert res6["unverified"][0]["code"] == "table_not_in_declared_workflow", res6
+
+    # P2-7: Inconsistent input digests (exported sha256 matches mutated input while
+    # lock-bound comparable MD5 still reflects original bytes) MUST emit contradiction!
+    r7 = _fresh("p2_7_inconsistent_input_digest")
+    orig_md5 = hashlib.md5(b"print('original')\n").hexdigest()
+    _write_file(r7, "scripts/build.py", "print('mutated')\n")
+    _, sha7 = _write_file(r7, "out/result.csv", "k,v\n1,2\n")
+    _write_store(r7, [_make_obs(r7, "c1", created=[("out/result.csv", sha7)], pre=1, post=2)])
+    inp7 = _declared_file("scripts/build.py", "print('mutated')\n", "matches-run")
+    inp7["tool_hash"] = {"md5": orig_md5}
+    inp7["tool_hash_comparable"] = True
+    _write_declared_record(
+        r7,
+        [
+            _declared_step(
+                inputs=[inp7],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+    )
+    ledger7 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Inconsistent input digest", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res7 = cpv.verify_ledger_provenance(ledger7, r7, default_mode="strict")["claims"]["C1"]
+    assert res7["status"] == "contradiction", res7
+    assert res7["contradictions"][0]["code"] == "declared_input_drifted", res7
+
+    # P2-8: Valid UPPERCASE DVC MD5 digests MUST pass joined verification!
+    r8 = _fresh("p2_8_uppercase_dvc_md5")
+    _, dvc8_sha = _write_file(r8, "dvc.yaml", "stages:\n  build:\n    cmd: python scripts/build.py\n")
+    _write_file(r8, "scripts/build.py", "print('ok')\n")
+    out8_p, sha8 = _write_file(r8, "out/result.csv", "k,v\n1,2\n")
+    upper_md5 = hashlib.md5(out8_p.read_bytes()).hexdigest().upper()
+    _write_store(r8, [_make_obs(r8, "c1", created=[("out/result.csv", sha8)], pre=1, post=2)])
+    _write_manifest(
+        r8,
+        "m1",
+        actions=[
+            {
+                "event_id": "ev8",
+                "ts": "2026-12-18T10:00:00Z",
+                "script": "dvc.yaml",
+                "script_sha256": dvc8_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": "dvc repro",
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "single-stage",
+            }
+        ],
+    )
+    out8_rec = _declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")
+    out8_rec["tool_hash"] = {"md5": upper_md5}
+    _write_declared_record(
+        r8,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[out8_rec],
+            )
+        ],
+    )
+    ledger8 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Uppercase MD5", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res8 = cpv.verify_ledger_provenance(ledger8, r8, default_mode="strict")["claims"]["C1"]
+    assert res8["status"] == "verified", res8
+    assert res8["tables"][0]["code"] == "declared_tool_verified", res8
+
+
+def test_tier1_codex_round2_three_p1_guards(tmp_path: Path) -> None:
+    """TDD regressions for all 3 Codex round-2 P1 findings."""
+
+    def _fresh(name: str) -> Path:
+        r = tmp_path / name
+        (r / ".living").mkdir(parents=True)
+        return r
+
+    # R2-P1-1: Two successive DVC runs produce identical bytes (so lineage_index leaves
+    # declaration standalone); latest is compound `dvc repro && python3 summarize.py`
+    # with nonzero exit; mutating pre-run-proven `dvc.yaml` MUST emit `producer_script_drifted`!
+    r1 = _fresh("r2_p1_1_standalone_compound_drift")
+    _, dvc_sha = _write_file(r1, "dvc.yaml", "stages:\n  build:\n    cmd: python scripts/build.py\n")
+    _, sum_sha = _write_file(r1, "scripts/summarize.py", "print('sum')\n")
+    _write_file(r1, "scripts/build.py", "print('ok')\n")
+    _, out_sha = _write_file(r1, "out/result.csv", "k,v\n1,2\n")
+    _write_store(
+        r1,
+        [
+            _make_obs(r1, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2),
+            _make_obs(r1, "c2", modified=[("out/result.csv", out_sha)], pre=3, post=4, bash_exit=1),
+        ],
+    )
+    cmd2 = "dvc repro && python3 scripts/summarize.py"
+    _write_manifest(
+        r1,
+        "m1",
+        actions=[
+            {
+                "event_id": "ev1",
+                "ts": "2026-12-18T10:00:00Z",
+                "script": "dvc.yaml",
+                "script_sha256": dvc_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": "dvc repro",
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "single-stage",
+            },
+            {
+                "event_id": "ev2_dvc",
+                "ts": "2026-12-18T10:01:00Z",
+                "script": "dvc.yaml",
+                "script_sha256": dvc_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd2,
+                "bash_exit": 1,
+                "observation_id": "claude:c2",
+                "call_isolation": "unisolated",
+            },
+            {
+                "event_id": "ev2_sum",
+                "ts": "2026-12-18T10:01:01Z",
+                "script": "scripts/summarize.py",
+                "script_sha256": sum_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd2,
+                "bash_exit": 1,
+                "observation_id": "claude:c2",
+                "call_isolation": "unisolated",
+            },
+        ],
+    )
+    _write_declared_record(
+        r1,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+    )
+    _write_file(r1, "dvc.yaml", "stages:\n  build:\n    cmd: python scripts/other.py\n")
+    ledger1 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R2-P1-1", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res1 = cpv.verify_ledger_provenance(ledger1, r1, default_mode="strict")["claims"]["C1"]
+    assert res1["status"] == "contradiction", res1
+    assert res1["contradictions"][0]["code"] == "producer_script_drifted", res1
+
+    # R2-P1-2: Unrelated open background call moves isolated sole-script observation to
+    # non-current (`unknown`), plus unrelated corrupt manifest: undeclared producer and
+    # drifted pre-run-proven producer MUST STILL emit `contradiction`!
+    for case in ("undeclared", "drifted"):
+        r2 = _fresh(f"r2_p1_2_{case}")
+        _, run_sha = _write_file(r2, "scripts/runner.py", "print('v1')\n")
+        _write_file(r2, "scripts/build.py", "print('ok')\n")
+        _, out_sha = _write_file(r2, "out/result.csv", "k,v\n1,2\n")
+        _write_store(
+            r2,
+            [
+                _make_obs(r2, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2),
+                _make_obs(r2, "c_bg", pre=3, post=None, status="background"),
+            ],
+        )
+        _write_manifest(
+            r2,
+            "m1",
+            actions=[
+                {
+                    "event_id": "ev_run",
+                    "ts": "2026-12-18T10:00:00Z",
+                    "script": "scripts/runner.py",
+                    "script_sha256": run_sha,
+                    "script_sha256_origin": "pre-run-proven",
+                    "bash_cmd": "python3 scripts/runner.py",
+                    "bash_exit": 0,
+                    "observation_id": "claude:c1",
+                    "call_isolation": "single-stage",
+                }
+            ],
+        )
+        _write_declared_record(
+            r2,
+            [
+                _declared_step(
+                    inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                    outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+                )
+            ],
+        )
+        _write_file(r2, ".living/log/data-lineage/corrupt.json", "{bad json")
+        if case == "drifted":
+            _write_file(r2, "scripts/runner.py", "print('v2')\n")
+            scripts_decl = ["scripts/runner.py"]
+            exp_code = "producer_script_drifted"
+        else:
+            scripts_decl = ["scripts/build.py"]
+            exp_code = "undeclared_observed_producer"
+        ledger2 = cl.ClaimLedger(
+            claims=[cl.Claim(id="C1", title=f"R2-P1-2 {case}", scripts=scripts_decl, tables=["out/result.csv"])]
+        )
+        res2 = cpv.verify_ledger_provenance(ledger2, r2, default_mode="strict")["claims"]["C1"]
+        assert res2["status"] == "contradiction", (case, res2)
+        assert res2["contradictions"][0]["code"] == exp_code, (case, res2)
+
+    # R2-P1-3: Direct Edit writes current bytes, followed by pending-hash Bash metadata-only
+    # modification (`superseded-unverified`): MUST STILL emit `table_written_by_direct_edit`!
+    r3 = _fresh("r2_p1_3_pending_hash_after_edit")
+    _write_file(r3, "scripts/build.py", "print('ok')\n")
+    _, out_sha = _write_file(r3, "out/result.csv", "k,v\n1,2\n")
+    _write_store(
+        r3,
+        [
+            _make_obs(r3, "c_edit", edited=[("out/result.csv", out_sha)], pre=1, post=2, tool="Edit"),
+            _make_obs(r3, "c_chmod", modified=[("out/result.csv", None)], pre=3, post=4, tool="Bash"),
+        ],
+    )
+    _write_declared_record(
+        r3,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+    )
+    ledger3 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R2-P1-3", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res3 = cpv.verify_ledger_provenance(ledger3, r3, default_mode="strict")["claims"]["C1"]
+    assert res3["status"] == "contradiction", res3
+    assert res3["contradictions"][0]["code"] == "table_written_by_direct_edit", res3
 
 
 # ---------------------------------------------------------------------------
