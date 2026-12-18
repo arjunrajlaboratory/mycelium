@@ -1274,10 +1274,16 @@ def _is_clean_covered_script_unreadable(
     repo_root: Path,
     declared_outputs_fn: Any,
 ) -> bool:
-    """Return True iff ``record`` is a `script-unreadable` skip whose clean,
-    sole, complete, uncapped, non-racy observation either made zero repository
-    writes OR wrote only bookkeeping files plus outputs covered by `matches-run`
-    declared steps (exact SHA-256 and exact path or `same_file`-verified alias).
+    """Return True iff ``record`` is a `script-unreadable` skip whose complete,
+    uncapped, non-racy observation (with `reason is None`, zero deletions, and
+    clean scope) either:
+      1. has `status == "no-known-overlap"` (empty `overlapping`) and made zero
+         non-bookkeeping changed writes, OR
+      2. has `status in ("no-known-overlap", "overlap")` and wrote only
+         bookkeeping files plus outputs covered by `matches-run` declared steps
+         (exact SHA-256 and exact path or `same_file`-verified alias), with at
+         least one non-bookkeeping changed output covered when
+         `status == "overlap"`.
     Always fails closed (False) on any missing, malformed, conflicting, or
     ambiguous field."""
     if record.get("skip_reason") != "script-unreadable":
@@ -1299,7 +1305,8 @@ def _is_clean_covered_script_unreadable(
 
     if mycelium_guards.same_file(obs_root, repo_root) is not True:
         return False
-    if obs.get("status") != "no-known-overlap" or obs.get("reason") is not None:
+    status = obs.get("status")
+    if status not in ("no-known-overlap", "overlap") or obs.get("reason") is not None:
         return False
     if obs.get("outcome") != "success":
         return False
@@ -1307,8 +1314,14 @@ def _is_clean_covered_script_unreadable(
     if bash_exit is not None and (type(bash_exit) is not int or bash_exit != 0):
         return False
     overlapping = obs.get("overlapping")
-    if not isinstance(overlapping, list) or len(overlapping) != 0:
+    if not isinstance(overlapping, list):
         return False
+    if status == "no-known-overlap":
+        if len(overlapping) != 0:
+            return False
+    else:
+        if len(overlapping) == 0 or not all(isinstance(item, dict) for item in overlapping):
+            return False
     journal = obs.get("journal")
     if (
         not isinstance(journal, dict)
@@ -1376,7 +1389,9 @@ def _is_clean_covered_script_unreadable(
             return False
         written.extend(rewritten)
     if not written:
-        return True  # clean read-only command: zero file changes
+        # Zero-write overlap stays fail-closed (no affirmative matches-run
+        # declared output covers what happened during the overlap).
+        return status == "no-known-overlap"
 
     import declared_note
 
@@ -1384,6 +1399,7 @@ def _is_clean_covered_script_unreadable(
     if declared_outputs is None:
         return False
     folded_index: dict[str, list[str]] | None = None
+    covered_declared = 0
     for entry in written:
         if not isinstance(entry, dict):
             return False
@@ -1400,6 +1416,7 @@ def _is_clean_covered_script_unreadable(
         if isinstance(before, dict) and before.get("sha256") == sha:
             continue
         if sha in declared_outputs.get(rel, set()):
+            covered_declared += 1
             continue
         # Only accept a case/Unicode-folded alternate spelling when the OS
         # confirms both paths refer to the exact same file on disk.
@@ -1415,6 +1432,9 @@ def _is_clean_covered_script_unreadable(
         )
         if not matched_alias:
             return False
+        covered_declared += 1
+    if status == "overlap" and covered_declared == 0:
+        return False
     return True
 
 
@@ -1428,11 +1448,13 @@ def format_lineage_gap_from_stream(
     """Format Stop's ``LINEAGE GAP:`` notice from a session's raw event stream.
 
     When ``repo_root`` and ``state_dir`` (or ``manifest_path``) are provided,
-    `script-unreadable` skips whose clean `no-known-overlap` observation either
-    made zero writes or wrote only bookkeeping + `matches-run` declared outputs
-    are reconciled out of the Stop warning (while remaining in the committed
-    manifest's `skipped` list for auditability). All other skip reasons and any
-    uncovered, incomplete, or errored observation always remain reported.
+    `script-unreadable` skips whose clean `no-known-overlap` observation made
+    zero writes, or whose clean `no-known-overlap`/`overlap` observation wrote
+    only bookkeeping + `matches-run` declared outputs (requiring >= 1 covered
+    non-bookkeeping output when overlapping), are reconciled out of the Stop
+    warning (while remaining in the committed manifest's `skipped` list for
+    auditability). All other skip reasons and any uncovered, incomplete, or
+    errored observation always remain reported.
     """
     deduped = _deduped_skip_records(events_path)
     if not deduped:

@@ -2477,15 +2477,61 @@ def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[s
 # exited session before the turn ends, Codex fires PreToolUse (`Bash`) and
 # never fires PostToolUse, but records `event_msg` / `item_completed` /
 # `CommandExecution` with an integer `exit_code` in its rollout transcript.
-# Same-turn calls are reconciled ONLY at Stop (`turn-end`) because a yielded
-# command can write `item_completed` mid-turn before the agent polls it and
-# triggers its real PostToolUse. Prior-turn calls (those with a recorded
-# non-empty `turn_id` strictly preceding a subsequent turn's `PreToolUse` or
-# `PostToolUse` and matching `payload.turn_id` when present) may also be
-# reconciled mid-turn (`only_prior_turn`) so a missed Stop hook does not leave
-# prior-turn intervals open.
+# Same-turn calls are reconciled at Stop (`turn-end`) and may also be
+# reconciled mid-turn once their rollout `item_completed` carries an explicit
+# matching `turn_id` and a valid completion timestamp at least
+# `CODEX_SAME_TURN_GRACE_SECONDS` old (and the call's own `Pre` is at least
+# that old), preventing abandoned yielded PTY calls from holding the journal
+# open for hours while giving normal in-flight `PostToolUse` hooks room to
+# finish. Prior-turn calls (those with a recorded non-empty `turn_id` strictly
+# preceding a subsequent turn's `PreToolUse` or `PostToolUse` and matching
+# `payload.turn_id` when present) are also reconciled mid-turn
+# (`only_prior_turn`) so a missed Stop hook does not leave prior-turn intervals
+# open.
 
 _CODEX_DONE_STATUSES = frozenset({"completed", "failed"})
+CODEX_SAME_TURN_GRACE_SECONDS = 15.0
+_CODEX_TS_SKEW_MAX_SECONDS = 5.0
+
+
+def _parse_codex_completed_at_s(
+    line: dict[str, Any], payload: dict[str, Any]
+) -> float | None:
+    """Return a validated UTC epoch timestamp (seconds) for a Codex
+    `item_completed` event, or None if missing, malformed, naive, or
+    internally contradictory between `timestamp` and `completed_at_ms`."""
+    ms_s: float | None = None
+    if "completed_at_ms" in payload and payload["completed_at_ms"] is not None:
+        raw_ms = payload["completed_at_ms"]
+        if type(raw_ms) is not int or raw_ms <= 0:
+            return None
+        ms_s = raw_ms / 1000.0
+
+    ts_s: float | None = None
+    if "timestamp" in line and line["timestamp"] is not None:
+        raw_ts = line["timestamp"]
+        if not isinstance(raw_ts, str):
+            return None
+        text = raw_ts.strip()
+        if not text or ("T" not in text and " " not in text):
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return None
+        ts_s = dt.timestamp()
+        if ts_s <= 0:
+            return None
+
+    if ms_s is not None and ts_s is not None:
+        if abs(ms_s - ts_s) > _CODEX_TS_SKEW_MAX_SECONDS:
+            return None
+        return max(ms_s, ts_s)
+    return ms_s if ms_s is not None else ts_s
 
 
 def codex_transcript_completed(
@@ -2496,6 +2542,9 @@ def codex_transcript_completed(
     require_idle: bool = False,
     expected_turns: dict[str, str] | None = None,
     require_turn_ended: bool = False,
+    same_turn_calls: set[str] | None = None,
+    same_turn_min_age_seconds: float = CODEX_SAME_TURN_GRACE_SECONDS,
+    now_s: float | None = None,
 ) -> set[str]:
     """The ids in ``calls`` that this session's Codex rollout transcript shows
     exited (`event_msg` / `item_completed` / `CommandExecution` with a done
@@ -2506,6 +2555,11 @@ def codex_transcript_completed(
     symlinks at or below that root. Runs in O(N) independent of ``len(calls)``
     on intact non-lifecycle lines, and fails closed on torn, malformed, or
     contradictory lifecycle evidence.
+
+    For call ids in ``same_turn_calls``, additionally requires an explicit
+    non-empty `payload.turn_id` matching ``expected_turns[call_id]`` and a
+    validated completion timestamp aged at least ``same_turn_min_age_seconds``
+    before ``now_s`` (defaulting to current wall time).
     """
     if not calls or not _is_contained_codex_transcript(transcript):
         return set()
@@ -2518,8 +2572,11 @@ def codex_transcript_completed(
     needles: dict[str, bytes] | None = None
     completed: set[str] = set()
     seen_completed: dict[str, tuple[str, int]] = {}
+    seen_completed_ts: dict[str, float] = {}
     doubtful: set[str] = set()
     ended_turns: set[str] = set()
+    same_turn = same_turn_calls or set()
+    effective_now_s = time.time() if now_s is None else now_s
     for raw in lines:
         stripped = raw.strip()
         if not stripped:
@@ -2574,14 +2631,23 @@ def codex_transcript_completed(
             continue
         if ptype == "item_started":
             # A start recorded after an earlier completion is contradictory.
-            if call_id in completed:
+            if call_id in completed or call_id in seen_completed:
                 doubtful.add(call_id)
             continue
         status = item.get("status")
         exit_code = item.get("exit_code")
         payload_turn = payload.get("turn_id")
+        is_same_turn = call_id in same_turn
         turn_ok = True
-        if expected_turns is not None and call_id in expected_turns:
+        if is_same_turn:
+            turn_ok = (
+                expected_turns is not None
+                and call_id in expected_turns
+                and isinstance(payload_turn, str)
+                and bool(payload_turn)
+                and payload_turn == expected_turns[call_id]
+            )
+        elif expected_turns is not None and call_id in expected_turns:
             if payload_turn is not None:
                 turn_ok = isinstance(payload_turn, str) and payload_turn == expected_turns[call_id]
         done = (
@@ -2592,19 +2658,38 @@ def codex_transcript_completed(
             and isinstance(exit_code, int)
             and not isinstance(exit_code, bool)
         )
-        if done:
-            assert isinstance(status, str) and isinstance(exit_code, int)
-            prev = seen_completed.get(call_id)
-            if prev is not None and prev != (status, exit_code):
+        if not done:
+            doubtful.add(call_id)
+            continue
+        assert isinstance(status, str) and isinstance(exit_code, int)
+        prev = seen_completed.get(call_id)
+        if prev is not None and prev != (status, exit_code):
+            doubtful.add(call_id)
+            continue
+        if is_same_turn:
+            comp_s = _parse_codex_completed_at_s(line, payload)
+            if comp_s is None:
                 doubtful.add(call_id)
-            else:
-                seen_completed[call_id] = (status, exit_code)
+                continue
+            prev_ts = seen_completed_ts.get(call_id)
+            if prev_ts is not None and abs(prev_ts - comp_s) > 1.0:
+                doubtful.add(call_id)
+                continue
+            seen_completed[call_id] = (status, exit_code)
+            seen_completed_ts[call_id] = comp_s
+            if (
+                same_turn_min_age_seconds >= 0
+                and (effective_now_s - comp_s) >= same_turn_min_age_seconds
+            ):
                 completed.add(call_id)
         else:
-            doubtful.add(call_id)
+            seen_completed[call_id] = (status, exit_code)
+            completed.add(call_id)
     result = completed - doubtful
     if require_turn_ended and expected_turns is not None:
-        result = {c for c in result if expected_turns.get(c) in ended_turns}
+        result = {
+            c for c in result if c in same_turn or expected_turns.get(c) in ended_turns
+        }
     return result
 
 
@@ -2827,6 +2912,7 @@ def close_codex_completed(
     require_idle: bool = False,
     only_prior_turn: str | None = None,
     max_pre_seq: int | None = None,
+    allow_same_turn_grace_seconds: float | None = None,
 ) -> list[str]:
     """Close this Codex session's open non-background, non-detached Bash calls
     for ``agent`` (`None` for the main agent, or a subagent thread id; whose
@@ -2847,11 +2933,14 @@ def close_codex_completed(
     from an earlier Stop whose `append_line` failed and retries steps 3–4 (a
     subagent Stop retries only its own stand-ins; a main-agent Stop also
     recovers any subagent stand-in stranded when that subagent exited).
-    When ``only_prior_turn`` is set (called mid-turn at a subsequent turn's
-    PreToolUse/PostToolUse), closes ONLY open intervals that recorded a
-    non-empty `turn_id` strictly different from ``only_prior_turn`` (never
-    same-turn calls that may still be polled, and never legacy calls without
-    `turn_id`), and skips scanning `io/pre` for pending stand-ins.
+    When ``only_prior_turn`` is set (called mid-turn at a subsequent call's
+    PreToolUse/PostToolUse), closes open intervals that recorded a non-empty
+    `turn_id` strictly different from ``only_prior_turn`` (never legacy calls
+    without `turn_id`), and when ``allow_same_turn_grace_seconds`` is set also
+    reconciles earlier same-turn intervals whose `Pre` and rollout
+    `item_completed` timestamp (with explicit matching `turn_id`) are both at
+    least ``allow_same_turn_grace_seconds`` old; skips scanning `io/pre` for
+    pending stand-ins.
     Returns the closed/retried call ids.
     """
     if host != "codex":
@@ -2864,14 +2953,25 @@ def close_codex_completed(
         or "\0" in only_prior_turn
     ):
         return []
+    if allow_same_turn_grace_seconds is not None and (
+        isinstance(allow_same_turn_grace_seconds, bool)
+        or not isinstance(allow_same_turn_grace_seconds, (int, float))
+        or allow_same_turn_grace_seconds < 0
+        or allow_same_turn_grace_seconds != allow_same_turn_grace_seconds
+    ):
+        return []
     path = journal_path(state_dir)
     io_root = state_dir / "io"
+    now_s = time.time()
 
-    def open_candidates(records: list[dict[str, Any]]) -> tuple[dict[str, Interval], bool]:
+    def open_candidates(
+        records: list[dict[str, Any]],
+    ) -> tuple[dict[str, Interval], set[str], bool]:
         ivs = _intervals(records)
         # Inspect ALL `pre` records (not just overwritten intervals) so a
         # replayed Pre for the same call ID cannot hide the turn's earliest seq.
         turn_seq_cap = max_pre_seq
+        same_turn_seq_cap = max_pre_seq
         need_turn_ended = False
         if only_prior_turn is not None:
             cur_seqs = [
@@ -2891,11 +2991,33 @@ def close_codex_completed(
             if cur_seqs:
                 earliest = min(cur_seqs)
                 turn_seq_cap = earliest if turn_seq_cap is None else min(turn_seq_cap, earliest)
+            if allow_same_turn_grace_seconds is not None and exclude is not None:
+                excl_seqs = [
+                    r["seq"]
+                    for r in records
+                    if (
+                        r.get("ev") == "pre"
+                        and r.get("host") == host
+                        and r.get("session") == session
+                        and (r.get("agent") if isinstance(r.get("agent"), str) else None) == agent
+                        and r.get("call") == exclude
+                        and type(r.get("seq")) is int
+                        and r["seq"] > 0
+                        and not r.get("start_unknown")
+                    )
+                ]
+                if excl_seqs:
+                    earliest_excl = min(excl_seqs)
+                    same_turn_seq_cap = (
+                        earliest_excl
+                        if same_turn_seq_cap is None
+                        else min(same_turn_seq_cap, earliest_excl)
+                    )
             # If compaction advanced `floor > 0`, earlier records of
             # `only_prior_turn` may have been discarded (and a replayed Pre
             # could repopulate `cur_seqs` at a higher seq); always require
             # explicit rollout termination (`task_complete`/`turn_aborted`) for
-            # the candidate call's turn before closing it mid-turn.
+            # prior-turn candidate calls before closing them mid-turn.
             floor = max(
                 (
                     r["floor"]
@@ -2906,10 +3028,10 @@ def close_codex_completed(
             )
             if floor > 0:
                 need_turn_ended = True
-        found = {
-            i.call: i
-            for i in ivs.values()
-            if (
+        found: dict[str, Interval] = {}
+        same_turn_ids: set[str] = set()
+        for i in ivs.values():
+            if not (
                 i.post_seq is None
                 and i.agent == agent
                 and not i.background
@@ -2919,14 +3041,25 @@ def close_codex_completed(
                 and i.host == host
                 and i.session == session
                 and i.call != exclude
-                and (
-                    only_prior_turn is None
-                    or (i.turn_id is not None and i.turn_id != only_prior_turn)
-                )
-                and (turn_seq_cap is None or (i.pre_seq > 0 and i.pre_seq < turn_seq_cap))
-            )
-        }
-        return found, need_turn_ended
+            ):
+                continue
+            if only_prior_turn is None:
+                if turn_seq_cap is None or (i.pre_seq > 0 and i.pre_seq < turn_seq_cap):
+                    found[i.call] = i
+            elif i.turn_id is not None and i.turn_id != only_prior_turn:
+                if turn_seq_cap is None or (i.pre_seq > 0 and i.pre_seq < turn_seq_cap):
+                    found[i.call] = i
+            elif (
+                allow_same_turn_grace_seconds is not None
+                and i.turn_id == only_prior_turn
+                and i.pre_seq > 0
+                and (same_turn_seq_cap is None or i.pre_seq < same_turn_seq_cap)
+                and i.pre_wall_ns > 0
+                and (now_s - (i.pre_wall_ns / 1e9)) >= allow_same_turn_grace_seconds
+            ):
+                found[i.call] = i
+                same_turn_ids.add(i.call)
+        return found, same_turn_ids, need_turn_ended
 
     def pending_stand_ins() -> list[tuple[str, dict[str, Any] | None, str | None, str | None, Path]]:
         found: list[tuple[str, dict[str, Any] | None, str | None, str | None, Path]] = []
@@ -2972,8 +3105,12 @@ def close_codex_completed(
         return found
 
     done: set[str] = set()
+    same_turn_ids: set[str] = set()
+    need_turn_ended = False
     if path.exists() and _io_dir_chain_safe(io_root, path.parent):
-        open_calls, need_turn_ended = open_candidates(_journal_records(path))  # lock-free: a hint only
+        open_calls, same_turn_ids, need_turn_ended = open_candidates(
+            _journal_records(path)
+        )  # lock-free: a hint only
         if open_calls:
             transcript_thread = agent if agent is not None else session
             expected_turns = (
@@ -2988,6 +3125,13 @@ def close_codex_completed(
                 require_idle=require_idle,
                 expected_turns=expected_turns,
                 require_turn_ended=need_turn_ended,
+                same_turn_calls=same_turn_ids,
+                same_turn_min_age_seconds=(
+                    allow_same_turn_grace_seconds
+                    if allow_same_turn_grace_seconds is not None
+                    else CODEX_SAME_TURN_GRACE_SECONDS
+                ),
+                now_s=now_s,
             )
     retries = pending_stand_ins() if only_prior_turn is None else []
     if not done and not retries:
@@ -3005,14 +3149,21 @@ def close_codex_completed(
             )
             now_ns = time.time_ns()
             lines = []
-            locked_candidates, locked_need_ended = open_candidates(records)
+            locked_candidates, locked_same_ids, locked_need_ended = open_candidates(records)
             if locked_need_ended and not need_turn_ended:
                 # Compaction raced between the hint read and lock acquisition:
-                # skip closing this call now so the next attempt re-verifies with
-                # `require_turn_ended=True`.
-                locked_candidates = {}
+                # skip prior-turn calls now so the next attempt re-verifies with
+                # `require_turn_ended=True`, while keeping already-verified
+                # same-turn calls.
+                locked_candidates = {
+                    c: iv
+                    for c, iv in locked_candidates.items()
+                    if c in locked_same_ids and c in same_turn_ids
+                }
             for call, interval in sorted(locked_candidates.items()):
                 if call not in done:
+                    continue
+                if (call in same_turn_ids) != (call in locked_same_ids):
                     continue
                 seq += 1
                 record = {
@@ -3877,6 +4028,7 @@ def post(
                             agent=agent,
                             only_prior_turn=turn_id,
                             max_pre_seq=own_iv.pre_seq,
+                            allow_same_turn_grace_seconds=CODEX_SAME_TURN_GRACE_SECONDS,
                         )
     if task_id:
         background = True
@@ -5035,9 +5187,11 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
     if event == "PreToolUse":
         if host == "codex" and turn_id is not None:
             # Reconcile completed non-detached Bash calls from *earlier* turns
-            # whose Stop hook was missed BEFORE opening this call's interval, so
-            # their expire_seq strictly precedes this call's pre_seq, bounded so
-            # the current call retains its hook budget.
+            # whose Stop hook was missed — plus earlier *same-turn* yielded
+            # calls that exited at least `CODEX_SAME_TURN_GRACE_SECONDS` ago —
+            # BEFORE opening this call's interval, so their expire_seq strictly
+            # precedes this call's pre_seq, bounded so the current call retains
+            # its hook budget.
             with contextlib.suppress(Exception):
                 with lock_deadline(time.monotonic() + min(LOCK_WAIT_SECONDS, 0.15)):
                     close_codex_completed(
@@ -5048,6 +5202,7 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
                         exclude=call_id,
                         agent=agent,
                         only_prior_turn=turn_id,
+                        allow_same_turn_grace_seconds=CODEX_SAME_TURN_GRACE_SECONDS,
                     )
         background = False
         detached = False
