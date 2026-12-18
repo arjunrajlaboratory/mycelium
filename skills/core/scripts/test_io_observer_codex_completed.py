@@ -524,14 +524,14 @@ def test_late_background_launch_after_host_completed_never_diffs_and_reopens_bac
     snap.write_bytes(saved_snap)
     (project / "out" / "leaked.csv").write_text("from-later-turn\n")
 
-    late = _post(project, "call_Y", background=True)
+    late = _post(project, "call_Y", background=True, task_id="b_late")
     assert late["status"] == "unavailable"
     assert late["reason"] == "own-interval-expired"
     assert late["changes"] is None
     assert not snap.exists()
     assert not io.done_snapshot_path(snap).exists()
 
-    # The journal `launch` still reopened `call_Y` as an unbounded background job.
+    # The journal `launch` for a host-managed `task_id` still reopened `call_Y`.
     intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
     interval = intervals[io.interval_key("codex", SID, "call_Y")]
     assert interval.post_seq is None

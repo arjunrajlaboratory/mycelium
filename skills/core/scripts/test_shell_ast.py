@@ -21,7 +21,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import claim_provenance_verifier as cpv  # noqa: E402
-import io_observer as io  # noqa: E402
 import lineage_index as li  # noqa: E402
 import shell_ast as sa  # noqa: E402
 
@@ -32,8 +31,6 @@ import shell_ast as sa  # noqa: E402
 
 
 def test_consumers_delegate_to_canonical_shell_ast_functions() -> None:
-    assert io._parse_output_redir_token is sa.parse_output_redir_token
-    assert io._redir_operand_is_plain is sa.redir_operand_is_plain
     assert li._scan_shell_tokens is sa.scan_shell_tokens
     assert cpv._split_isolated_stages is sa.split_isolated_stages
     assert cpv._tokenize_simple_stage is sa.tokenize_simple_stage

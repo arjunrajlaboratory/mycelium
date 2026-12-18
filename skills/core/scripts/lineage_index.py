@@ -1932,14 +1932,15 @@ class Index:
             if call_key in all_observed:
                 continue
             if interval.get("background") and interval.get("observe"):
-                # A launched background job whose launch observation never
-                # reached a store: it may still be writing, so the gap has
-                # no end, whatever the journal later says.
+                # A background call whose observation never reached a store: honor
+                # the journal's closed bound (for untracked calls closed at Post)
+                # while keeping open host-managed tasks (`post_seq is None`) unbounded.
                 self.gaps.append({"kind": "background-job", "scope": "repo", "call": call_key,
                                   "source": "journal",
                                   "journal": {"id": interval["id"],
                                               "pre_seq": interval["pre_seq"],
-                                              "post_seq": None, "expired": False}})
+                                              "post_seq": interval.get("post_seq"),
+                                              "expired": bool(interval.get("expired"))}})
                 continue
             # A closed call with no observation on record is unaccounted for
             # by positive proof (`_unaccounted_since`), not a gap here.

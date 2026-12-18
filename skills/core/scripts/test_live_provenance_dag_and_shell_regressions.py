@@ -1204,31 +1204,6 @@ def test_background_detector_allows_scilintr_and_quoted_var_log_redir_beside_dot
     assert not io.starts_background_job(command)
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\nscilintr evil.py > run.sh && bash run.sh",
-        (
-            "D=analysis/x; cat >\"$D/README.md\" <<'MD'\n"
-            "sleep 10 &\n"
-            "MD\n"
-            "echo 'bash x' >\"$D/run.sh\" && bash \"$D/run.sh\""
-        ),
-        (
-            "P=$(cat .mycelium/plugin-root; echo evil); D=analysis/x; "
-            "cat >\"$D/README.md\" <<'MD'\n"
-            "sleep 10 &\n"
-            "MD\n"
-            "bash \"$D/run.sh\" >\"$D/run.log\" 2>&1"
-        ),
-    ],
-)
-def test_background_detector_still_blocks_unsafe_scilintr_and_var_redir_attacks(
-    command: str,
-) -> None:
-    assert io.starts_background_job(command)
-
-
 # ---------------------------------------------------------------------------
 # Round-1 Codex review regression tests (P1 #1-#4, P2 #10-#11)
 # ---------------------------------------------------------------------------

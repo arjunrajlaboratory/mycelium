@@ -851,7 +851,7 @@ def test_turn_end_preserves_marker_for_call_promoted_to_background_at_launch(
     root, state = _repo(tmp_path), _state(tmp_path)
     _pre(state, root, "bg1", session="s1", background=False)
     io.post(state, host="claude", session="s1", call_id="bg1", tool="Bash",
-            repo_root=root, background=True)
+            repo_root=root, background=True, task_id="t1")
     marker = io._open_marker_path(state, "claude", "s1", "bg1")
     assert marker.is_file()
     assert io.turn_end(state, host="claude", session="s1") == 0
