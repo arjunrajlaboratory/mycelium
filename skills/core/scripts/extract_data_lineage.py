@@ -1423,21 +1423,25 @@ def _is_clean_covered_script_unreadable(
         if not isinstance(after, dict):
             return False
         after_status = after.get("hash_status")
-        if after_status is not None and after_status != "hashed":
+        if after_status is not None and after_status not in ("hashed", "cached"):
             return False
         sha = after.get("sha256")
         if not isinstance(sha, str) or not declared_note._SHA.match(sha):
             return False
         before = entry.get("before")
         before_sha = before.get("sha256") if isinstance(before, dict) else None
-        if isinstance(before_sha, str) and before_sha == sha:
+        before_status = before.get("hash_status") if isinstance(before, dict) else None
+        before_status_ok = before_status is None or before_status in ("hashed", "cached")
+        if before_status_ok and isinstance(before_sha, str) and before_sha == sha:
             continue
         # Under `overlap`, only newly created files or modified/rewritten files
-        # with an affirmative proven before-SHA != after-SHA count as covered
-        # writes (metadata-only touches with `before.sha256=None` or rewritten
-        # entries missing `before` cannot satisfy `covered_declared > 0`).
+        # with an affirmative proven before-SHA != after-SHA (and valid
+        # before hash_status) count as covered writes (metadata-only touches,
+        # unstable before-hashes, or rewritten entries missing `before` cannot
+        # satisfy `covered_declared > 0`).
         affirmative_change = bucket == "created" or (
-            isinstance(before_sha, str)
+            before_status_ok
+            and isinstance(before_sha, str)
             and bool(declared_note._SHA.match(before_sha))
             and before_sha != sha
         )

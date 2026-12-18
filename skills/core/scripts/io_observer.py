@@ -537,7 +537,7 @@ def journal_intact(path: Path) -> bool:
             value = json.loads(line)
         except ValueError:
             return False
-        if not isinstance(value, dict) or not isinstance(value.get("seq"), int):
+        if not isinstance(value, dict) or type(value.get("seq")) is not int:
             return False
     return True
 
@@ -1038,7 +1038,7 @@ def _resolve_owner(
 
 
 def _journal_records(path: Path) -> list[dict[str, Any]]:
-    return [r for r in _read_lines(path) if type(r.get("seq")) is int]
+    return [r for r in _read_lines(path) if isinstance(r.get("seq"), int)]
 
 
 def interval_key(host: str, session: str, call: str) -> str:
@@ -2505,16 +2505,17 @@ CODEX_SAME_TURN_GRACE_SECONDS = 15.0
 _CODEX_TS_SKEW_MAX_SECONDS = 5.0
 _CODEX_MAX_EPOCH_SECONDS = 10**13
 _CODEX_MAX_EPOCH_MS = 10**16
+_CODEX_MAX_EPOCH_NS = _CODEX_MAX_EPOCH_SECONDS * 1_000_000_000
 _ISO_UTC_TS_RX = re.compile(
     r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?"
     r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$"
 )
 
 
-def _parse_codex_completed_at_s(
+def _parse_codex_completed_at_range(
     line: dict[str, Any], payload: dict[str, Any]
-) -> float | None:
-    """Return a validated UTC epoch timestamp (seconds) for a Codex
+) -> tuple[float, float] | None:
+    """Return a validated UTC epoch timestamp pair ``(lo_s, hi_s)`` for a Codex
     `item_completed` event, or None if missing, malformed, naive, out-of-range,
     or internally contradictory between `timestamp` and `completed_at_ms`."""
     ms_s: float | None = None
@@ -2552,8 +2553,9 @@ def _parse_codex_completed_at_s(
     if ms_s is not None and ts_s is not None:
         if abs(ms_s - ts_s) > _CODEX_TS_SKEW_MAX_SECONDS:
             return None
-        return max(ms_s, ts_s)
-    return ms_s if ms_s is not None else ts_s
+        return (min(ms_s, ts_s), max(ms_s, ts_s))
+    val = ms_s if ms_s is not None else ts_s
+    return (val, val) if val is not None else None
 
 
 def codex_transcript_completed(
@@ -2576,15 +2578,14 @@ def codex_transcript_completed(
     Only reads a regular `.jsonl` file strictly contained under Codex's own
     sessions root (`$CODEX_HOME/sessions` or `~/.codex/sessions`), with no
     symlinks at or below that root. Runs in O(N) independent of ``len(calls)``
-    on intact non-lifecycle lines, and fails closed on torn, malformed, or
-    contradictory lifecycle evidence.
+    and fails closed on any torn, malformed, or contradictory line.
 
     For call ids in ``same_turn_calls``, additionally requires an explicit
     non-empty `payload.turn_id` matching ``expected_turns[call_id]`` and a
-    validated completion timestamp range (all occurrences within 1.0s) whose
-    maximum is aged at least ``same_turn_min_age_seconds`` before ``now_s``
-    (defaulting to current wall time) and whose minimum does not predate
-    ``same_turn_pre_times[call_id]`` by more than 1.0s.
+    validated completion timestamp range (duplicate occurrences within 1.0s)
+    whose maximum is aged at least ``same_turn_min_age_seconds`` before
+    ``now_s`` (defaulting to current wall time) and whose minimum does not
+    predate ``same_turn_pre_times[call_id]`` by more than 1.0s.
     """
     if not calls or not _is_contained_codex_transcript(transcript):
         return set()
@@ -2596,7 +2597,7 @@ def codex_transcript_completed(
         return set()
     completed: set[str] = set()
     seen_completed: dict[str, tuple[str, int]] = {}
-    seen_completed_ts: dict[str, tuple[float, float]] = {}
+    seen_completed_ts: dict[str, tuple[float, float, float, float]] = {}
     doubtful: set[str] = set()
     ended_turns: set[str] = set()
     same_turn = same_turn_calls or set()
@@ -2605,33 +2606,12 @@ def codex_transcript_completed(
         stripped = raw.strip()
         if not stripped:
             continue
-        has_turn_end = require_turn_ended and (
-            b"task_complete" in stripped or b"turn_aborted" in stripped
-        )
-        has_lifecycle = (
-            b"CommandExecution" in stripped
-            or b"item_completed" in stripped
-            or b"item_started" in stripped
-            or b"\\u" in stripped
-            or has_turn_end
-        )
-        if not has_lifecycle:
-            # Fast O(len(line)) skip for intact non-lifecycle JSON objects.
-            if stripped.startswith(b"{") and stripped.endswith(b"}"):
-                continue
-            try:
-                json.loads(stripped)
-            except ValueError:
-                # A torn line truncated before its payload type or call id
-                # (e.g. `{"type":"event_msg","payload":{"type":"item_sta`)
-                # could belong to any candidate call: fail closed.
-                doubtful |= calls
-            continue
         try:
             line = json.loads(stripped)
         except ValueError:
-            # A torn lifecycle record could belong to any candidate call
-            # (including one truncated before its id or with a JSON-escaped id).
+            # Any torn or unparseable JSON line (including lines truncated
+            # mid-key, before call id, or ending in a nested closing brace)
+            # could belong to any candidate call: fail closed.
             doubtful |= calls
             continue
         if not isinstance(line, dict) or line.get("type") != "event_msg":
@@ -2691,37 +2671,41 @@ def codex_transcript_completed(
             doubtful.add(call_id)
             continue
         if is_same_turn:
-            comp_s = _parse_codex_completed_at_s(line, payload)
-            if comp_s is None:
+            comp_range = _parse_codex_completed_at_range(line, payload)
+            if comp_range is None:
                 doubtful.add(call_id)
                 continue
+            rec_lo, rec_hi = comp_range
             prev_range = seen_completed_ts.get(call_id)
             if prev_range is None:
-                lo_ts = hi_ts = comp_s
+                lo_min = lo_max = rec_lo
+                hi_min = hi_max = rec_hi
             else:
-                lo_ts = min(prev_range[0], comp_s)
-                hi_ts = max(prev_range[1], comp_s)
-            if (hi_ts - lo_ts) > 1.0:
+                lo_min = min(prev_range[0], rec_lo)
+                lo_max = max(prev_range[1], rec_lo)
+                hi_min = min(prev_range[2], rec_hi)
+                hi_max = max(prev_range[3], rec_hi)
+            if (lo_max - lo_min) > 1.0 or (hi_max - hi_min) > 1.0:
                 doubtful.add(call_id)
                 continue
             seen_completed[call_id] = (status, exit_code)
-            seen_completed_ts[call_id] = (lo_ts, hi_ts)
+            seen_completed_ts[call_id] = (lo_min, lo_max, hi_min, hi_max)
         else:
             seen_completed[call_id] = (status, exit_code)
             completed.add(call_id)
-    for call_id, (lo_ts, hi_ts) in seen_completed_ts.items():
+    for call_id, (lo_min, _lo_max, _hi_min, hi_max) in seen_completed_ts.items():
         if call_id in doubtful:
             continue
         if (
             same_turn_pre_times is not None
             and call_id in same_turn_pre_times
-            and lo_ts < same_turn_pre_times[call_id] - 1.0
+            and lo_min < same_turn_pre_times[call_id] - 1.0
         ):
             continue
         if (
             same_turn_min_age_seconds >= 0
             and math.isfinite(same_turn_min_age_seconds)
-            and (effective_now_s - hi_ts) >= same_turn_min_age_seconds
+            and (effective_now_s - hi_max) >= same_turn_min_age_seconds
         ):
             completed.add(call_id)
     result = completed - doubtful
@@ -2940,16 +2924,26 @@ def _host_completed_observation(
     }
 
 
-def _call_previously_seen(state_dir: Path, host: str, session: str, call_id: str) -> bool:
-    """True when ``call_id`` already has a snapshot/done/unresolved file or a
-    published observation in this session. Used when compaction (`floor > 0`)
-    may have discarded ``call_id``'s original `pre` record from `calls.ndjson`,
-    so a replayed `PreToolUse` cannot close newer same-turn calls."""
+def _call_previously_seen(
+    state_dir: Path,
+    host: str,
+    session: str,
+    call_id: str,
+    *,
+    include_snap: bool = True,
+) -> bool:
+    """True when ``call_id`` already has prior-lifecycle artifacts (`.done`,
+    `.unresolved`, published observation, or when ``include_snap`` is True `.snap`)
+    in this session. Used when compaction (`floor > 0`) may have discarded
+    ``call_id``'s original `pre` record from `calls.ndjson`, so neither a
+    replayed `PreToolUse` nor its follow-up `PostToolUse` can close newer
+    same-turn calls."""
     io_root = state_dir / "io"
     snap = snapshot_path(state_dir, host, session, call_id)
     if _io_dir_chain_safe(io_root, snap.parent):
         stem = snap.name[: -len(".snap")]
-        for suffix in (".snap", ".done", ".unresolved"):
+        suffixes = (".snap", ".done", ".unresolved") if include_snap else (".done", ".unresolved")
+        for suffix in suffixes:
             with contextlib.suppress(OSError):
                 os.lstat(snap.with_name(stem + suffix))
                 return True
@@ -3115,14 +3109,19 @@ def close_codex_completed(
             )
             if floor > 0:
                 need_turn_ended = True
-                if allow_same_turn and same_turn_seq_cap is None and exclude is not None:
+                if allow_same_turn and exclude is not None:
                     if exclude_seen_before_compaction is None:
                         exclude_seen_before_compaction = _call_previously_seen(
-                            state_dir, host, session, exclude
+                            state_dir,
+                            host,
+                            session,
+                            exclude,
+                            include_snap=(max_pre_seq is None),
                         )
                     if exclude_seen_before_compaction:
-                        # Compaction dropped `exclude`'s original `pre_seq`;
-                        # fail closed so a replayed Pre cannot close newer calls.
+                        # Compaction may have dropped `exclude`'s original
+                        # `pre_seq` (even if a replayed Pre later wrote a fresh
+                        # seq before Post): fail closed for same-turn calls.
                         allow_same_turn = False
         found: dict[str, Interval] = {}
         same_turn_ids: set[str] = set()
@@ -3153,7 +3152,7 @@ def close_codex_completed(
                 and i.pre_seq > 0
                 and (same_turn_seq_cap is None or i.pre_seq < same_turn_seq_cap)
                 and type(i.pre_wall_ns) is int
-                and i.pre_wall_ns > 0
+                and 0 < i.pre_wall_ns <= _CODEX_MAX_EPOCH_NS
                 and (now_s - (i.pre_wall_ns / 1e9)) >= allow_same_turn_grace_seconds
             ):
                 found[i.call] = i
@@ -3322,32 +3321,39 @@ def close_codex_completed(
                 stand_in_snap: Path | None = None
                 try:
                     _check_dir(io_root, snap.parent)
-                    snap_exists = False
-                    with contextlib.suppress(OSError):
-                        if stat.S_ISREG(os.lstat(snap).st_mode):
-                            snap_exists = True
-                            repo_root = _snapshot_root(snap)
-                    _write_unresolved_stand_in(
-                        snap,
-                        {
-                            "call": call,
-                            "reason": "host-completed",
-                            "journal": bound,
-                            "repo_root": repo_root,
-                            "published": False,
-                            **({"agent": agent} if agent is not None else {}),
-                        },
-                    )
-                    stand_in_snap = snap
-                    if snap_exists:
-                        with contextlib.suppress(OSError):
-                            os.unlink(snap)
                 except OSError:
                     # Unsafe/symlinked `pre` directory: leave external target
                     # untouched and still attempt best-effort observation
                     # publication below.
                     repo_root = None
                     stand_in_snap = None
+                else:
+                    snap_exists = False
+                    with contextlib.suppress(OSError):
+                        if stat.S_ISREG(os.lstat(snap).st_mode):
+                            snap_exists = True
+                            repo_root = _snapshot_root(snap)
+                    try:
+                        _write_unresolved_stand_in(
+                            snap,
+                            {
+                                "call": call,
+                                "reason": "host-completed",
+                                "journal": bound,
+                                "repo_root": repo_root,
+                                "published": False,
+                                **({"agent": agent} if agent is not None else {}),
+                            },
+                        )
+                        stand_in_snap = snap
+                    except OSError:
+                        stand_in_snap = None
+                    # Always unlink stale `.snap` inside the verified dir even
+                    # if `.unresolved` failed to write, so a late Post after
+                    # compaction cannot diff the expired snapshot.
+                    if snap_exists:
+                        with contextlib.suppress(OSError):
+                            os.unlink(snap)
                 to_publish.append((call, bound, repo_root, agent, stand_in_snap))
 
     for call, bound, repo_root, stand_in_agent, entry_path in retries:
@@ -4288,6 +4294,10 @@ def post(
         or journal_meta.get("was_confirmed_expired") is True
         or has_unresolved_stand_in
         or _has_pending_owner_dead(state_dir, host, session, call_id)
+        or (
+            (own is None or own.pre_seq == 0)
+            and _observation_already_confirmed_expired(state_dir, host, session, call_id)
+        )
     )
     if confirmed_expired:
         # The journal already closed this call at an earlier Stop; a late Post
@@ -5930,9 +5940,10 @@ def _observation_already_confirmed_expired(
         if rec.get("kind") != "observation" or rec.get("observation_id") != target_id:
             continue
         j = rec.get("journal")
-        if isinstance(j, dict) and (
-            j.get("expired") is True
-            or (isinstance(j.get("end_reason"), str) and j["end_reason"] in CONFIRMED_EXPIRE_REASONS)
+        if (
+            isinstance(j, dict)
+            and isinstance(j.get("end_reason"), str)
+            and j["end_reason"] in CONFIRMED_EXPIRE_REASONS
         ):
             return True
     return False

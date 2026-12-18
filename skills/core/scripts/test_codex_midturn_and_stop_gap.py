@@ -1183,3 +1183,329 @@ def test_p2_5_6_8_malformed_timestamps_identities_booleans_and_torn_or_escaped_l
                 "command_checked": True, "turn_id": "t1",
             },
         ])
+
+
+# ---------------------------------------------------------------------------
+# Codex CLI Review Round 2 Regressions (2 P1 + 6 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_1_stand_in_write_failure_still_unlinks_snap_and_blocks_late_post_after_compaction(
+    repo: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 P1 #1: Even if `_write_unresolved_stand_in` raises OSError (and even
+    if compaction later drops the `expire` line and `.snap` somehow survived),
+    `close_codex_completed` MUST still unlink `.snap` under lock AND a late
+    Bash Post MUST still detect the published `host-completed` observation and
+    never diff `.snap`."""
+    state = repo / ".mycelium"
+    now_s = time.time()
+    old_pre_ns = int((now_s - (io.CODEX_SAME_TURN_GRACE_SECONDS + 60.0)) * 1e9)
+    old_comp_s = now_s - (io.CODEX_SAME_TURN_GRACE_SECONDS + 20.0)
+    tr = _write_transcript(
+        codex_home,
+        _item_completed("exec-fail-si", turn_id="turn-1", completed_at_s=old_comp_s),
+    )
+
+    io.pre(
+        state,
+        host="codex",
+        session=SID,
+        call_id="exec-fail-si",
+        tool="Bash",
+        repo_root=repo,
+        snapshot=True,
+        command_checked=True,
+        turn_id="turn-1",
+    )
+    _backdate_pre_wall_ns(state, "exec-fail-si", old_pre_ns)
+    snap = io.snapshot_path(state, "codex", SID, "exec-fail-si")
+    assert snap.exists()
+    saved_snap_bytes = snap.read_bytes()
+
+    def _boom(*_a, **_kw):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(io, "_write_unresolved_stand_in", _boom)
+    closed = io.close_codex_completed(
+        state,
+        host="codex",
+        session=SID,
+        transcript=str(tr),
+        exclude="exec-new",
+        only_prior_turn="turn-1",
+        allow_same_turn_grace_seconds=io.CODEX_SAME_TURN_GRACE_SECONDS,
+    )
+    assert closed == ["exec-fail-si"]
+    # 1. `.snap` MUST have been unlinked even though stand-in write raised OSError.
+    assert not snap.exists()
+
+    # 2. Defense-in-depth: even if `.snap` could not be unlinked (e.g. read-only dir)
+    #    AND compaction discarded the `expire` record, a late Bash Post STILL sees the
+    #    published `host-completed` observation and refuses to diff `.snap`.
+    snap.write_bytes(saved_snap_bytes)
+    io.journal_path(state).write_text(
+        json.dumps({"ev": "floor", "floor": 10, "seq": 0}) + "\n", encoding="utf-8"
+    )
+    (repo / "out" / "unrelated.csv").write_text("other\n", encoding="utf-8")
+    late = io.post(
+        state,
+        host="codex",
+        session=SID,
+        call_id="exec-fail-si",
+        tool="Bash",
+        repo_root=repo,
+        outcome="success",
+        bash_exit=0,
+        transcript=str(tr),
+        turn_id="turn-1",
+    )
+    assert late is not None
+    assert late["status"] == "unavailable"
+    assert late["reason"] == "own-interval-expired"
+    assert late["changes"] is None
+
+
+def test_r2_p1_2_boolean_seq_marks_journal_not_intact_and_lineage_index_unknown(
+    repo: Path,
+) -> None:
+    """R2 P1 #2: A corrupt record with `"seq": true` MUST NOT be silently
+    discarded by `_journal_records` while `journal_intact()` accepts it —
+    `journal_intact()` MUST return False and `lineage_index` MUST treat the
+    corrupt journal as unknown."""
+    import lineage_index as li
+
+    state = repo / ".mycelium"
+    io.pre(state, host="claude", session="s1", call_id="c1", tool="Bash", repo_root=repo, snapshot=True)
+    target = repo / "out" / "data.csv"
+    target.write_text("v1\n", encoding="utf-8")
+    obs = io.post(
+        state, host="claude", session="s1", call_id="c1", tool="Bash",
+        repo_root=repo, outcome="success", bash_exit=0,
+    )
+    assert obs is not None and obs["status"] == "no-known-overlap"
+
+    # Append a corrupt record with boolean `seq: true`.
+    jpath = io.journal_path(state)
+    with jpath.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "seq": True, "ev": "pre", "call": "c-corrupt",
+                "host": "claude", "session": "s1", "tool": "Bash", "wall_ns": 1000,
+            }) + "\n"
+        )
+    assert io.journal_intact(jpath) is False
+    result = li.query_hash(li.load(repo, write=False), _sha("v1\n"), disk=False)
+    rec = result["paths"][0]["writes"][0]["record"]
+    assert rec["status"] == "unknown"
+
+
+def test_r2_p2_3_4_5_6_replay_post_after_compaction_earlier_ts_torn_nested_brace_and_wall_ns_overflow(
+    repo: Path, codex_home: Path
+) -> None:
+    """R2 P2 #3, #4, #5, #6:
+    - #3: Replaying `Pre(a)` AND THEN `Post(a)` after compaction dropped `a`
+      MUST NOT expire newer aged `b`.
+    - #4: When `completed_at_ms` predates `Pre` by 3s while `timestamp` is 1s
+      after `Pre` (within 5s skew), the earlier `completed_at_ms` MUST fail the
+      `Pre` boundary check.
+    - #5: A torn JSON line ending in a nested `}` (`{"type":"event_msg","payload":{"item":{"id":"B"}`)
+      MUST fail closed for candidate calls.
+    - #6: A huge `wall_ns = 10**400` on one corrupt call MUST NOT raise
+      `OverflowError` or block reconciling unrelated valid prior-turn calls."""
+    state = repo / ".mycelium"
+    now_s = time.time()
+    t_a_pre = now_s - 120.0
+    t_b_pre = now_s - 90.0
+    t_b_comp = now_s - 60.0
+    tr = _write_transcript(
+        codex_home,
+        _item_completed("exec-b", turn_id="turn-1", completed_at_s=t_b_comp),
+        name="2026/r2_p2_3.jsonl",
+    )
+
+    io.pre(state, host="codex", session=SID, call_id="exec-a", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="turn-1")
+    _backdate_pre_wall_ns(state, "exec-a", int(t_a_pre * 1e9))
+    io.post(state, host="codex", session=SID, call_id="exec-a", tool="Bash",
+            repo_root=repo, outcome="success", bash_exit=0, transcript=str(tr), turn_id="turn-1")
+
+    io.pre(state, host="codex", session=SID, call_id="exec-b", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="turn-1")
+    _backdate_pre_wall_ns(state, "exec-b", int(t_b_pre * 1e9))
+
+    # Compact away exec-a's journal records (`floor > 0`).
+    jpath = io.journal_path(state)
+    kept = [
+        json.dumps({"ev": "floor", "floor": 2, "seq": 0}),
+        *[
+            raw
+            for raw in jpath.read_text(encoding="utf-8").splitlines()
+            if raw.strip() and json.loads(raw).get("call") != "exec-a"
+        ],
+    ]
+    jpath.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    # Replay Pre(a) (creates fresh seq > exec-b.pre_seq) AND THEN Post(a)!
+    assert io.hook(state, repo, "codex", json.dumps({
+        "session_id": SID,
+        "turn_id": "turn-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-a",
+        "cwd": str(repo),
+        "transcript_path": str(tr),
+        "tool_input": {"command": "echo a"},
+    })) == 0
+    io.post(
+        state,
+        host="codex",
+        session=SID,
+        call_id="exec-a",
+        tool="Bash",
+        repo_root=repo,
+        outcome="success",
+        bash_exit=0,
+        transcript=str(tr),
+        turn_id="turn-1",
+    )
+    ivs = io._intervals(io._journal_records(jpath))
+    assert ivs[io.interval_key("codex", SID, "exec-b")].post_seq is None
+
+    # #4: `completed_at_ms` 3s BEFORE Pre, `timestamp` 1s AFTER Pre -> must NOT qualify!
+    pre_s = 50.0
+    tr4 = _write_transcript(
+        codex_home,
+        _item_completed(
+            "c-split-ts",
+            turn_id="t1",
+            completed_at_ms=int((pre_s - 3.0) * 1000),
+            timestamp=_iso_utc(pre_s + 1.0),
+        ),
+        name="2026/r2_p2_4.jsonl",
+    )
+    assert io.codex_transcript_completed(
+        str(tr4),
+        SID,
+        {"c-split-ts"},
+        expected_turns={"c-split-ts": "t1"},
+        same_turn_calls={"c-split-ts"},
+        same_turn_min_age_seconds=15.0,
+        same_turn_pre_times={"c-split-ts": pre_s},
+        now_s=100.0,
+    ) == set()
+
+    # #5: Torn JSON ending in a nested closing brace `}` must fail closed!
+    tr5 = codex_home / "sessions" / "2026" / "r2_p2_5.jsonl"
+    tr5.write_text(
+        json.dumps(_item_completed("c-nested", turn_id="t1", completed_at_s=50.0))
+        + '\n{"type":"event_msg","payload":{"item":{"id":"c-nested"}\n',
+        encoding="utf-8",
+    )
+    assert io.codex_transcript_completed(
+        str(tr5),
+        SID,
+        {"c-nested"},
+        expected_turns={"c-nested": "t1"},
+        same_turn_calls={"c-nested"},
+        same_turn_min_age_seconds=15.0,
+        now_s=100.0,
+    ) == set()
+
+    # #6: Corrupt `wall_ns = 10**400` on one same-turn call must NOT block valid prior-turn call!
+    state6 = repo / ".mycelium-overflow"
+    state6.mkdir()
+    tr6 = _write_transcript(
+        codex_home,
+        _item_completed("c-prior-ok", turn_id="t1"),
+        _item_completed("c-huge-wall", turn_id="t2", completed_at_s=now_s - 60.0),
+        name="2026/r2_p2_6.jsonl",
+    )
+    io.pre(state6, host="codex", session=SID, call_id="c-prior-ok", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="t1")
+    io.pre(state6, host="codex", session=SID, call_id="c-huge-wall", tool="Bash",
+           repo_root=repo, snapshot=True, command_checked=True, turn_id="t2")
+    _backdate_pre_wall_ns(state6, "c-huge-wall", 10**400)
+    closed6 = io.close_codex_completed(
+        state6,
+        host="codex",
+        session=SID,
+        transcript=str(tr6),
+        exclude="c-new-t2",
+        only_prior_turn="t2",
+        allow_same_turn_grace_seconds=io.CODEX_SAME_TURN_GRACE_SECONDS,
+    )
+    assert closed6 == ["c-prior-ok"]
+
+
+def test_r2_p2_7_8_cached_hash_status_accepted_and_before_unstable_rejected(
+    repo: Path,
+) -> None:
+    """R2 P2 #7 + #8:
+    - #8: Valid `"cached"` `hash_status` (emitted by `io_observer` for cached/hard-linked
+      outputs) MUST still suppress `LINEAGE GAP:` for both `no-known-overlap` and `overlap`.
+    - #7: A modified entry with `before.hash_status == "unstable"` (carrying a differing
+      digest) MUST NOT count as affirmative content change under `overlap`."""
+    out_path, out_sha = _write_file(repo, "out/result.csv", "a,b\n1,2\n")
+    out_md5 = hashlib.md5(out_path.read_bytes()).hexdigest()
+    _write_declared(
+        repo,
+        [
+            {
+                "path": "out/result.csv",
+                "sha256": out_sha,
+                "hash_status": "matches-run",
+                "tool_hash": {"md5": out_md5},
+            }
+        ],
+    )
+
+    # 1. Valid `cached` after.hash_status under both no-known-overlap and overlap -> suppressed!
+    obs_cached_clean = _make_obs(
+        repo, "clean_cached", status="no-known-overlap", created=[("out/result.csv", out_sha)]
+    )
+    obs_cached_clean["changes"]["created"][0]["after"]["hash_status"] = "cached"
+
+    obs_cached_ov = _make_obs(
+        repo, "ov_cached", status="overlap", created=[("out/result.csv", out_sha)]
+    )
+    obs_cached_ov["changes"]["created"][0]["after"]["hash_status"] = "cached"
+
+    # 2. Modified entry with `before.hash_status == "unstable"` + differing sha -> NOT suppressed!
+    obs_before_unstable = _make_obs(
+        repo,
+        "ov_before_unstable",
+        status="overlap",
+        modified_raw=[
+            {
+                "path": "out/result.csv",
+                "before": {"sha256": "f" * 64, "bytes": 10, "hash_status": "unstable"},
+                "after": {"sha256": out_sha, "bytes": 10, "hash_status": "hashed"},
+            }
+        ],
+    )
+
+    _write_obs_store(repo, [obs_cached_clean, obs_cached_ov, obs_before_unstable])
+    events = repo / ".mycelium" / "mycelium-data-events.tmp"
+
+    for cid in ("clean_cached", "ov_cached"):
+        _write_events(events, [
+            {
+                "kind": "skip", "skip_id": f"sk-{cid}", "skip_reason": "script-unreadable",
+                "observation_id": f"codex:{cid}", "host_session_id": "s1",
+            }
+        ])
+        assert edl.format_lineage_gap_from_stream(
+            events, repo_root=repo, state_dir=repo / ".mycelium"
+        ) == "", f"{cid} should be suppressed!"
+
+    _write_events(events, [
+        {
+            "kind": "skip", "skip_id": "sk-before-unstable", "skip_reason": "script-unreadable",
+            "observation_id": "codex:ov_before_unstable", "host_session_id": "s1",
+        }
+    ])
+    msg = edl.format_lineage_gap_from_stream(
+        events, repo_root=repo, state_dir=repo / ".mycelium"
+    )
+    assert msg.startswith("LINEAGE GAP:")
