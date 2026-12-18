@@ -1274,10 +1274,16 @@ def _is_clean_covered_script_unreadable(
     repo_root: Path,
     declared_outputs_fn: Any,
 ) -> bool:
-    """Return True iff ``record`` is a `script-unreadable` skip whose clean,
-    sole, complete, uncapped, non-racy observation either made zero repository
-    writes OR wrote only bookkeeping files plus outputs covered by `matches-run`
-    declared steps (exact SHA-256 and exact path or `same_file`-verified alias).
+    """Return True iff ``record`` is a `script-unreadable` skip whose complete,
+    uncapped, non-racy observation (with `reason is None`, zero deletions, and
+    clean scope) either:
+      1. has `status == "no-known-overlap"` (empty `overlapping`) and made zero
+         non-bookkeeping changed writes, OR
+      2. has `status in ("no-known-overlap", "overlap")` and wrote only
+         bookkeeping files plus outputs covered by `matches-run` declared steps
+         (exact SHA-256 and exact path or `same_file`-verified alias), with at
+         least one non-bookkeeping changed output covered when
+         `status == "overlap"`.
     Always fails closed (False) on any missing, malformed, conflicting, or
     ambiguous field."""
     if record.get("skip_reason") != "script-unreadable":
@@ -1299,7 +1305,8 @@ def _is_clean_covered_script_unreadable(
 
     if mycelium_guards.same_file(obs_root, repo_root) is not True:
         return False
-    if obs.get("status") != "no-known-overlap" or obs.get("reason") is not None:
+    status = obs.get("status")
+    if status not in ("no-known-overlap", "overlap") or obs.get("reason") is not None:
         return False
     if obs.get("outcome") != "success":
         return False
@@ -1307,15 +1314,30 @@ def _is_clean_covered_script_unreadable(
     if bash_exit is not None and (type(bash_exit) is not int or bash_exit != 0):
         return False
     overlapping = obs.get("overlapping")
-    if not isinstance(overlapping, list) or len(overlapping) != 0:
+    if not isinstance(overlapping, list):
         return False
+    if status == "no-known-overlap":
+        if len(overlapping) != 0:
+            return False
+    else:
+        if len(overlapping) == 0 or not all(
+            isinstance(item, dict)
+            and all(
+                isinstance(item.get(k), str) and bool(item.get(k))
+                for k in ("host", "session", "call", "tool")
+            )
+            for item in overlapping
+        ):
+            return False
     journal = obs.get("journal")
     if (
         not isinstance(journal, dict)
+        or not isinstance(journal.get("id"), str)
+        or not journal["id"]
         or type(journal.get("pre_seq")) is not int
         or journal["pre_seq"] <= 0
         or type(journal.get("post_seq")) is not int
-        or journal["post_seq"] < journal["pre_seq"]
+        or journal["post_seq"] <= journal["pre_seq"]
         or journal.get("expired") is not False
     ):
         return False
@@ -1369,14 +1391,18 @@ def _is_clean_covered_script_unreadable(
         why = entry.get("why")
         if not isinstance(why, str) or why in _DISQUALIFYING_UNWATCHED_REASONS:
             return False
-    written: list[Any] = list(changes["created"]) + list(changes["modified"])
+    written: list[tuple[str, Any]] = [
+        ("created", e) for e in changes["created"]
+    ] + [("modified", e) for e in changes["modified"]]
     rewritten = changes.get("rewritten")
     if rewritten is not None:
         if not isinstance(rewritten, list):
             return False
-        written.extend(rewritten)
+        written.extend(("rewritten", e) for e in rewritten)
     if not written:
-        return True  # clean read-only command: zero file changes
+        # Zero-write overlap stays fail-closed (no affirmative matches-run
+        # declared output covers what happened during the overlap).
+        return status == "no-known-overlap"
 
     import declared_note
 
@@ -1384,7 +1410,8 @@ def _is_clean_covered_script_unreadable(
     if declared_outputs is None:
         return False
     folded_index: dict[str, list[str]] | None = None
-    for entry in written:
+    covered_declared = 0
+    for bucket, entry in written:
         if not isinstance(entry, dict):
             return False
         rel = declared_note._relative(entry.get("path"))
@@ -1393,13 +1420,34 @@ def _is_clean_covered_script_unreadable(
         if declared_note._bookkeeping(rel):
             continue
         after = entry.get("after")
-        sha = after.get("sha256") if isinstance(after, dict) else None
+        if not isinstance(after, dict):
+            return False
+        after_status = after.get("hash_status")
+        if after_status is not None and after_status not in ("hashed", "cached"):
+            return False
+        sha = after.get("sha256")
         if not isinstance(sha, str) or not declared_note._SHA.match(sha):
             return False
         before = entry.get("before")
-        if isinstance(before, dict) and before.get("sha256") == sha:
+        before_sha = before.get("sha256") if isinstance(before, dict) else None
+        before_status = before.get("hash_status") if isinstance(before, dict) else None
+        before_status_ok = before_status is None or before_status in ("hashed", "cached")
+        if before_status_ok and isinstance(before_sha, str) and before_sha == sha:
             continue
+        # Under `overlap`, only newly created files or modified/rewritten files
+        # with an affirmative proven before-SHA != after-SHA (and valid
+        # before hash_status) count as covered writes (metadata-only touches,
+        # unstable before-hashes, or rewritten entries missing `before` cannot
+        # satisfy `covered_declared > 0`).
+        affirmative_change = bucket == "created" or (
+            before_status_ok
+            and isinstance(before_sha, str)
+            and bool(declared_note._SHA.match(before_sha))
+            and before_sha != sha
+        )
         if sha in declared_outputs.get(rel, set()):
+            if affirmative_change:
+                covered_declared += 1
             continue
         # Only accept a case/Unicode-folded alternate spelling when the OS
         # confirms both paths refer to the exact same file on disk.
@@ -1415,6 +1463,10 @@ def _is_clean_covered_script_unreadable(
         )
         if not matched_alias:
             return False
+        if affirmative_change:
+            covered_declared += 1
+    if status == "overlap" and covered_declared == 0:
+        return False
     return True
 
 
@@ -1428,11 +1480,13 @@ def format_lineage_gap_from_stream(
     """Format Stop's ``LINEAGE GAP:`` notice from a session's raw event stream.
 
     When ``repo_root`` and ``state_dir`` (or ``manifest_path``) are provided,
-    `script-unreadable` skips whose clean `no-known-overlap` observation either
-    made zero writes or wrote only bookkeeping + `matches-run` declared outputs
-    are reconciled out of the Stop warning (while remaining in the committed
-    manifest's `skipped` list for auditability). All other skip reasons and any
-    uncovered, incomplete, or errored observation always remain reported.
+    `script-unreadable` skips whose clean `no-known-overlap` observation made
+    zero writes, or whose clean `no-known-overlap`/`overlap` observation wrote
+    only bookkeeping + `matches-run` declared outputs (requiring >= 1 covered
+    non-bookkeeping output when overlapping), are reconciled out of the Stop
+    warning (while remaining in the committed manifest's `skipped` list for
+    auditability). All other skip reasons and any uncovered, incomplete, or
+    errored observation always remain reported.
     """
     deduped = _deduped_skip_records(events_path)
     if not deduped:
