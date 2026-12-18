@@ -1215,6 +1215,171 @@ def test_tier1_codex_round1_soundness_guards(tmp_path: Path) -> None:
     assert res8["tables"][0]["code"] == "declared_tool_verified", res8
 
 
+def test_tier1_codex_round2_three_p1_guards(tmp_path: Path) -> None:
+    """TDD regressions for all 3 Codex round-2 P1 findings."""
+
+    def _fresh(name: str) -> Path:
+        r = tmp_path / name
+        (r / ".living").mkdir(parents=True)
+        return r
+
+    # R2-P1-1: Two successive DVC runs produce identical bytes (so lineage_index leaves
+    # declaration standalone); latest is compound `dvc repro && python3 summarize.py`
+    # with nonzero exit; mutating pre-run-proven `dvc.yaml` MUST emit `producer_script_drifted`!
+    r1 = _fresh("r2_p1_1_standalone_compound_drift")
+    _, dvc_sha = _write_file(r1, "dvc.yaml", "stages:\n  build:\n    cmd: python scripts/build.py\n")
+    _, sum_sha = _write_file(r1, "scripts/summarize.py", "print('sum')\n")
+    _write_file(r1, "scripts/build.py", "print('ok')\n")
+    _, out_sha = _write_file(r1, "out/result.csv", "k,v\n1,2\n")
+    _write_store(
+        r1,
+        [
+            _make_obs(r1, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2),
+            _make_obs(r1, "c2", modified=[("out/result.csv", out_sha)], pre=3, post=4, bash_exit=1),
+        ],
+    )
+    cmd2 = "dvc repro && python3 scripts/summarize.py"
+    _write_manifest(
+        r1,
+        "m1",
+        actions=[
+            {
+                "event_id": "ev1",
+                "ts": "2026-12-18T10:00:00Z",
+                "script": "dvc.yaml",
+                "script_sha256": dvc_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": "dvc repro",
+                "bash_exit": 0,
+                "observation_id": "claude:c1",
+                "call_isolation": "single-stage",
+            },
+            {
+                "event_id": "ev2_dvc",
+                "ts": "2026-12-18T10:01:00Z",
+                "script": "dvc.yaml",
+                "script_sha256": dvc_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd2,
+                "bash_exit": 1,
+                "observation_id": "claude:c2",
+                "call_isolation": "unisolated",
+            },
+            {
+                "event_id": "ev2_sum",
+                "ts": "2026-12-18T10:01:01Z",
+                "script": "scripts/summarize.py",
+                "script_sha256": sum_sha,
+                "script_sha256_origin": "pre-run-proven",
+                "bash_cmd": cmd2,
+                "bash_exit": 1,
+                "observation_id": "claude:c2",
+                "call_isolation": "unisolated",
+            },
+        ],
+    )
+    _write_declared_record(
+        r1,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+    )
+    _write_file(r1, "dvc.yaml", "stages:\n  build:\n    cmd: python scripts/other.py\n")
+    ledger1 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R2-P1-1", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res1 = cpv.verify_ledger_provenance(ledger1, r1, default_mode="strict")["claims"]["C1"]
+    assert res1["status"] == "contradiction", res1
+    assert res1["contradictions"][0]["code"] == "producer_script_drifted", res1
+
+    # R2-P1-2: Unrelated open background call moves isolated sole-script observation to
+    # non-current (`unknown`), plus unrelated corrupt manifest: undeclared producer and
+    # drifted pre-run-proven producer MUST STILL emit `contradiction`!
+    for case in ("undeclared", "drifted"):
+        r2 = _fresh(f"r2_p1_2_{case}")
+        _, run_sha = _write_file(r2, "scripts/runner.py", "print('v1')\n")
+        _write_file(r2, "scripts/build.py", "print('ok')\n")
+        _, out_sha = _write_file(r2, "out/result.csv", "k,v\n1,2\n")
+        _write_store(
+            r2,
+            [
+                _make_obs(r2, "c1", created=[("out/result.csv", out_sha)], pre=1, post=2),
+                _make_obs(r2, "c_bg", pre=3, post=None, status="background"),
+            ],
+        )
+        _write_manifest(
+            r2,
+            "m1",
+            actions=[
+                {
+                    "event_id": "ev_run",
+                    "ts": "2026-12-18T10:00:00Z",
+                    "script": "scripts/runner.py",
+                    "script_sha256": run_sha,
+                    "script_sha256_origin": "pre-run-proven",
+                    "bash_cmd": "python3 scripts/runner.py",
+                    "bash_exit": 0,
+                    "observation_id": "claude:c1",
+                    "call_isolation": "single-stage",
+                }
+            ],
+        )
+        _write_declared_record(
+            r2,
+            [
+                _declared_step(
+                    inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                    outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+                )
+            ],
+        )
+        _write_file(r2, ".living/log/data-lineage/corrupt.json", "{bad json")
+        if case == "drifted":
+            _write_file(r2, "scripts/runner.py", "print('v2')\n")
+            scripts_decl = ["scripts/runner.py"]
+            exp_code = "producer_script_drifted"
+        else:
+            scripts_decl = ["scripts/build.py"]
+            exp_code = "undeclared_observed_producer"
+        ledger2 = cl.ClaimLedger(
+            claims=[cl.Claim(id="C1", title=f"R2-P1-2 {case}", scripts=scripts_decl, tables=["out/result.csv"])]
+        )
+        res2 = cpv.verify_ledger_provenance(ledger2, r2, default_mode="strict")["claims"]["C1"]
+        assert res2["status"] == "contradiction", (case, res2)
+        assert res2["contradictions"][0]["code"] == exp_code, (case, res2)
+
+    # R2-P1-3: Direct Edit writes current bytes, followed by pending-hash Bash metadata-only
+    # modification (`superseded-unverified`): MUST STILL emit `table_written_by_direct_edit`!
+    r3 = _fresh("r2_p1_3_pending_hash_after_edit")
+    _write_file(r3, "scripts/build.py", "print('ok')\n")
+    _, out_sha = _write_file(r3, "out/result.csv", "k,v\n1,2\n")
+    _write_store(
+        r3,
+        [
+            _make_obs(r3, "c_edit", edited=[("out/result.csv", out_sha)], pre=1, post=2, tool="Edit"),
+            _make_obs(r3, "c_chmod", modified=[("out/result.csv", None)], pre=3, post=4, tool="Bash"),
+        ],
+    )
+    _write_declared_record(
+        r3,
+        [
+            _declared_step(
+                inputs=[_declared_file("scripts/build.py", "print('ok')\n", "matches-run")],
+                outputs=[_declared_file("out/result.csv", "k,v\n1,2\n", "matches-run")],
+            )
+        ],
+    )
+    ledger3 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R2-P1-3", scripts=["scripts/build.py"], tables=["out/result.csv"])]
+    )
+    res3 = cpv.verify_ledger_provenance(ledger3, r3, default_mode="strict")["claims"]["C1"]
+    assert res3["status"] == "contradiction", res3
+    assert res3["contradictions"][0]["code"] == "table_written_by_direct_edit", res3
+
+
 # ---------------------------------------------------------------------------
 # Part 2: extract_data_lineage + mycelium-stop-check LINEAGE GAP reconciliation
 # ---------------------------------------------------------------------------
