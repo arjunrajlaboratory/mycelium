@@ -45,12 +45,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple
 
-_HERE_DIR = str(Path(__file__).resolve().parent)
-if _HERE_DIR not in sys.path:
-    sys.path.insert(0, _HERE_DIR)
-
-import shell_ast as _shell_ast  # noqa: E402
-
 SNAPSHOT_VERSION = 2
 OBSERVATION_VERSION = 2  # 2: adds `journal` (id, pre_seq, post_seq) for write ordering
 
@@ -1127,6 +1121,13 @@ def _intervals(records: list[dict[str, Any]]) -> dict[str, Interval]:
                                              background=False, end_reason="denied")
         elif event in ("post", "expire") and key in calls and calls[key].post_seq is None:
             current = calls[key]
+            if event == "post" and current.background and current.task is not None:
+                # A duplicate Post without `task_id` must never prematurely close an
+                # active host-managed background task (`end` / `expire` closes it).
+                calls[key] = current._replace(
+                    observe=current.observe or record.get("observe") is True,
+                )
+                continue
             reason = record.get("reason")
             calls[key] = current._replace(
                 post_seq=record["seq"],
@@ -3941,7 +3942,11 @@ def post(
         if once:
             return None
         journal_error = "journal-unavailable"
-    if not keep_open and journal_error is None:
+    own_after = intervals.get(interval_key(host, session, call_id))
+    still_tracked_open = bool(
+        own_after is not None and own_after.task and own_after.post_seq is None
+    )
+    if not keep_open and not still_tracked_open and journal_error is None:
         # Host-managed background tasks (`task_id` present) keep their marker until
         # `end_finished_background` closes them; all other calls clear it at Post.
         clear_open_marker(state_dir, host, session, call_id)

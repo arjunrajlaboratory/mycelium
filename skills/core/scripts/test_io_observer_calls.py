@@ -1306,6 +1306,42 @@ def test_pr2_top_level_only_bg_and_no_24h_global_poison(tmp_path: Path) -> None:
     )
     assert obs_task is not None and obs_task["status"] == "background", obs_task
     assert io._open_marker_path(state, "claude", "s2", "bg_task").exists()
+    # Codex P2-1: A duplicate Post without `task_id` MUST NOT prematurely close
+    # the active host-managed task or delete its `.open` marker!
+    io.post(
+        state, host="claude", session="s2", call_id="bg_task", tool="Bash",
+        repo_root=root, background=True,
+    )
+    assert io._open_marker_path(state, "claude", "s2", "bg_task").exists()
+    ivs_mid = io._intervals(io._journal_records(io.journal_path(state)))
+    assert ivs_mid[io.interval_key("claude", "s2", "bg_task")].post_seq is None
     ended = io.end_finished_background(state, host="claude", session="s2", tasks=[{"id": "b1", "status": "completed"}])
     assert ended == 1
     assert not io._open_marker_path(state, "claude", "s2", "bg_task").exists()
+
+    # Codex P2-2: If an untracked background call closed its journal interval at Post
+    # but its observation append failed (missing observation), `lineage_index` MUST honor
+    # its closed `post_seq` and NOT poison subsequent unrelated writes into `unknown`.
+    import lineage_index as li
+
+    root2 = tmp_path / "repo_missing_obs"
+    root2.mkdir()
+    (root2 / ".living").mkdir()
+    state2 = root2 / ".mycelium"
+    state2.mkdir()
+    io.pre(state2, host="codex", session="s3", call_id="bg_no_obs", tool="Bash",
+           repo_root=root2, snapshot=True, background=True)
+    # Close the journal interval at Post with observe=True, simulating a failed obs append.
+    io.journal_event(state2, "post", "bg_no_obs", host="codex", session="s3",
+                     tool="Bash", background=True, observe=True)
+    io.clear_open_marker(state2, "codex", "s3", "bg_no_obs")
+    io.pre(state2, host="codex", session="s3", call_id="fg_after", tool="Bash",
+           repo_root=root2, snapshot=True)
+    (root2 / "clean.txt").write_text("CLEAN\n", encoding="utf-8")
+    obs_after = io.post(state2, host="codex", session="s3", call_id="fg_after", tool="Bash",
+                        repo_root=root2)
+    assert obs_after is not None and obs_after["status"] == "no-known-overlap"
+    idx2 = li.load(root2, write=False)
+    assert not idx2._background_open()
+    q2 = li.query_path(idx2, "clean.txt", disk=False)
+    assert q2["writes"][0]["record"]["status"] == "current-in-record", q2
