@@ -4724,7 +4724,50 @@ def _check_declared_step_inputs(
                             })
                             continue
                 if status == "matches-run":
-                    # Live disk sha256 matches tool-verified matches-run digest!
+                    raw_th = inp.get("tool_hash")
+                    if raw_th is not None:
+                        th_norm = _normalize_tool_hash(raw_th, allow_dir=False)
+                        if th_norm is None:
+                            unverified.append({
+                                "path": norm_path,
+                                "hash_status": "malformed-tool-hash",
+                                "code": "declared_input_unverified",
+                            })
+                            continue
+                        if inp.get("tool_hash_comparable") is not False:
+                            th_drifted = False
+                            th_unreadable = False
+                            for algo, expected_digest in th_norm.items():
+                                if algo not in ("md5", "sha256") or expected_digest.endswith(".dir"):
+                                    continue
+                                if algo == "sha256":
+                                    live_d = cur_sha
+                                    d_err = None
+                                else:
+                                    live_d, _ident, d_err, _ = hash_cache.digest_with_identity_contained(
+                                        norm_path, repo_root, algo=algo
+                                    )
+                                if d_err is not None or live_d is None:
+                                    th_unreadable = True
+                                    break
+                                if live_d.lower() != expected_digest.lower():
+                                    drifted.append({
+                                        "path": norm_path,
+                                        "hash_status": "tool-hash-changed-on-disk",
+                                        "code": "declared_input_drifted",
+                                    })
+                                    th_drifted = True
+                                    break
+                            if th_drifted:
+                                continue
+                            if th_unreadable:
+                                unverified.append({
+                                    "path": norm_path,
+                                    "hash_status": "unreadable",
+                                    "code": "declared_input_unverified",
+                                })
+                                continue
+                    # Live disk sha256 (and any comparable tool_hash) matches matches-run digest!
                     continue
                 # status == "at-export": disk matches export-time hash, but workflow tool
                 # never recorded a run-time digest to prove the run actually read these bytes!
@@ -6854,18 +6897,33 @@ def _evaluate_script_event(
             "event_id": event_id,
         }
 
-    # Enforce strict shell-call isolation BEFORE both positive verified AND negative
-    # undeclared_observed_producer contradiction.
+    # Enforce local shell-call isolation BEFORE both positive verified AND negative
+    # undeclared_observed_producer contradiction. Global `has_manifest_gap` is deferred
+    # until after locally proven contradictions (undeclared / pre-run-proven drifted
+    # producer) so an unrelated corrupt manifest cannot suppress a genuine contradiction,
+    # while still gating positive Tier-2 certification.
     iso_fail = _check_shell_call_isolation(
         write,
         ev,
         meta,
         call_meta=call_meta,
-        has_manifest_gap=has_manifest_gap,
+        has_manifest_gap=False,
         table_rel=table_rel,
     )
     if iso_fail is not None:
         return iso_fail
+    manifest_gap_fail = (
+        _check_shell_call_isolation(
+            write,
+            ev,
+            meta,
+            call_meta=call_meta,
+            has_manifest_gap=True,
+            table_rel=table_rel,
+        )
+        if has_manifest_gap
+        else None
+    )
 
     raw_script = ev.get("script")
     if raw_script is None and meta:
@@ -6995,6 +7053,9 @@ def _evaluate_script_event(
             "disk_sha256": current_sha,
         }
 
+    if manifest_gap_fail is not None:
+        return manifest_gap_fail
+
     if _event_failed(ev, write):
         return {
             "verdict": "unverified",
@@ -7036,18 +7097,23 @@ def _evaluate_joined_declared_steps(
     index: li.Index | None = None,
     allow_script_fallback: bool = True,
     chain_cache: dict[str, Any] | None = None,
+    expected_tool: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate an observed write that also matched ``declared_steps`` (DVC/Snakemake).
 
     Invariants:
       - Require an EXACT normalized ``workflow_file`` path match (or wrapper proof; NEVER
-        basename-only!) between the observed workflow event's script path and the joined
+        basename-only!) between an observed workflow event's script path and the joined
         declared step; enforce ``joined_workflow_file_mismatch`` even under manifest gaps
-        or compound shell calls.
+        or compound multi-event shell calls, and return ``mismatched_step_ids`` so callers
+        never reconsider rejected joins as standalone proof.
       - Under Tier-1 Authoritative Declared Provenance, a clean ``declared-tool-verified``
-        step whose workflow file, output mtime, ``.dir`` membership, metadata, and full
-        transitive input/param chain all pass verifies even when the surrounding Bash hook
-        call was compound/unisolated, exited non-zero, or hit an unrelated manifest gap.
+        step whose workflow file, configured workflow tool, output mtime, ``.dir``
+        membership, metadata, and full transitive input/param chain all pass verifies even
+        when the surrounding Bash hook call was compound/unisolated, exited non-zero, or
+        hit an unrelated manifest gap.
+      - Pre-run-proven workflow-script drift (``producer_script_drifted``) is checked even
+        for multi-event compound calls.
       - Shell-call isolation, manifest completeness, and exit-code checks remain strictly
         enforced for Tier-2 ``observed_sole_script_verified`` fallback and ``at-export``
         steps.
@@ -7056,8 +7122,55 @@ def _evaluate_joined_declared_steps(
     declared_steps = [ds for ds in (write.get("declared_steps") or []) if isinstance(ds, dict)]
     call_key = write.get("call")
 
-    if len(events) != 1:
+    if not events:
         return {
+            "verdict": "unverified",
+            "code": "compound_or_unisolated_shell_call",
+            "message": (
+                f"observed workflow call {call_key or '?'} writing {table_rel} contains "
+                "0 manifest events; cannot isolate single workflow run"
+            ),
+        }
+
+    root_real = os.path.realpath(repo_root)
+    ev_infos: list[dict[str, Any]] = []
+    for ev_item in events:
+        ev_id = ev_item.get("event_id")
+        ev_meta = manifest_meta.get(ev_id) if isinstance(ev_id, str) else None
+        ev_raw_script = ev_item.get("script") or (ev_meta.get("raw_script") if ev_meta else None)
+        ev_script_rel = (ev_meta.get("script_rel") if ev_meta else None) or (
+            _frame_lineage_path(ev_raw_script, None, None, repo_root)
+            if isinstance(ev_raw_script, str)
+            else None
+        )
+        ev_canon = _canonical_repo_rel(ev_script_rel, root_real)
+        ev_recorded_sha = (
+            ev_meta.get("script_sha256")
+            if ev_meta and not ev_meta.get("script_sha256_sanitized")
+            else None
+        )
+        ev_sha_origin = ev_meta.get("script_sha256_origin") if ev_meta else None
+        ev_infos.append({
+            "ev": ev_item,
+            "event_id": ev_id,
+            "meta": ev_meta,
+            "script_rel": ev_script_rel,
+            "canon_script_rel": ev_canon,
+            "recorded_sha": ev_recorded_sha,
+            "sha_origin": ev_sha_origin,
+        })
+
+    ev = ev_infos[0]["ev"]
+    event_id = ev_infos[0]["event_id"]
+    meta = ev_infos[0]["meta"]
+    script_rel = ev_infos[0]["script_rel"]
+    canon_script_rel = ev_infos[0]["canon_script_rel"]
+    recorded_sha = ev_infos[0]["recorded_sha"]
+    sha_origin = ev_infos[0]["sha_origin"]
+
+    isolation_error: dict[str, Any] | None = None
+    if len(events) != 1:
+        isolation_error = {
             "verdict": "unverified",
             "code": "compound_or_unisolated_shell_call",
             "message": (
@@ -7065,13 +7178,7 @@ def _evaluate_joined_declared_steps(
                 f"{len(events)} manifest events; cannot isolate single workflow run"
             ),
         }
-
-    ev = events[0]
-    event_id = ev.get("event_id")
-    meta = manifest_meta.get(event_id) if isinstance(event_id, str) else None
-
-    isolation_error: dict[str, Any] | None = None
-    if has_manifest_gap:
+    elif has_manifest_gap:
         isolation_error = {
             "verdict": "unverified",
             "code": "compound_or_unisolated_shell_call",
@@ -7100,48 +7207,45 @@ def _evaluate_joined_declared_steps(
             table_rel=table_rel,
         )
 
-    raw_script = ev.get("script") or (meta.get("raw_script") if meta else None)
-    script_rel = (meta.get("script_rel") if meta else None) or (
-        _frame_lineage_path(raw_script, None, None, repo_root)
-        if isinstance(raw_script, str)
-        else None
-    )
-    recorded_sha = (
-        meta.get("script_sha256")
-        if meta and not meta.get("script_sha256_sanitized")
-        else None
-    )
-    sha_origin = meta.get("script_sha256_origin") if meta else None
-
-    root_real = os.path.realpath(repo_root)
-    canon_script_rel = _canonical_repo_rel(script_rel, root_real)
-    wf_script_verified: dict[str, Any] | None = None
-    if script_rel and recorded_sha:
-        cur_sha, err_kind, err_detail = hash_cache.sha256_contained(script_rel, repo_root)
+    def _check_wf_script_drift(info: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        s_rel = info["script_rel"]
+        rec_sha = info["recorded_sha"]
+        s_origin = info["sha_origin"]
+        if not (s_rel and rec_sha):
+            return None, None
+        cur_sha, err_kind, err_detail = hash_cache.sha256_contained(s_rel, repo_root)
         if err_kind is not None or cur_sha is None:
             return {
                 "verdict": "contradiction",
                 "code": f"producer_script_{err_kind or 'unreadable'}",
-                "message": f"workflow script {script_rel} is {err_kind or 'unreadable'} ({err_detail})",
-                "script": script_rel,
-            }
+                "message": f"workflow script {s_rel} is {err_kind or 'unreadable'} ({err_detail})",
+                "script": s_rel,
+            }, None
         # [R7-P2-1 + R9-P2-4] Only a pre-run-proven digest (`script_sha256_origin == "pre-run-proven"`)
         # can positively prove `producer_script_drifted`; post-run digests (`hook-post`, `stop-backfill`,
         # legacy) must never emit false contradictions when restored.
-        if cur_sha != recorded_sha and sha_origin in _EXECUTION_BOUND_SCRIPT_ORIGINS:
+        if cur_sha != rec_sha and s_origin in _EXECUTION_BOUND_SCRIPT_ORIGINS:
             return {
                 "verdict": "contradiction",
                 "code": "producer_script_drifted",
                 "message": (
-                    f"workflow script {script_rel} changed since writing {table_rel} "
-                    f"(recorded {recorded_sha[:12]}..., disk {cur_sha[:12]}...)"
+                    f"workflow script {s_rel} changed since writing {table_rel} "
+                    f"(recorded {rec_sha[:12]}..., disk {cur_sha[:12]}...)"
                 ),
-                "script": script_rel,
-                "recorded_sha256": recorded_sha,
+                "script": s_rel,
+                "recorded_sha256": rec_sha,
                 "disk_sha256": cur_sha,
-            }
+            }, None
+        return None, cur_sha
+
+    wf_script_verified: dict[str, Any] | None = None
+    if len(events) == 1:
+        drift_err, cur_sha = _check_wf_script_drift(ev_infos[0])
+        if drift_err is not None:
+            return drift_err
         if (
-            allow_script_fallback
+            cur_sha is not None
+            and allow_script_fallback
             and isolation_error is None
             and cur_sha == recorded_sha
             and sha_origin in _EXECUTION_BOUND_SCRIPT_ORIGINS
@@ -7159,13 +7263,19 @@ def _evaluate_joined_declared_steps(
                 "script_sha256": cur_sha,
             }
 
-    # Live-check ONLY joined declared steps whose canonicalized `workflow_file` EXACTLY matches `script_rel`.
+    # Live-check ONLY joined declared steps whose canonicalized `workflow_file` EXACTLY
+    # matches an observed workflow event (or wrapper).
     tool_verified_clean: list[dict[str, Any]] = []
     tool_verified_unv: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     malformed_steps: list[dict[str, Any]] = []
     ambiguous_drifted_steps: list[tuple[str, str]] = []
     at_export_steps: list[dict[str, Any]] = []
     workflow_mismatches: list[str] = []
+    mismatched_step_ids: list[str] = []
+    any_ev_is_snakemake = any(
+        _is_snakemake_event(info["ev"], info["meta"], info["canon_script_rel"])
+        for info in ev_infos
+    )
 
     for ds in declared_steps:
         step_id = ds.get("event_id")
@@ -7181,7 +7291,6 @@ def _evaluate_joined_declared_steps(
             )
         )
         step_wf = _canonical_repo_rel(raw_wf, root_real)
-        ev_is_snakemake = _is_snakemake_event(ev, meta, canon_script_rel)
         # [R15-P2-2] If this observed write proves a strictly newer Snakemake rerun than the
         # exported step (`obs_mtime == live_mtime > expected_mtime`), do not judge the newer rerun
         # by the superseded export's inputs or output mtime.
@@ -7192,24 +7301,30 @@ def _evaluate_joined_declared_steps(
             )
         ):
             continue
-        wrapper_matches_workflow = False
-        if (
-            index is not None
-            and isinstance(raw_step, dict)
-            and isinstance(raw_step.get("tool"), str)
-            and raw_step.get("tool") in ("dvc", "snakemake")
-        ):
-            idx_ev = index.events.get(event_id) if isinstance(event_id, str) else None
-            if isinstance(idx_ev, dict):
-                wrapper_matches_workflow = index._event_wrapper_ran_tool(
-                    idx_ev,
-                    raw_step["tool"],
-                    raw_wf if isinstance(raw_wf, str) else None,
-                    raw_step.get("step") if isinstance(raw_step.get("step"), str) else None,
-                )
-        if not wrapper_matches_workflow and (
-            canon_script_rel is None or step_wf is None or canon_script_rel != step_wf
-        ):
+        matched_infos: list[dict[str, Any]] = []
+        for info in ev_infos:
+            ev_canon = info["canon_script_rel"]
+            ev_id_i = info["event_id"]
+            wrapper_matches_workflow = False
+            if (
+                index is not None
+                and isinstance(raw_step, dict)
+                and isinstance(raw_step.get("tool"), str)
+                and raw_step.get("tool") in ("dvc", "snakemake")
+            ):
+                idx_ev = index.events.get(ev_id_i) if isinstance(ev_id_i, str) else None
+                if isinstance(idx_ev, dict):
+                    wrapper_matches_workflow = index._event_wrapper_ran_tool(
+                        idx_ev,
+                        raw_step["tool"],
+                        raw_wf if isinstance(raw_wf, str) else None,
+                        raw_step.get("step") if isinstance(raw_step.get("step"), str) else None,
+                    )
+            if wrapper_matches_workflow or (
+                ev_canon is not None and step_wf is not None and ev_canon == step_wf
+            ):
+                matched_infos.append(info)
+        if not matched_infos:
             # [R13-P2-3 + R14-P2-4 + R15-P2-1 + R15-P2-3] When a Snakemake declared step has
             # `workflow_file: null`, check its output drift/mtime and inputs when the observed
             # invocation is Snakemake (including custom `-s` workflow filenames) so drift blocks
@@ -7218,7 +7333,7 @@ def _evaluate_joined_declared_steps(
                 step_wf is None
                 and isinstance(raw_step, dict)
                 and raw_step.get("tool") == "snakemake"
-                and ev_is_snakemake
+                and any_ev_is_snakemake
                 and isinstance(step_id, str)
             ):
                 if origin == "declared-drifted":
@@ -7248,7 +7363,17 @@ def _evaluate_joined_declared_steps(
                             (step_id, "output mtime drifted vs expected_mtime")
                         )
             workflow_mismatches.append(f"{step_id or '?'} ({step_wf or '?'})")
+            if isinstance(step_id, str):
+                mismatched_step_ids.append(step_id)
             continue
+
+        # In multi-event compound calls, verify execution-bound drift on the matched
+        # workflow event(s) (single-event calls already checked above).
+        if len(events) > 1:
+            for m_info in matched_infos:
+                drift_err, _ = _check_wf_script_drift(m_info)
+                if drift_err is not None:
+                    return drift_err
 
         # [R15-P2-1] Exact workflow match whose exported output drifted (e.g. touched before export):
         if origin == "declared-drifted" and isinstance(step_id, str):
@@ -7330,6 +7455,12 @@ def _evaluate_joined_declared_steps(
                     "hash_status": "invalid-step-metadata",
                     "code": "declared_step_metadata_invalid",
                 }]
+            elif expected_tool is not None and step_tool != expected_tool:
+                unv_for_step = list(unv_for_step) + [{
+                    "path": table_rel,
+                    "hash_status": "wrong-workflow-tool",
+                    "code": "table_not_in_declared_workflow",
+                }]
             elif not _declared_output_dir_membership_valid(
                 raw_step, table_rel, repo_root, hash_cache, dir_cache=dir_cache
             ):
@@ -7347,6 +7478,11 @@ def _evaluate_joined_declared_steps(
         elif origin == "declared-at-export":
             at_export_steps.append(ds)
 
+    def _with_mismatches(res: dict[str, Any]) -> dict[str, Any]:
+        if mismatched_step_ids:
+            return {**res, "mismatched_step_ids": list(mismatched_step_ids)}
+        return res
+
     if tool_verified_clean:
         step_id = tool_verified_clean[0].get("event_id")
         if allow_script_fallback:
@@ -7359,19 +7495,19 @@ def _evaluate_joined_declared_steps(
                 f"table {table_rel} verified by declared workflow step {step_id} "
                 "(declared-tool-verified, matches disk)"
             )
-        return {
+        return _with_mismatches({
             "verdict": "verified",
             "code": "declared_tool_verified",
             "message": verified_msg,
             "declared_step": step_id,
-        }
+        })
 
     if tool_verified_unv:
         ds, unv_items = tool_verified_unv[0]
         step_id = ds.get("event_id")
         primary_code = unv_items[0].get("code") or "declared_input_unverified"
         parts = ", ".join(_format_declared_issue_part(d) for d in unv_items)
-        return {
+        return _with_mismatches({
             "verdict": "unverified",
             "code": primary_code,
             "message": (
@@ -7379,11 +7515,11 @@ def _evaluate_joined_declared_steps(
                 "cannot certify output as verified"
             ),
             "declared_step": step_id,
-        }
+        })
 
     if malformed_steps:
         step_id = malformed_steps[0].get("event_id")
-        return {
+        return _with_mismatches({
             "verdict": "unverified",
             "code": "declared_output_malformed",
             "message": (
@@ -7391,11 +7527,11 @@ def _evaluate_joined_declared_steps(
                 "record; cannot certify output as verified"
             ),
             "declared_step": step_id,
-        }
+        })
 
     if ambiguous_drifted_steps:
         step_id, detail = ambiguous_drifted_steps[0]
-        return {
+        return _with_mismatches({
             "verdict": "unverified",
             "code": "ambiguous_workflow_step_drifted",
             "message": (
@@ -7404,10 +7540,10 @@ def _evaluate_joined_declared_steps(
                 "without disambiguating workflow provenance"
             ),
             "declared_step": step_id,
-        }
+        })
 
     if workflow_mismatches and not at_export_steps and wf_script_verified is None:
-        return {
+        return _with_mismatches({
             "verdict": "unverified",
             "code": "joined_workflow_file_mismatch",
             "message": (
@@ -7415,17 +7551,17 @@ def _evaluate_joined_declared_steps(
                 f"joined declared step workflow_file ({', '.join(workflow_mismatches)})"
             ),
             "script": script_rel,
-        }
+        })
 
     if isolation_error is not None:
-        return isolation_error
+        return _with_mismatches(isolation_error)
 
     if wf_script_verified is not None:
-        return wf_script_verified
+        return _with_mismatches(wf_script_verified)
 
     if at_export_steps:
         step_id = at_export_steps[0].get("event_id")
-        return {
+        return _with_mismatches({
             "verdict": "unverified",
             "code": "declared_at_export",
             "message": (
@@ -7433,10 +7569,10 @@ def _evaluate_joined_declared_steps(
                 "declared-at-export (not cryptographically tool-verified)"
             ),
             "declared_step": step_id,
-        }
+        })
 
     if workflow_mismatches:
-        return {
+        return _with_mismatches({
             "verdict": "unverified",
             "code": "joined_workflow_file_mismatch",
             "message": (
@@ -7444,15 +7580,15 @@ def _evaluate_joined_declared_steps(
                 f"joined declared step workflow_file ({', '.join(workflow_mismatches)})"
             ),
             "script": script_rel,
-        }
+        })
 
-    return {
+    return _with_mismatches({
         "verdict": "unverified",
         "code": "declared_at_export",
         "message": (
             f"workflow output {table_rel} is not cryptographically tool-verified"
         ),
-    }
+    })
 
 
 def _filter_active_joined_steps(
@@ -7694,19 +7830,24 @@ def _declared_output_dir_membership_valid(
 
     def _matches_live_md5(entry: dict[str, Any], *, required: bool) -> bool:
         nonlocal live_md5_checked, live_md5
-        th = entry.get("tool_hash")
-        expected_md5 = th.get("md5") if isinstance(th, dict) else None
+        raw_th = entry.get("tool_hash")
+        if raw_th is None:
+            return not required
+        th_norm = _normalize_tool_hash(raw_th, allow_dir=False)
+        if th_norm is None:
+            return False
+        expected_md5 = th_norm.get("md5")
         if expected_md5 is None:
             return not required
-        if not isinstance(expected_md5, str) or expected_md5.endswith(".dir"):
-            return False
+        if entry.get("tool_hash_comparable") is False:
+            return not required
         if not live_md5_checked:
             live_md5_checked = True
             digest, _, err, _ = hash_cache.digest_with_identity_contained(
                 canonical_path, repo_root, algo="md5"
             )
-            live_md5 = digest if err is None else None
-        return live_md5 is not None and live_md5 == expected_md5
+            live_md5 = digest.lower() if (err is None and digest is not None) else None
+        return live_md5 is not None and live_md5 == expected_md5.lower()
 
     for out in outputs:
         if not isinstance(out, dict):
@@ -7752,6 +7893,7 @@ def _evaluate_standalone_declared_tool_verified(
     has_declared_gap: bool,
     chain_cache: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None,
     initial_verified: dict[str, Any] | None = None,
+    expected_tool: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
     """Evaluate standalone `declared-tool-verified` writes matching disk bytes
     through `_check_declared_step_chain`, returning
@@ -7822,6 +7964,12 @@ def _evaluate_standalone_declared_tool_verified(
                         "path": norm_table,
                         "hash_status": "invalid-dir-members-digest",
                         "code": "declared_dir_membership_unverified",
+                    })
+                if expected_tool is not None and step_tool != expected_tool:
+                    unv_all.append({
+                        "path": norm_table,
+                        "hash_status": "wrong-workflow-tool",
+                        "code": "table_not_in_declared_workflow",
                     })
             dr, uv = _check_declared_step_chain(
                 sid,
@@ -8004,6 +8152,12 @@ def _verify_table(
     # an out-of-hook `dvc repro` / Snakemake run cleanly accounts for `disk_sha256`,
     # whereas unverified outside-hook tampering still emits `table_changed_outside_record`.
     changed_outside_writes = [w for w in writes if w.get("status") == "changed-outside-record"]
+    expected_wf_tool = (
+        workflow_cfg.tool
+        if workflow_cfg is not None and workflow_cfg.expects_declared_steps
+        else None
+    )
+    rejected_joined_sids: set[str] = set()
 
     # 2. Resolve current observed writes FIRST (P2-2): a clean current observed write
     #    matching disk_sha256 supersedes older exported `changed-since-run` declared outputs.
@@ -8056,7 +8210,9 @@ def _verify_table(
                     index=index,
                     allow_script_fallback=False,
                     chain_cache=chain_cache,
+                    expected_tool=expected_wf_tool,
                 )
+                rejected_joined_sids.update(outcome.get("mismatched_step_ids") or ())
                 if outcome["verdict"] == "contradiction":
                     contradictions.append(
                         _issue(
@@ -8174,7 +8330,9 @@ def _verify_table(
                     has_declared_gap=has_declared_gap,
                     index=index,
                     chain_cache=chain_cache,
+                    expected_tool=expected_wf_tool,
                 )
+                rejected_joined_sids.update(outcome.get("mismatched_step_ids") or ())
                 if outcome["verdict"] == "verified":
                     verified_info = {**outcome, "call": w.get("call")}
                 elif outcome["verdict"] == "contradiction":
@@ -8324,17 +8482,22 @@ def _verify_table(
                 if not (
                     isinstance(e, dict)
                     and isinstance(e.get("event_id"), str)
-                    and isinstance(declared_steps_meta.get(e["event_id"]), dict)
-                    and any(
-                        _snakemake_export_superseded_by_observed(
-                            declared_steps_meta[e["event_id"]],
-                            canonical_path,
-                            repo_root,
-                            root_real,
-                            hash_cache,
-                            ow_cur,
+                    and (
+                        e["event_id"] in rejected_joined_sids
+                        or (
+                            isinstance(declared_steps_meta.get(e["event_id"]), dict)
+                            and any(
+                                _snakemake_export_superseded_by_observed(
+                                    declared_steps_meta[e["event_id"]],
+                                    canonical_path,
+                                    repo_root,
+                                    root_real,
+                                    hash_cache,
+                                    ow_cur,
+                                )
+                                for ow_cur in current_observed
+                            )
                         )
-                        for ow_cur in current_observed
                     )
                 )
             ]
@@ -8362,6 +8525,7 @@ def _verify_table(
                     ds.get("declared_hash_origin") == "declared-tool-verified"
                     and isinstance(sid, str)
                     and sid not in seen_fb_sids
+                    and sid not in rejected_joined_sids
                 ):
                     seen_fb_sids.add(sid)
                     matching_tool_verified_fb.append({"events": [{"event_id": sid}]})
@@ -8377,6 +8541,7 @@ def _verify_table(
                 yaml_cache=yaml_cache,
                 has_declared_gap=has_declared_gap,
                 chain_cache=chain_cache,
+                expected_tool=expected_wf_tool,
             )
             if new_contras_fb:
                 contradictions.extend(new_contras_fb)
@@ -8613,7 +8778,9 @@ def _verify_table(
                 index=index,
                 allow_script_fallback=False,
                 chain_cache=chain_cache,
+                expected_tool=expected_wf_tool,
             )
+            rejected_joined_sids.update(outcome.get("mismatched_step_ids") or ())
             if outcome["verdict"] == "contradiction":
                 contradictions.append(
                     _issue(
@@ -8650,7 +8817,7 @@ def _verify_table(
                 ):
                     joined_mismatch_issue = unv_iss
 
-        matching_tool_verified = [
+        raw_matching_tool_verified = [
             dw
             for dw in declared_writes
             if dw.get("hash_origin") == "declared-tool-verified"
@@ -8658,6 +8825,42 @@ def _verify_table(
             and dw.get("disk") in ("match", None)
             and dw.get("status") not in ("superseded", "superseded-unverified")
         ] + restored_tool_verified
+        matching_tool_verified: list[dict[str, Any]] = []
+        matching_non_superseded_obs = [
+            ow
+            for ow in observed_writes
+            if ow.get("action") == "written"
+            and ow.get("sha256") == disk_sha256
+            and (ow.get("record") or {}).get("status") not in ("superseded", "superseded-unverified")
+        ]
+        for dw in raw_matching_tool_verified:
+            active_nc_events = [
+                e
+                for e in (dw.get("events") or [])
+                if not (
+                    isinstance(e, dict)
+                    and isinstance(e.get("event_id"), str)
+                    and (
+                        e["event_id"] in rejected_joined_sids
+                        or (
+                            isinstance(declared_steps_meta.get(e["event_id"]), dict)
+                            and any(
+                                _snakemake_export_superseded_by_observed(
+                                    declared_steps_meta[e["event_id"]],
+                                    canonical_path,
+                                    repo_root,
+                                    root_real,
+                                    hash_cache,
+                                    ow_m,
+                                )
+                                for ow_m in matching_non_superseded_obs
+                            )
+                        )
+                    )
+                )
+            ]
+            if active_nc_events or not (dw.get("events") or []):
+                matching_tool_verified.append({**dw, "events": active_nc_events})
         seen_nc_sids = {
             e.get("event_id")
             for dw in matching_tool_verified
@@ -8669,10 +8872,13 @@ def _verify_table(
                 ow.get("action") != "written"
                 or ow.get("sha256") != disk_sha256
                 or ow.get("disk") not in ("match", None)
-                or (ow.get("record") or {}).get("status") in ("superseded", "superseded-unverified")
                 or _is_direct_edit_write(ow, index)
             ):
                 continue
+            ow_superseded = (ow.get("record") or {}).get("status") in (
+                "superseded",
+                "superseded-unverified",
+            )
             for ds in _filter_active_joined_steps(
                 ow,
                 canonical_path=canonical_path,
@@ -8682,13 +8888,27 @@ def _verify_table(
                 hash_cache=hash_cache,
             ):
                 sid = ds.get("event_id")
-                if (
+                if not (
                     ds.get("declared_hash_origin") == "declared-tool-verified"
                     and isinstance(sid, str)
                     and sid not in seen_nc_sids
+                    and sid not in rejected_joined_sids
                 ):
-                    seen_nc_sids.add(sid)
-                    matching_tool_verified.append({"events": [{"event_id": sid}]})
+                    continue
+                raw_s = declared_steps_meta.get(sid)
+                if ow_superseded and not (
+                    isinstance(raw_s, dict) and raw_s.get("tool") == "dvc"
+                ):
+                    continue
+                if isinstance(raw_s, dict) and any(
+                    _snakemake_export_superseded_by_observed(
+                        raw_s, canonical_path, repo_root, root_real, hash_cache, ow_m
+                    )
+                    for ow_m in matching_non_superseded_obs
+                ):
+                    continue
+                seen_nc_sids.add(sid)
+                matching_tool_verified.append({"events": [{"event_id": sid}]})
 
         if (matching_tool_verified or joined_verified_info is not None) and not contradictions:
             # Always evaluate declared-step chains first so genuine input/param
@@ -8706,6 +8926,7 @@ def _verify_table(
                     has_declared_gap=has_declared_gap,
                     chain_cache=chain_cache,
                     initial_verified=joined_verified_info,
+                    expected_tool=expected_wf_tool,
                 )
             )
             contradictions.extend(new_contras)
@@ -9061,12 +9282,31 @@ def _verify_table(
             unverified.insert(0, wf_iss)
         elif workflow_cfg.expects_declared_steps:
             covered_by_declared = (
-                declared_graph is not None and declared_graph.covers_output(canonical_path)
+                declared_graph is not None
+                and any(
+                    isinstance(declared_steps_meta.get(sid), dict)
+                    and declared_steps_meta[sid].get("tool") == workflow_cfg.tool
+                    for sid in declared_graph.producers_for_output(canonical_path)
+                )
+            )
+            certifying_step_id = (
+                verified_info.get("declared_step")
+                if isinstance(verified_info, dict)
+                else None
+            )
+            certifying_wrong_tool = (
+                isinstance(certifying_step_id, str)
+                and isinstance(declared_steps_meta.get(certifying_step_id), dict)
+                and declared_steps_meta[certifying_step_id].get("tool") != workflow_cfg.tool
             )
             records_incomplete = has_declared_gap or (
                 declared_graph is not None and declared_graph.has_gaps
             )
-            if not covered_by_declared or (records_incomplete and verified_info is not None):
+            if (
+                not covered_by_declared
+                or certifying_wrong_tool
+                or (records_incomplete and verified_info is not None)
+            ):
                 if records_incomplete:
                     wf_iss = _issue(
                         "unverified",
