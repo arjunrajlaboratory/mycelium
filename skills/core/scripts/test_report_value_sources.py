@@ -2146,7 +2146,42 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
     assert "changed while it was hashed" in res_pub.stdout
     assert not (root_a / "analysis" / "ef" / "outputs" / "numbers.json").exists()
 
-    # [R4 P2-4] Sparse JSON `where` short-circuits on definitive mismatch (25k empty objects x 2k preds)!
+    # [R4 P2-4] Sparse JSON `where` short-circuits on definitive mismatch:
+    # verify exact O(rows) predicate checks (1 lookup per empty row, not rows * predicates)
+    # plus end-to-end check_numbers() on a 25k x 2k fixture.
+    lookup_count = 0
+
+    class _CountingRow(dict):
+        def __contains__(self, key: object) -> bool:
+            nonlocal lookup_count
+            lookup_count += 1
+            return super().__contains__(key)
+
+        def __getitem__(self, key: object) -> Any:
+            nonlocal lookup_count
+            lookup_count += 1
+            return super().__getitem__(key)
+
+        def get(self, key: Any, default: Any = None) -> Any:
+            nonlocal lookup_count
+            lookup_count += 1
+            return super().get(key, default)
+
+    sparse_rows = [_CountingRow() for _ in range(500)]
+    sparse_loc = {"where": {f"k{i}": i for i in range(200)}, "column": "v"}
+    (direct_f,) = crv._evaluate_json_locator(
+        number_id="sp",
+        entry={"id": "sp", "value": 1},
+        rel="analysis/qc/outputs/tables/sparse_where.json",
+        doc=sparse_rows,
+        locator=sparse_loc,
+        role="value",
+    )
+    assert direct_f["code"] == "locator-missing"
+    assert lookup_count == len(sparse_rows), (
+        f"expected 1 predicate lookup per empty row ({len(sparse_rows)}), got {lookup_count}"
+    )
+
     sparse_json = tables / "sparse_where.json"
     sparse_bytes = ("[" + ",".join("{}" for _ in range(25_000)) + "]").encode("utf-8")
     sparse_json.write_bytes(sparse_bytes)
@@ -2160,7 +2195,7 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
         )
     ], project)
     assert sp_f["code"] == "locator-missing"
-    assert (time.process_time() - t0) < 5.0
+    assert (time.process_time() - t0) < 60.0
 
     # [R5 P1-2] Root retargeting AFTER hashing (immediately after acquiring flock) must NOT
     # redirect registration into checkout B or write into A!

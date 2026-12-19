@@ -231,16 +231,85 @@ def test_choice_is_rolled_back_when_the_settings_write_fails(repo: Path, monkeyp
 # --- the choice file is read at most 4 KB ----------------------------------------------
 
 
-def test_oversized_choice_file_is_read_no_further(repo: Path, capsys: pytest.CaptureFixture) -> None:
+def test_oversized_choice_file_is_read_no_further(
+    repo: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     big = 256 * 1024 * 1024
-    with _choice(repo).open("wb") as fh:  # sparse: cheap to make, slow to read whole
+    choice_path = _choice(repo)
+    with choice_path.open("wb") as fh:  # sparse: cheap to make, slow to read whole
         fh.seek(big)
         fh.write(b'{"active_recall": true}\n')
-    t0 = time.process_time()
+
+    # Measure exact bytes read from the choice file rather than relying on I/O timing.
+    orig_open = Path.open
+    target_resolved = choice_path.resolve()
+    bytes_read_calls: list[int] = []
+
+    class _CountingFile:
+        def __init__(self, wrapped) -> None:
+            self._wrapped = wrapped
+            self.bytes_read = 0
+
+        def read(self, size: int = -1):
+            data = self._wrapped.read(size)
+            self.bytes_read += len(data)
+            return data
+
+        def read1(self, size: int = -1):
+            data = self._wrapped.read1(size)
+            self.bytes_read += len(data)
+            return data
+
+        def readline(self, size: int = -1):
+            data = self._wrapped.readline(size)
+            self.bytes_read += len(data)
+            return data
+
+        def readlines(self, hint: int = -1):
+            lines = self._wrapped.readlines(hint)
+            self.bytes_read += sum(len(line) for line in lines)
+            return lines
+
+        def readinto(self, buf):
+            n = self._wrapped.readinto(buf)
+            if n:
+                self.bytes_read += n
+            return n
+
+        def __iter__(self):
+            for line in self._wrapped:
+                self.bytes_read += len(line)
+                yield line
+
+        def __enter__(self):
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            bytes_read_calls.append(self.bytes_read)
+            return self._wrapped.__exit__(*exc)
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    def _counting_open(self: Path, *args, **kwargs):
+        fh = orig_open(self, *args, **kwargs)
+        try:
+            if self.resolve() == target_resolved:
+                return _CountingFile(fh)
+        except OSError:
+            pass
+        return fh
+
+    monkeypatch.setattr(Path, "open", _counting_open)
     assert ar.repo_opted_out(repo) is True  # malformed: off
-    assert time.process_time() - t0 < 3.0
     assert ar.repo_opted_out(repo, warn=True) is True
     assert "larger than 4096 bytes" in capsys.readouterr().err
+    assert len(bytes_read_calls) == 2
+    assert all(0 < n <= ar.ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1 for n in bytes_read_calls), (
+        f"expected bounded reads <= {ar.ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1} bytes, got {bytes_read_calls}"
+    )
+
     t0 = time.monotonic()
     proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big", "cwd": str(repo),
                       "prompt": PROMPT}, repo)

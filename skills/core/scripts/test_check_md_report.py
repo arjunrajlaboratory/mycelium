@@ -789,10 +789,23 @@ def test_r2_5_r2_6_r2_7_missing_value_duplicate_manifest_enrichment_and_null_pre
 
 
 def test_r2_9_unterminated_inline_comments_on_single_line_scale_linearly() -> None:
-    md_40k = "x " + ("<!-- " * 40000) + "\n\n<!-- val:ok -->1<!-- /val -->\n"
-    t0 = time.process_time()
-    spans, findings = cmr.scan_markdown_spans(md_40k)
-    elapsed = time.process_time() - t0
-    assert elapsed < 5.0, f"unterminated inline comments took {elapsed:.3f}s CPU (expected linear time)"
+    import gc
+
+    def _measure(n: int) -> tuple[float, list[cmr.MdSpan], list[dict[str, object]]]:
+        md = "x " + ("<!-- " * n) + "\n\n<!-- val:ok -->1<!-- /val -->\n"
+        gc.collect()
+        t0 = time.process_time()
+        spans, findings = cmr.scan_markdown_spans(md)
+        return time.process_time() - t0, spans, findings
+
+    # 8x size growth: linear scales ~8x while quadratic text.find("-->", i + 4) scales ~64x.
+    pairs = [(_measure(5_000), _measure(40_000)) for _ in range(3)]
+    t_small = min(s[0] for s, _ in pairs)
+    t_large = min(lg[0] for _, lg in pairs)
+    _, spans, findings = pairs[-1][1]
+    assert t_large < 60.0, (t_small, t_large)
+    assert t_large < max(t_small * 20.0, 0.25), (
+        f"unterminated inline comments scaled superlinearly: 5k={t_small:.4f}s, 40k={t_large:.4f}s CPU"
+    )
     assert findings == []
     assert len(spans) == 1 and spans[0].target == "ok"

@@ -890,32 +890,48 @@ def test_symlinked_data_dir_noop_without_sidecars_and_scan_cap_propagated(tmp_pa
 
 def test_linear_time_on_accession_heavy_markdown(tmp_path: Path) -> None:
     """P2: Repeated accession citations in one prose block must scale linearly (no O(N^2) rescan)."""
+    import gc
     import time
 
     repo = _make_repo(tmp_path)
     _write_source(repo, "resistrace", _resistrace_source())
     rep = repo / "analysis" / "demo" / "REPORT.md"
-    block = " ".join(["Cohort (Zheng et al., 2024; GSE223003)."] * 2000)
-    rep.write_text(f"<!-- claim:C1 -->\n{block}\n", encoding="utf-8")
     ledger = cm.ClaimLedger(
         analysis="demo",
         claims=[cm.Claim(id="C1", title="Scale", analysis="demo", report="analysis/demo/REPORT.md")],
         verification={"provenance": "strict"},
     )
-    t0 = time.process_time()
-    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
-    elapsed = time.process_time() - t0
-    assert out["status"] == "verified"
-    assert elapsed < 5.0, f"expected linear-time scan (<5.0s CPU), took {elapsed:.3f}s"
 
-    # P2-R2: 4,000 repeated occurrences inside ONE parenthetical must also stay O(N).
-    one_paren = "(Zheng et al., 2024; " + ", ".join(["GSE223003"] * 4000) + ")"
-    rep.write_text(f"<!-- claim:C1 -->\n{one_paren}\n", encoding="utf-8")
-    t1 = time.process_time()
-    out_single = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
-    elapsed_single = time.process_time() - t1
-    assert out_single["status"] == "verified"
-    assert elapsed_single < 5.0, f"expected O(N) on single-paren repeats (<5.0s CPU), took {elapsed_single:.3f}s"
+    def _measure(text: str) -> float:
+        rep.write_text(text, encoding="utf-8")
+        gc.collect()
+        t0 = time.process_time()
+        out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+        elapsed = time.process_time() - t0
+        assert out["status"] == "verified"
+        return elapsed
+
+    # 8x growth on repeated separate parentheticals: linear ~8x vs quadratic ~64x.
+    multi_small = "<!-- claim:C1 -->\n" + " ".join(["Cohort (Zheng et al., 2024; GSE223003)."] * 250) + "\n"
+    multi_large = "<!-- claim:C1 -->\n" + " ".join(["Cohort (Zheng et al., 2024; GSE223003)."] * 2000) + "\n"
+    multi_pairs = [(_measure(multi_small), _measure(multi_large)) for _ in range(3)]
+    t_small_m = min(s for s, _ in multi_pairs)
+    t_large_m = min(lg for _, lg in multi_pairs)
+    assert t_large_m < 60.0, (t_small_m, t_large_m)
+    assert t_large_m < max(t_small_m * 20.0, 0.25), (
+        f"multi-paren accession scan scaled superlinearly: 250={t_small_m:.4f}s, 2000={t_large_m:.4f}s CPU"
+    )
+
+    # P2-R2: 8x growth inside ONE parenthetical (500 vs 4,000 repeats) must stay O(N).
+    one_small = "<!-- claim:C1 -->\n(Zheng et al., 2024; " + ", ".join(["GSE223003"] * 500) + ")\n"
+    one_large = "<!-- claim:C1 -->\n(Zheng et al., 2024; " + ", ".join(["GSE223003"] * 4000) + ")\n"
+    one_pairs = [(_measure(one_small), _measure(one_large)) for _ in range(3)]
+    t_small_o = min(s for s, _ in one_pairs)
+    t_large_o = min(lg for _, lg in one_pairs)
+    assert t_large_o < 60.0, (t_small_o, t_large_o)
+    assert t_large_o < max(t_small_o * 20.0, 0.15), (
+        f"single-paren accession scan scaled superlinearly: 500={t_small_o:.4f}s, 4000={t_large_o:.4f}s CPU"
+    )
 
 
 # ---------------------------------------------------------------------------

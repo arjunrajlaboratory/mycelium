@@ -7,6 +7,10 @@
 
 set -euo pipefail
 
+# Wait for knowledge_audit.py inside health hooks (matching conftest.py) so
+# detached audit children cannot outlive a test and race with temp-dir cleanup.
+export MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 READ_TRACKER_HOOK="$HERE/mycelium-read-tracker.sh"
 HEALTH_HOOK="$HERE/mycelium-health.sh"
@@ -58,7 +62,9 @@ safe_rm_rf() {
     rm -rf "$target" 2>/dev/null && return 0
     sleep 0.05
   done
-  rm -rf "$target" 2>/dev/null || true
+  local err
+  err=$(rm -rf "$target" 2>&1) && return 0
+  fail "cleanup failed for $target" "$err"
 }
 
 cleanup_test_env() {

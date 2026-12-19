@@ -5695,6 +5695,9 @@ def test_stdlib_framing_of_many_outside_paths_is_bounded(
         repo.mkdir()
         source = f"BASE = {str(out) + '/'!r}\n" + "".join(
             f"open(BASE + '{i:05}.csv', 'w').close()\n" for i in range(count))
+        # Keep both sizes strictly on the same side of _STDLIB_SOURCE_LIMIT so both
+        # execute _stdlib_analysis rather than skipping it on the larger input only.
+        assert len(source.encode("utf-8")) <= lineage_event._STDLIB_SOURCE_LIMIT
         calls.clear()
         gc.collect()
         started = time.process_time()
@@ -5703,7 +5706,7 @@ def test_stdlib_framing_of_many_outside_paths_is_bounded(
         assert outputs == []
         return collections.Counter(calls), seconds
 
-    runs = [(framed(2000), framed(8000)) for _ in range(3)]  # interleaved 4x growth
+    runs = [(framed(700), framed(2800)) for _ in range(3)]  # interleaved 4x growth below 128 KiB limit
     assert all(small[0] == large[0] for small, large in runs)
     small = min(pair[0][1] for pair in runs)
     large = min(pair[1][1] for pair in runs)

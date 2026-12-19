@@ -33,9 +33,17 @@ SANITY_CPU_SECONDS = 60.0
 SCANNED_PATTERNS = lineage_event.ANALYSIS_PATTERNS + lineage_event.RUNNER_PATTERNS
 
 
+def _clear_extractor_caches() -> None:
+    for obj in vars(lineage_event).values():
+        clear = getattr(obj, "cache_clear", None)
+        if callable(clear):
+            clear()
+
+
 def _timed(function, *args):
     import gc
 
+    _clear_extractor_caches()
     gc.collect()
     started = time.process_time()
     result = function(*args)

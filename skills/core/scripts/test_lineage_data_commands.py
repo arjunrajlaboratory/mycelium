@@ -765,10 +765,18 @@ def test_the_manifest_keeps_data_commands_apart_from_actions(tmp_path):
 # ---------- linear-time scans (pattern 42) ----------
 
 
+def _clear_extractor_caches() -> None:
+    for obj in vars(lineage_event).values():
+        clear = getattr(obj, "cache_clear", None)
+        if callable(clear):
+            clear()
+
+
 def _timed_event(command: str, cwd: Path, bash_exit: int | None = 0):
     """Build the event and return it with the CPU seconds the scan used."""
     import gc
 
+    _clear_extractor_caches()
     gc.collect()
     started = time.process_time()
     event = _event(command, cwd, bash_exit)
@@ -812,14 +820,16 @@ def test_long_commands_scan_in_linear_time(project, build, n):
 
 
 def test_doubling_a_command_roughly_doubles_the_scan(project):
-    def run(n: int) -> float:
-        command = " && ".join(["sort data/x.csv > data/o.csv"] * n)
-        best = min(_timed_event(command, project)[1] for _ in range(3))
-        return best
-
-    small, large = run(1500), run(3000)
+    small_cmd = " && ".join(["sort data/x.csv > data/o.csv"] * 1500)
+    large_cmd = " && ".join(["sort data/x.csv > data/o.csv"] * 3000)
+    pairs = [
+        (_timed_event(small_cmd, project)[1], _timed_event(large_cmd, project)[1])
+        for _ in range(3)
+    ]
+    small = min(s for s, _ in pairs)
+    large = min(lg for _, lg in pairs)
     # Quadratic growth would be ~4x; allow noise well short of that.
-    assert large < max(small * 3.2, 0.05)
+    assert large < max(small * 3.2, 0.05), (small, large)
 
 
 # ---------- lifecycle: no reopen, no work, parked until an owned Stop ----------

@@ -624,10 +624,15 @@ def test_heredoc_body_cd_p_does_not_downgrade_script_sha256_origin(repo: Path) -
 def test_heredoc_execution_proof_scales_linearly(repo: Path) -> None:
     import gc
 
+    def _clear_ev_caches() -> None:
+        for obj in vars(ev).values():
+            clear = getattr(obj, "cache_clear", None)
+            if callable(clear):
+                clear()
+
     def _measure_blank_lines(n: int) -> float:
         cmd = "true && python3 a.py <<EOF\n" + "\n" * n + "EOF\necho end"
-        ev._shell_text_for_execution_proof.cache_clear()
-        ev._trim_trailing_blank_lines.cache_clear()
+        _clear_ev_caches()
         gc.collect()
         t0 = time.process_time()
         assert _proven_scripts(cmd, repo, bash_exit=0) == []
@@ -635,27 +640,27 @@ def test_heredoc_execution_proof_scales_linearly(repo: Path) -> None:
 
     def _measure_many_openers(n: int) -> float:
         cmd = "cat" + " <<A" * n + "\n" + "A\n" * n + "python3 a.py"
-        ev._shell_text_for_execution_proof.cache_clear()
+        _clear_ev_caches()
         gc.collect()
         t0 = time.process_time()
         assert [d[0] for d in _proven_scripts(cmd, repo, bash_exit=0)] == [repo / "a.py"]
         return time.process_time() - t0
 
-    # Measure CPU time with interleaved best-of-3 so host preemption under
+    # Measure cold-cache CPU time with interleaved best-of-3 so host preemption under
     # pytest-xdist cannot skew one side (4x / 10x linear vs 16x / 100x quadratic).
     _measure_blank_lines(50)
     blank_pairs = [(_measure_blank_lines(4000), _measure_blank_lines(16000)) for _ in range(3)]
     t_small_blank = min(s for s, _ in blank_pairs)
     t_large_blank = min(lg for _, lg in blank_pairs)
     assert t_large_blank < 5.0, (t_small_blank, t_large_blank)
-    assert t_large_blank < max(t_small_blank * 10, 0.75), (t_small_blank, t_large_blank)
+    assert t_large_blank < max(t_small_blank * 10, 0.25), (t_small_blank, t_large_blank)
 
     _measure_many_openers(50)
     open_pairs = [(_measure_many_openers(300), _measure_many_openers(3000)) for _ in range(3)]
     t_small_open = min(s for s, _ in open_pairs)
     t_large_open = min(lg for _, lg in open_pairs)
     assert t_large_open < 5.0, (t_small_open, t_large_open)
-    assert t_large_open < max(t_small_open * 20, 0.75), (t_small_open, t_large_open)
+    assert t_large_open < max(t_small_open * 20, 0.25), (t_small_open, t_large_open)
 
 
 def test_script_sha256_origin_hook_post_when_heredoc_rewrites_script(repo: Path) -> None:
