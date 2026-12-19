@@ -788,13 +788,16 @@ def _assert_scans_linearly(build, n: int, cwd: Path):
     in CPU time (see SCALING_RATIO_LIMIT). Returns the event for ``build(n)``."""
     event, _ = _timed_event(build(n), cwd)
     small_command, large_command = build(n // 4), build(n)
-    # Keep both sizes on the same side of UNPROVEN_DETECTION_LIMIT_CHARS so the
-    # smaller input never takes a slower analysis path than the larger input.
-    limit = lineage_event.UNPROVEN_DETECTION_LIMIT_CHARS
-    assert (len(small_command) > limit) == (len(large_command) > limit), (
-        f"scaling pair crossed UNPROVEN_DETECTION_LIMIT_CHARS ({limit}): "
-        f"small={len(small_command)}, large={len(large_command)}"
-    )
+    # Keep both sizes on the same side of every command-length cap so the
+    # smaller input never takes a different/slower scanner path than the larger one.
+    for cap_name, cap in (
+        ("DATA_RULES_SIZE_CAP", lineage_event.DATA_RULES_SIZE_CAP),
+        ("UNPROVEN_DETECTION_LIMIT_CHARS", lineage_event.UNPROVEN_DETECTION_LIMIT_CHARS),
+    ):
+        assert (len(small_command) > cap) == (len(large_command) > cap), (
+            f"scaling pair crossed {cap_name} ({cap}): "
+            f"small={len(small_command)}, large={len(large_command)}"
+        )
     smalls, larges = [], []
     for _ in range(3):  # interleaved, so a load spike cannot hit one side only
         smalls.append(_timed_event(small_command, cwd)[1])
@@ -809,14 +812,14 @@ def _assert_scans_linearly(build, n: int, cwd: Path):
     ("build", "n"),
     [
         (lambda n: "head " + "x" * n + ".csv", 400_000),
-        (lambda n: "echo " + " ".join(['"a"'] * n) + " data/x.csv", 15_000),
-        (lambda n: " && ".join(["sort data/x.csv > data/o.csv"] * n), 2000),
-        (lambda n: " && ".join(["cd data"] * n) + " && head x.csv", 3000),
+        (lambda n: "echo " + " ".join(['"a"'] * n) + " data/x.csv", 70_000),
+        (lambda n: " && ".join(["sort data/x.csv > data/o.csv"] * n), 9000),
+        (lambda n: " && ".join(["cd data"] * n) + " && head x.csv", 26_000),
         (lambda n: "cp " + " ".join(f"data/f{i}.csv" for i in range(n)) + " data/", 20_000),
-        (lambda n: "R -f a.R --args " + " ".join(['"$x"'] * n) + " data/x.csv", 5000),
-        (lambda n: "\n".join(["R -q -e 'read.csv(\"data/x.csv\")'"] * n), 800),
+        (lambda n: "R -f a.R --args " + " ".join(['"$x"'] * n) + " data/x.csv", 3000),
+        (lambda n: "\n".join(["R -q -e 'read.csv(\"data/x.csv\")'"] * n), 480),
         (lambda n: "python3 - <<'PY'\n" + "print('data/x.csv')\n" * n + "PY", 20_000),
-        (lambda n: "for f in a; do " + "Rscript s.R; " * n + "done", 5000),
+        (lambda n: "for f in a; do " + "Rscript s.R; " * n + "done", 1200),
         (lambda n: "a/" * n + "data/x.csv", 140_000),
         (lambda n: ";" * n + " head data/x.csv", 280_000),
     ],
@@ -829,8 +832,8 @@ def test_long_commands_scan_in_linear_time(project, build, n):
 def test_doubling_a_command_roughly_doubles_the_scan(project):
     small_cmd = " && ".join(["sort data/x.csv > data/o.csv"] * 1000)
     large_cmd = " && ".join(["sort data/x.csv > data/o.csv"] * 2000)
-    limit = lineage_event.UNPROVEN_DETECTION_LIMIT_CHARS
-    assert (len(small_cmd) > limit) == (len(large_cmd) > limit)
+    for cap in (lineage_event.DATA_RULES_SIZE_CAP, lineage_event.UNPROVEN_DETECTION_LIMIT_CHARS):
+        assert (len(small_cmd) > cap) == (len(large_cmd) > cap)
     pairs = [
         (_timed_event(small_cmd, project)[1], _timed_event(large_cmd, project)[1])
         for _ in range(3)
@@ -1605,7 +1608,7 @@ def test_a_shell_script_after_many_options_is_labelled(project):
 def test_many_distinct_segments_stay_bounded(project):
     event = _assert_scans_linearly(
         lambda n: "for f in a; do " + " ".join(f"python3 s{i}.py;" for i in range(n)) + " done",
-        3000, project)
+        960, project)
     assert event is not None
 
 

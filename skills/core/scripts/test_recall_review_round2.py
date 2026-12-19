@@ -310,10 +310,12 @@ def test_oversized_choice_file_is_read_no_further(
         f"expected bounded reads <= {ar.ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1} bytes, got {bytes_read_calls}"
     )
 
-    # Verify the shell hook's independent choice-file read bound via child CPU
-    # scaling across a 65,536x file-size jump (8 KiB vs 512 MiB sparse): bounded
-    # `read -n 4097` stays ~1x while an unbounded shell scan (`tr`/`grep`) scales
-    # with file size and blows past the child CPU bound.
+    # Verify the shell hook's independent choice-file read bound on BOTH:
+    # (1) a 512 MiB sparse file (catches unbounded shell pipelines like `tr`/`grep`),
+    # (2) a 64 MiB non-NUL ASCII file with a no-op python3 stub isolating the shell
+    #     fast-path (catches dropping `-n 4097` from `read -r -d ''`, which would
+    #     otherwise stop at the first NUL byte of a sparse hole).
+    import os
     import resource
 
     def _measure_shell_hook(size_bytes: int) -> tuple[float, float]:
@@ -341,4 +343,45 @@ def test_oversized_choice_file_is_read_no_further(
     assert big_wall < 15.0, (small_cpu, big_cpu, big_wall)
     assert big_cpu < max(small_cpu * 8.0, 1.0), (
         f"shell hook CPU grew with sparse choice-file size: 8KiB={small_cpu:.3f}s, 512MiB={big_cpu:.3f}s"
+    )
+
+    stub_bin = repo.parent / "_stub_py_bin"
+    stub_bin.mkdir(exist_ok=True)
+    py_stub = stub_bin / "python3"
+    py_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py_stub.chmod(0o755)
+    shell_env = dict(os.environ, PATH=f"{stub_bin}:{os.environ.get('PATH', '')}")
+    payload_str = json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "s-nonnul",
+        "cwd": str(repo), "prompt": PROMPT,
+    })
+
+    def _measure_shell_non_nul(size_bytes: int) -> tuple[float, float]:
+        choice_path.write_bytes(b" " * size_bytes + b'{"active_recall": true}\n')
+        r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        c0 = r0.ru_utime + r0.ru_stime
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            ["bash", str(RECALL_HOOK)], input=payload_str, text=True,
+            capture_output=True, cwd=repo, env=shell_env, timeout=15, check=False,
+        )
+        wall = time.monotonic() - t0
+        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        child_cpu = (r1.ru_utime + r1.ru_stime) - c0
+        assert proc.returncode == 0 and "L-1" not in proc.stdout
+        return child_cpu, wall
+
+    try:
+        nn_pairs = [
+            (_measure_shell_non_nul(8 * 1024), _measure_shell_non_nul(64 * 1024 * 1024))
+            for _ in range(2)
+        ]
+    finally:
+        choice_path.write_bytes(b'{"active_recall": false}\n')
+    nn_small = min(s[0] for s, _ in nn_pairs)
+    nn_big = min(lg[0] for _, lg in nn_pairs)
+    nn_wall = min(lg[1] for _, lg in nn_pairs)
+    assert nn_wall < 15.0, (nn_small, nn_big, nn_wall)
+    assert nn_big < max(nn_small * 10.0, 0.15), (
+        f"shell hook CPU grew with non-NUL choice-file size: 8KiB={nn_small:.4f}s, 64MiB={nn_big:.4f}s"
     )

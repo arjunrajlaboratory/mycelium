@@ -2177,9 +2177,10 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
 
     # [R4 P2-4] Sparse JSON `where` short-circuits on definitive mismatch and hoists
     # predicate-dict traversal outside the row loop: verify exact O(rows) row lookups
-    # AND O(1) predicate traversals, plus end-to-end check_numbers() on 25k x 2k.
+    # AND exact O(|where|) predicate item yields (not rows * |where|), plus end-to-end
+    # check_numbers() on 25k x 2k.
     lookup_count = 0
-    where_traversals = 0
+    where_item_yields = 0
 
     class _CountingRow(dict):
         def __contains__(self, key: object) -> bool:
@@ -2197,26 +2198,31 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
             lookup_count += 1
             return super().get(key, default)
 
-    class _CountingWhere(dict):
-        def items(self):
-            nonlocal where_traversals
-            where_traversals += 1
-            return super().items()
-
-        def keys(self):
-            nonlocal where_traversals
-            where_traversals += 1
-            return super().keys()
-
-        def values(self):
-            nonlocal where_traversals
-            where_traversals += 1
-            return super().values()
+    class _CountingView:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
 
         def __iter__(self):
-            nonlocal where_traversals
-            where_traversals += 1
-            return super().__iter__()
+            nonlocal where_item_yields
+            for item in self._inner:
+                where_item_yields += 1
+                yield item
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+    class _CountingWhere(dict):
+        def items(self):
+            return _CountingView(super().items())
+
+        def keys(self):
+            return _CountingView(super().keys())
+
+        def values(self):
+            return _CountingView(super().values())
+
+        def __iter__(self):
+            return iter(_CountingView(super().__iter__()))
 
     sparse_rows = [_CountingRow() for _ in range(500)]
     sparse_loc = {"where": _CountingWhere({f"k{i}": i for i in range(200)}), "column": "v"}
@@ -2232,8 +2238,9 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
     assert lookup_count == len(sparse_rows), (
         f"expected 1 predicate lookup per empty row ({len(sparse_rows)}), got {lookup_count}"
     )
-    assert 1 <= where_traversals <= 2, (
-        f"expected O(1) predicate traversal hoisted outside row loop, got {where_traversals}"
+    assert where_item_yields == len(sparse_loc["where"]), (
+        f"expected predicate view to be traversed once ({len(sparse_loc['where'])} yields), "
+        f"got {where_item_yields}"
     )
 
     sparse_json = tables / "sparse_where.json"
