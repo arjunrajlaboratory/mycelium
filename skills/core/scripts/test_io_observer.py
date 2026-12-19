@@ -602,3 +602,99 @@ def test_a_scope_change_is_not_a_deletion(tmp_path: Path) -> None:
         return
     assert not any(e["path"] == "data/processed/x.csv" for e in changes["deleted"])
     assert "data/processed/x.csv" in changes.get("coverage_changed", [])
+
+
+def test_note_evidence_is_call_scoped_sidecar_and_rejects_all_overlaps(tmp_path: Path) -> None:
+    import session_file_changes as changes
+
+    root = tmp_path / "repo"
+    state = root / ".mycelium"
+    notes = root / ".living"
+    state.mkdir(parents=True)
+    notes.mkdir(parents=True)
+    key = ("codex", "session", "run-empty")
+
+    # Empty initial .living/ ({}): creating the first reflection file earns credit.
+    io.pre(
+        state, host=key[0], session=key[1], call_id=key[2], tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    # Must NOT bloat calls.ndjson with inline note_hashes.
+    journal_text = io.journal_path(state).read_text(encoding="utf-8")
+    assert "note_hashes" not in journal_text
+    assert io.note_hashes_path(state, *key).is_file()
+
+    assert not changes.notes_during_bash(root, *key)
+    (notes / "INDEX.md").write_text("machine generated", encoding="utf-8")
+    assert not changes.notes_during_bash(root, *key)
+    (notes / "learnings.md").write_text("first learning\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, *key)
+
+    # Works even if io_observer.post() ran BEFORE post-action (parallel PostToolUse),
+    # as long as no later call started after post_seq.
+    io.post(state, host=key[0], session=key[1], call_id=key[2], tool="Bash", repo_root=root, bash_cmd="true")
+    assert changes.notes_during_bash(root, *key)
+
+    # Once a later call starts after own closed, fail closed (later call could have written the note).
+    io.pre(
+        state, host=key[0], session=key[1], call_id="run-next", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    assert not changes.notes_during_bash(root, *key)
+
+    # Touch-only (unchanged bytes) does not earn credit; new finding file does.
+    (notes / "learnings.md").touch()
+    assert not changes.notes_during_bash(root, "codex", "session", "run-next")
+    (notes / "findings").mkdir()
+    (notes / "findings" / "study.md").write_text("a finding\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, "codex", "session", "run-next")
+    assert not changes.notes_during_bash(root, "codex", "other", "run-next")
+    assert not changes.notes_during_bash(root, "codex", "session", "other")
+
+    # Concurrent call in the SAME session MUST fail closed (no cross-credit).
+    io.pre(
+        state, host="codex", session="session", call_id="concurrent-same-session", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    assert not changes.notes_during_bash(root, "codex", "session", "run-next")
+    assert not changes.notes_during_bash(root, "codex", "session", "concurrent-same-session")
+
+
+def test_note_evidence_rejects_foreign_overlap_symlink_and_size_caps(tmp_path: Path) -> None:
+    import session_file_changes as changes
+
+    root = tmp_path / "repo"
+    state = root / ".mycelium"
+    notes = root / ".living"
+    state.mkdir(parents=True)
+    notes.mkdir(parents=True)
+    (notes / "decisions.md").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    assert changes.bash_note_hashes(root) is None
+    (notes / "decisions.md").unlink()
+    (notes / "decisions.md").symlink_to(__file__)
+    assert changes.bash_note_hashes(root) is None
+    (notes / "decisions.md").unlink()
+
+    (notes / "learnings.md").write_text("v1\n", encoding="utf-8")
+    key = ("claude", "s1", "c1")
+    io.pre(
+        state, host=key[0], session=key[1], call_id=key[2], tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    (notes / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, *key)
+
+    # Tampered / symlinked sidecar fails closed.
+    sidecar = io.note_hashes_path(state, *key)
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text(sidecar.read_text(encoding="utf-8"), encoding="utf-8")
+    sidecar.unlink()
+    sidecar.symlink_to(decoy)
+    assert not changes.notes_during_bash(root, *key)
+    sidecar.unlink()
+    sidecar.write_text(decoy.read_text(encoding="utf-8"), encoding="utf-8")
+    assert changes.notes_during_bash(root, *key)
+
+    # Foreign-session overlap fails closed.
+    io.pre(state, host="claude", session="other", call_id="c-other", tool="Bash")
+    assert not changes.notes_during_bash(root, *key)

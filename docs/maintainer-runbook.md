@@ -948,6 +948,14 @@ probes ran and what they showed. Each recipe below was checked live on
 - **Replacing Python with bash in a hook.** Keep a frozen copy of the old code as
   a test oracle and fuzz both across bash 3.2 and current bash (regression
   pattern 43 lists the traps).
+- **Stop asks twice after recording notes in a wrapper.** Reproduce with a real
+  Bash Pre, a wrapper that performs work and updates `.living/`, and both Post
+  hooks (in either order). Pre records bounded reflection hashes in a disposable
+  per-call sidecar under `.mycelium/io/pre/` (never inline in `calls.ndjson`),
+  and `notes-during-bash` rejects all overlapping calls (including same-session
+  overlaps). Note that Pre/Post snapshots prove only that a note changed during
+  the call, not intra-command order; run the bundled note writer in its own
+  step when strict ordering is required.
 - **Silent lineage gaps.** Replay real tool calls from a transcript
   (`~/.claude/projects/<proj>/**/*.jsonl`, or `zstd -dc` Codex rollouts) against
   the historical commit's hooks in a throwaway clone; `tools/lineage_replay.py`

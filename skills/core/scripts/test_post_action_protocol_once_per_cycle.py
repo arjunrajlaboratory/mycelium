@@ -247,3 +247,75 @@ def test_other_session_starts_keep_the_shown_mark(tmp_path, host, source):
     assert (run / "post-action-protocol-shown.tmp").is_file()
     assert _cycle_state(run) == cycle
     assert PROTOCOL not in _run(host, repo, sid, 2)
+
+
+@pytest.mark.parametrize("host", ["codex", "claude"])
+@pytest.mark.parametrize("later", [False, True])
+@pytest.mark.parametrize("data_tracker_first", [False, True])
+def test_shell_writing_notes_does_not_move_baseline_past_them(
+    tmp_path, host, later, data_tracker_first
+):
+    repo = _repo(tmp_path)
+    sid = "notes-in-command"
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('changed')\n")
+    _run(host, repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    (repo / "notes.sh").write_text("echo 'new evidence' >> .living/learnings.md\n")
+    command = "bash review.sh && bash notes.sh"
+    payload = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-2",
+        "tool_input": {"command": command},
+    }
+    _hook(host, "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    # Simulate the wrapper executing: run review.sh && notes.sh
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "new evidence\n"
+    )
+    post_payload = {**payload, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    if data_tracker_first:
+        _hook(host, "mycelium-data-tracker.sh", repo, post_payload)
+        _hook(host, "mycelium-post-action.sh", repo, post_payload)
+    else:
+        _hook(host, "mycelium-post-action.sh", repo, post_payload)
+        _hook(host, "mycelium-data-tracker.sh", repo, post_payload)
+    if later:
+        _run(host, repo, sid, 3)
+    verdict = _stop(host, repo, sid)
+    assert (verdict.get("decision") == "block") == later, verdict
+
+
+@pytest.mark.parametrize("host", ["codex", "claude"])
+def test_same_session_overlap_does_not_earn_bundled_note_credit(tmp_path, host):
+    repo = _repo(tmp_path)
+    sid = "overlap-notes"
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('changed')\n")
+    _run(host, repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    command = "bash review.sh"
+    p_call = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-main",
+        "tool_input": {"command": command},
+    }
+    p_other = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-concurrent",
+        "tool_input": {"command": "echo concurrent"},
+    }
+    _hook(host, "mycelium-io-observer.sh", repo, {**p_call, "hook_event_name": "PreToolUse"})
+    _hook(host, "mycelium-io-observer.sh", repo, {**p_other, "hook_event_name": "PreToolUse"})
+    # Concurrent call writes a note while call-main is open: call-main must NOT skip cycle refresh.
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "from concurrent call\n"
+    )
+    post_main = {**p_call, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    _hook(host, "mycelium-post-action.sh", repo, post_main)
+    _hook(host, "mycelium-data-tracker.sh", repo, post_main)
+    verdict = _stop(host, repo, sid)
+    assert verdict.get("decision") == "block", verdict

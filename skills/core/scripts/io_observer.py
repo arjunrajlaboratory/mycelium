@@ -365,6 +365,111 @@ def snapshot_path(state_dir: Path, host: str, session: str, call_id: str) -> Pat
     )
 
 
+NOTE_HASHES_MAX_BYTES = 64 * 1024
+
+
+def note_hashes_path(state_dir: Path, host: str, session: str, call_id: str) -> Path:
+    """Disposable per-call Pre reflection-hash sidecar (never stored in calls.ndjson)."""
+    return (
+        state_dir
+        / "io"
+        / "pre"
+        / _safe_component(host)
+        / _safe_component(session)
+        / f"{_safe_component(call_id)}.notes.json"
+    )
+
+
+def write_note_hashes(path: Path, payload: dict[str, Any], *, io_root: Path) -> None:
+    """Write a per-call note-hash sidecar atomically, refusing symlinks."""
+    _check_dir(io_root, path.parent)
+    if os.path.lexists(path):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise OSError(f"refusing unsafe note sidecar: {path}")
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw) > NOTE_HASHES_MAX_BYTES:
+        raise OSError("note sidecar exceeds size cap")
+    fd, temp = tempfile.mkstemp(prefix=".notes.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def read_note_hashes(path: Path, *, io_root: Path) -> dict[str, Any] | None:
+    """Read a per-call note-hash sidecar with O_NOFOLLOW and a strict size bound."""
+    if not _io_dir_chain_safe(io_root, path.parent):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > NOTE_HASHES_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > NOTE_HASHES_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _prune_stale_note_hashes(
+    state_dir: Path,
+    *,
+    io_root: Path,
+    keep_safe_names: set[str],
+    max_entries: int = 256,
+) -> None:
+    """Best-effort bounded GC of compacted `.notes.json` sidecars under `io/pre/`."""
+    pre_root = io_root / "pre"
+    if not _io_dir_chain_safe(io_root, pre_root):
+        return
+    scanned = 0
+    try:
+        for host_entry in os.scandir(pre_root):
+            if not host_entry.is_dir(follow_symlinks=False):
+                continue
+            for sess_entry in os.scandir(host_entry.path):
+                if not sess_entry.is_dir(follow_symlinks=False):
+                    continue
+                for item in os.scandir(sess_entry.path):
+                    if not item.name.endswith(".notes.json"):
+                        continue
+                    scanned += 1
+                    if scanned > max_entries:
+                        return
+                    if item.name in keep_safe_names:
+                        continue
+                    if item.is_file(follow_symlinks=False):
+                        with contextlib.suppress(OSError):
+                            os.unlink(item.path)
+    except OSError:
+        pass
+
+
 def write_snapshot(
     path: Path, snapshot: Snapshot, meta: dict[str, Any], *, io_root: Path
 ) -> None:
@@ -1481,6 +1586,9 @@ def journal_event(
     pub_deadline = time.monotonic() + min(LOCK_WAIT_SECONDS, LIVENESS_BUDGET_SECONDS)
     _publish_expired(state_dir, jid, expired, deadline=pub_deadline)
     _retry_pending_owner_dead(state_dir, deadline=pub_deadline)
+    if compacting:
+        keep_safe = {f"{_safe_component(c)}.notes.json" for c in keep}
+        _prune_stale_note_hashes(state_dir, io_root=state_dir / "io", keep_safe_names=keep_safe)
     return seq, intervals, expired
 
 
@@ -3751,11 +3859,13 @@ def pre(
     )
     seq: int | None = None
     journal_error: str | None = None
+    journal_meta: dict[str, Any] = {}
     try:
         seq, _, _ = journal_event(
             state_dir, "pre", call_id, host=host, session=session, agent=agent,
             tool=tool, background=background, detached=detached,
             command_checked=command_checked,
+            meta=journal_meta,
             owner_pid=resolved_pid, owner_start=resolved_start,
             owner_domain=resolved_domain,
             turn_id=turn_id, current_owner=current_owner,
@@ -3766,6 +3876,39 @@ def pre(
         if journal_error is not None:
             raise LockTimeout(journal_error)
         return
+    # Record a bounded pre-call reflection fingerprint in a disposable per-call
+    # sidecar (never inline in calls.ndjson) so PostToolUse can detect notes
+    # written during this foreground Bash call without moving Stop's baseline
+    # past them. Taken after journal_event so concurrent Pre calls overlap it.
+    if (
+        tool == "Bash"
+        and not background
+        and agent is None
+        and seq is not None
+        and isinstance(journal_meta.get("journal_id"), str)
+    ):
+        with contextlib.suppress(Exception):
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            from session_file_changes import bash_note_hashes
+
+            notes = bash_note_hashes(repo_root)
+            if notes is not None:
+                write_note_hashes(
+                    note_hashes_path(state_dir, host, session, call_id),
+                    {
+                        "version": 1,
+                        "host": host,
+                        "session": session,
+                        "call": call_id,
+                        "jid": journal_meta["journal_id"],
+                        "pre_seq": seq,
+                        "repo_root": str(repo_root),
+                        "note_hashes": notes,
+                    },
+                    io_root=io_root,
+                )
     taken_ns = time.time_ns()
     snap = walk(repo_root, seconds=walk_seconds)
     write_snapshot(

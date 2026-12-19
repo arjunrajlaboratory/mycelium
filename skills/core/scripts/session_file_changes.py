@@ -1994,6 +1994,138 @@ def _reflection_entries(recorded: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def bash_note_hashes(repo_root: Path) -> dict[str, str] | None:
+    """Small, bounded subset of Stop's root notes for pre/post call comparison.
+
+    Returns ``{}`` when ``.living/`` exists with no reflection files yet, or
+    ``None`` when ``.living/`` is absent, symlinked, or exceeds safety caps.
+    The full Stop baseline remains authoritative; two snapshots establish only
+    that a reflection file changed during the call, not intra-command order.
+    """
+    root = repo_root / ".living"
+    if root.is_symlink() or not root.is_dir():
+        return None
+    paths = [root / name for name in LIVING_FILES]
+    findings = root / "findings"
+    out: dict[str, str] = {}
+    try:
+        if findings.is_symlink():
+            return None
+        if findings.is_dir():
+            with os.scandir(findings) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 64:
+                        return None
+                    if entry.is_symlink():
+                        return None
+                    if entry.is_file(follow_symlinks=False):
+                        paths.append(Path(entry.path))
+        budget = 2 * 1024 * 1024
+        for key, path in _reflection_paths(repo_root, paths):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+                return None
+            budget -= st.st_size
+            if budget < 0:
+                return None
+            fp = _content_fingerprint(path, scanned={
+                "mode": st.st_mode, "size": st.st_size, "ino": st.st_ino,
+            })
+            if not fp or fp["kind"] != "file":
+                return None
+            out[key] = fp["sha256"]
+    except OSError:
+        return None
+    return out
+
+
+def notes_during_bash(repo_root: Path, host: str, session: str, call: str) -> bool:
+    """True when this matched, non-overlapping foreground Bash call changed notes.
+
+    Rejects ALL overlapping calls (same-session, foreign-session, and subagent),
+    missing/tampered sidecars, and post-close races where a later call already
+    started before PostToolUse ran. Two snapshots cannot prove ordering inside a
+    wrapper command; prefer running the bundled note writer in its own step.
+    """
+    import io_observer as io
+    import mycelium_guards
+
+    state = repo_root / ".mycelium"
+    journal = io.journal_path(state)
+    io_root = state / "io"
+    if not (host and session and call) or state.is_symlink() or journal.parent.is_symlink():
+        return False
+    try:
+        if not io.journal_intact(journal):
+            return False
+        records, torn = io._read_journal_strict(journal)
+        key = io.interval_key(host, session, call)
+        intervals = io._intervals(records)
+        own = intervals.get(key)
+        if (
+            torn
+            or not own
+            or own.expired
+            or own.background
+            or own.tool != "Bash"
+            or own.pre_seq <= 0
+            or own.agent is not None
+            or own.detached
+            or not own.command_checked
+            or not 0 <= time.time_ns() - own.pre_wall_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
+        ):
+            return False
+        # Reject ALL overlapping writers — including concurrent calls in the SAME session.
+        if io.overlapping(intervals, key):
+            return False
+        # If io_observer.post() already closed this interval (e.g. parallel PostToolUse),
+        # refuse credit once any later call has started after own.post_seq.
+        if own.post_seq is not None and any(
+            iv.pre_seq > own.post_seq for iv in intervals.values()
+        ):
+            return False
+        starts = [
+            r for r in records
+            if r.get("ev") == "pre"
+            and (r.get("host"), r.get("session"), r.get("call")) == (host, session, call)
+        ]
+        if len(starts) != 1:
+            return False
+        jid = starts[0].get("jid")
+        pre_seq = starts[0].get("seq")
+        if not isinstance(jid, str) or not jid or type(pre_seq) is not int or pre_seq != own.pre_seq:
+            return False
+        sidecar = io.read_note_hashes(io.note_hashes_path(state, host, session, call), io_root=io_root)
+        if (
+            not isinstance(sidecar, dict)
+            or sidecar.get("version") != 1
+            or sidecar.get("host") != host
+            or sidecar.get("session") != session
+            or sidecar.get("call") != call
+            or sidecar.get("jid") != jid
+            or sidecar.get("pre_seq") != pre_seq
+            or not isinstance(sidecar.get("repo_root"), str)
+            or mycelium_guards.same_file(repo_root, sidecar["repo_root"]) is not True
+        ):
+            return False
+        before = sidecar.get("note_hashes")
+        if not isinstance(before, dict) or not all(
+            isinstance(k, str)
+            and isinstance(v, str)
+            and len(v) == 64
+            and set(v) <= set("0123456789abcdef")
+            for k, v in before.items()
+        ):
+            return False
+        after = bash_note_hashes(repo_root)
+        return bool(after and any(before.get(k) != v for k, v in after.items()))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def living_touched_since(repo_root: Path, since_ts: int) -> bool:
     """True when a root reflection file was modified after ``since_ts`` seconds.
 
@@ -3287,6 +3419,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="exit 3 when the baseline cannot be read, instead of guessing from mtimes",
     )
 
+    call_parser = subparsers.add_parser("notes-during-bash")
+    call_parser.add_argument("--repo-root", type=Path, required=True)
+    call_parser.add_argument("--identity", nargs=3, required=True)
+
     living_parser = subparsers.add_parser("living-changed")
     living_parser.add_argument("--repo-root", type=Path, required=True)
     living_parser.add_argument("--baseline", type=Path, required=True)
@@ -3325,6 +3461,9 @@ def main() -> int:
 
     if args.command == "living-touched-since":
         return 0 if living_touched_since(repo_root, args.since) else 1
+
+    if args.command == "notes-during-bash":
+        return 0 if notes_during_bash(repo_root, *args.identity) else 1
 
     if args.command == "living-changed":
         changed = living_changed(repo_root, load_snapshot(args.baseline))

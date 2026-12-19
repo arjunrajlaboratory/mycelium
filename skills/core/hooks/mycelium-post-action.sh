@@ -22,7 +22,7 @@ source "$HERE/mycelium-hook-lib.sh"
 INPUT=$(cat)
 
 mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_id' 'exit:' \
-  'opt:hook_event_name' 'get:tool_input.run_in_background' 'opt:error' \
+  'opt:hook_event_name' 'opt:tool_use_id' 'get:tool_input.run_in_background' 'opt:error' \
   'get:tool_response.backgroundTaskId'
 if mycelium_python_stalled; then exit 0; fi
 
@@ -160,7 +160,16 @@ SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/sess
 # The cycle's first analysis run shows the protocol, also when an edit
 # opened the cycle before it (the usual edit-then-run flow). Later runs in
 # the same cycle do not; a new cycle (after a .living/ update) clears the mark.
-mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+# As with an edit containing its own reflection, don't snapshot past notes
+# written inside the matched non-overlapping foreground Bash call itself.
+CALL_ID=$(mycelium_json_get_optional_string 'tool_use_id' INPUT) || CALL_ID=""
+if [[ -n "$HOST_SESSION_ID" && -n "$CALL_ID" && -f "$SESSION_CHANGES_HELPER" ]] \
+  && python3 "$SESSION_CHANGES_HELPER" notes-during-bash --repo-root "$REPO_ROOT" \
+    --identity "$(mycelium_hook_host)" "$HOST_SESSION_ID" "$CALL_ID" >/dev/null 2>&1; then
+  mycelium_note_recovered_work || true
+else
+  mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+fi
 # The mark is written only after the protocol was emitted (below), still
 # under the session lock, so a lost first emission is retried next run.
 SHOULD_REMIND=false
