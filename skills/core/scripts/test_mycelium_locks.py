@@ -154,16 +154,20 @@ def test_durable_lock_timeout_reports_wait_holder_pid_and_age(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize(
-    "payload",
-    [
-        b"424242\n",
-        b"424242 0\n",
-        f"424242 {int(time.time()) + 3600}\n".encode(),
-    ],
+    "case",
+    ["pid-only", "zero-timestamp", "future-timestamp"],
 )
 def test_durable_lock_timeout_pid_without_sane_timestamp_omits_age(
-    tmp_path: Path, payload: bytes
+    tmp_path: Path, case: str
 ) -> None:
+    if case == "pid-only":
+        payload = b"424242\n"
+    elif case == "zero-timestamp":
+        payload = b"424242 0\n"
+    elif case == "future-timestamp":
+        payload = f"424242 {int(time.time()) + 3600}\n".encode()
+    else:
+        raise AssertionError(f"unexpected case: {case!r}")
     lock_path = tmp_path / ".mycelium" / "locks" / "pidonly.lock"
     holder_fd = _hold_exclusive_lock(lock_path, payload)
     try:
