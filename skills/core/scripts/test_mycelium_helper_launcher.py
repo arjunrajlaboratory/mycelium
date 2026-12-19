@@ -121,6 +121,7 @@ def test_extractor_recognizes_verified_launcher_even_after_arbitrary_shell_pream
         'python3 .mycelium/helper.py "claim-ledger" check',
         "python3 .mycelium/helper.py 'record_living_entry.py' learning --help",
         "python3 .mycelium/helper.py --list",
+        "python3 .mycelium/helper.py --list>/dev/null",
         "python3 .mycelium/helper.py --help",
         # Complex real-world shell preambles that used to void $P/$S bindings:
         (
@@ -388,11 +389,27 @@ def test_helper_fallback_scan_stays_linear_on_repeated_quoted_args(tmp_path: Pat
     if times[400] > 0.002:
         assert times[1600] / times[400] < 8.0, times
 
+    # Export-check scan on repeated non-matching exporter lines also stays linear.
+    export_times: dict[int, float] = {}
+    for n in (150, 600):
+        cmd = "dvc repro\n" + "python3 export_declared_steps.py snakemake\n" * n
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.process_time()
+            assert ev._command_invokes_dvc_export(cmd, repo, 0) is False
+            best = min(best, time.process_time() - t0)
+        export_times[n] = best
+    assert export_times[600] < 0.5, export_times
+    if export_times[150] > 0.002:
+        assert export_times[600] / export_times[150] < 8.0, export_times
+
 
 def test_lineage_index_wrapper_proof_accepts_verified_launcher_and_rejects_tampered(
     tmp_path: Path,
 ) -> None:
-    """Shared contract: DVC wrappers exporting via verified `.mycelium/helper.py` remain joinable."""
+    """Shared contract: DVC wrappers exporting via verified `.mycelium/helper.py` remain joinable
+    through production `li.load()` (with string `self.root_real`), while unverified dispatchers fail closed."""
+    import hashlib
     import lineage_index as li
 
     repo = _make_repo(tmp_path)
@@ -405,6 +422,28 @@ def test_lineage_index_wrapper_proof_accepts_verified_launcher_and_rejects_tampe
     assert li._wrapper_runs_tool(
         wrapper_text, "run.sh", "dvc", "dvc.yaml", repo_root=repo
     ) is True
+    # Exercise production Index._event_wrapper_ran_tool() where self.root_real is a str.
+    (repo / "run.sh").write_text(wrapper_text, encoding="utf-8")
+    wrapper_sha = hashlib.sha256(wrapper_text.encode("utf-8")).hexdigest()
+    idx = li.load(repo, write=False)
+    assert idx._event_wrapper_ran_tool(
+        {
+            "script": "run.sh",
+            "script_sha256": wrapper_sha,
+            "script_sha256_origin": "pre-run-proven",
+            "call_isolation": "single-stage",
+            "step": {"argv": []},
+        },
+        "dvc",
+        "dvc.yaml",
+    ) is True
+    # Unverified local mycelium_helper.py path (not under a verified plugin root) fails closed.
+    fake_wrapper = wrapper_text.replace(
+        ".mycelium/helper.py", "./skills/core/scripts/mycelium_helper.py"
+    )
+    assert li._wrapper_runs_tool(
+        fake_wrapper, "run.sh", "dvc", "dvc.yaml", repo_root=repo
+    ) is False
     # Tampered launcher must fail closed.
     launcher = repo / ".mycelium" / "helper.py"
     launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES + b"# tampered\n")

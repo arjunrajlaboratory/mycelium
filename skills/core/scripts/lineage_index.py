@@ -807,9 +807,6 @@ _PLUGIN_ROOT_ARG_RX = re.compile(
 _EXPORT_SCRIPT_ARG_RX = re.compile(
     r"""^"?(?:\$\(\s*cat\s+"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?\s*\)|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)|[^\s"'`$();&|<>]+)/skills/core/scripts/export_declared_steps\.py"?$"""
 )
-_HELPER_DISPATCHER_ARG_RX = re.compile(
-    r"""^"?(?:\$\(\s*cat\s+"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?\s*\)|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)|[^\s"'`$();&|<>]+)/skills/core/scripts/mycelium_helper\.py"?$"""
-)
 _MAX_PAREN_DEPTH = 16
 _DVC_GLOBAL_LONG = {
     "--quiet": False, "--verbose": False, "--help": False, "--version": False,
@@ -1009,24 +1006,32 @@ def _is_export_declared_steps_cmd(
 
         if _mh.normalize_helper_name(words[2][0]) != "export_declared_steps":
             return False
-        if _HELPER_DISPATCHER_ARG_RX.match(words[1][2]):
-            rest = words[3:]
+        # Both `.mycelium/helper.py` and direct `mycelium_helper.py` must be
+        # literal paths that resolve and verify against a Mycelium plugin root
+        # on disk (never an unverified path regex or unresolved variable).
+        if words[1][1] != "literal" or repo_root is None or cwd is None:
+            return False
+        launcher_raw = words[1][0]
+        if not launcher_raw or "\0" in launcher_raw:
+            return False
+        root_path = Path(repo_root)
+        base_dir = root_path / cwd if cwd else root_path
+        candidate = Path(launcher_raw) if os.path.isabs(launcher_raw) else (base_dir / launcher_raw)
+        if candidate.name == "mycelium_helper.py":
+            try:
+                if not _ex._is_managed_utility_path(Path(os.path.realpath(candidate))):
+                    return False
+                if not candidate.is_file():
+                    return False
+            except (OSError, ValueError):
+                return False
         else:
-            # Repo-local `.mycelium/helper.py` launcher must resolve cleanly
-            # inside `repo_root` and pass exact SHA-256 + plugin-root verification.
-            if words[1][1] != "literal" or repo_root is None or cwd is None:
-                return False
-            launcher_raw = words[1][0]
-            if not launcher_raw or "\0" in launcher_raw:
-                return False
-            base_dir = repo_root / cwd if cwd else repo_root
-            candidate = Path(launcher_raw) if os.path.isabs(launcher_raw) else (base_dir / launcher_raw)
             ok, plugin_root = _mh.verify_helper_launcher(
                 candidate, helper_token=words[2][0]
             )
             if not ok or plugin_root is None or not _ex._is_mycelium_plugin_root(plugin_root):
                 return False
-            rest = words[3:]
+        rest = words[3:]
     idx = 0
     if len(rest) >= 2 and rest[0] == ("--root", "literal", "--root"):
         root_tok = rest[1]
@@ -2202,7 +2207,7 @@ class Index:
                 workflow_file,
                 step_name,
                 script_args,
-                repo_root=self.root_real,
+                repo_root=Path(self.root_real),
             )
             if text is not None
             else False

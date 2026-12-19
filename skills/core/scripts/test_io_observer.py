@@ -808,9 +808,11 @@ def test_note_sidecar_retirement_sweep_and_custom_state_dir(tmp_path: Path) -> N
     assert not orphan_sidecar.exists()
 
 
-def test_antigravity_pre_tool_use_sets_command_checked_for_note_recovery(
+def test_antigravity_pre_tool_use_withholds_note_recovery_and_skips_unused_sidecar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Antigravity excludes `.living/` edits from observed_edit_roots(), so Bash note
+    recovery stays withheld (command_checked=False) and Pre skips writing an unused sidecar."""
     import json
 
     import antigravity_hooks as ag
@@ -857,8 +859,12 @@ def test_antigravity_pre_tool_use_sets_command_checked_for_note_recovery(
     }
     observed = ag.pre_tool_use(payload, "antigravity-ide")
     assert observed == [(root, f"{cid}-turn-1", ag.observer_call_id(2))]
+    # No unused note sidecar created when command_checked is False.
+    assert not io.note_hashes_path(
+        root / ".mycelium", "antigravity-ide", f"{cid}-turn-1", ag.observer_call_id(2)
+    ).exists()
     (root / ".living" / "learnings.md").write_text("v2\n", encoding="utf-8")
-    assert changes.notes_during_bash(
+    assert not changes.notes_during_bash(
         root, "antigravity-ide", f"{cid}-turn-1", ag.observer_call_id(2)
     )
 
@@ -892,11 +898,49 @@ def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_n
     )
     records, _ = io._read_journal_strict(io.journal_path(state_bg))
     assert not any(r.get("call") == "c-bg" for r in records)
-    assert any(r.get("ev") == "floor" and isinstance(r.get("detached_wall_ns"), int) for r in records)
+    assert any(r.get("ev") == "floor" and isinstance(r.get("unconfirmed_bg_wall_ns"), int) for r in records)
     (root_bg / ".living" / "learnings.md").write_text("from detached job\n", encoding="utf-8")
     assert not changes.notes_during_bash(root_bg, "codex", "s1", "c-fg")
 
-    # 2. Eligible subproject notes on the session's path earn credit; sibling projects do not.
+    # 1b. Non-detached background call without a host task_id (`background=True, detached=False,
+    #     task=None`) is ALSO blocked, while an aged (>OPEN_INTERVAL_MAX_SECONDS) retained
+    #     detached record expires cleanly rather than disabling recovery forever.
+    root_age = tmp_path / "repo-bg-age"
+    state_age = root_age / ".mycelium"
+    (root_age / ".living").mkdir(parents=True)
+    state_age.mkdir(parents=True)
+    (root_age / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 4000)
+    io.pre(
+        state_age, host="claude", session="s1", call_id="c-bg-notask", tool="Bash",
+        snapshot=True, repo_root=root_age, background=True, detached=False, command_checked=True,
+    )
+    io.post(
+        state_age, host="claude", session="s1", call_id="c-bg-notask", tool="Bash",
+        repo_root=root_age, background=True, bash_cmd="python3 train.py",
+    )
+    io.pre(
+        state_age, host="claude", session="s1", call_id="c-fg-after-bg", tool="Bash",
+        snapshot=True, repo_root=root_age, command_checked=True,
+    )
+    (root_age / ".living" / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root_age, "claude", "s1", "c-fg-after-bg")
+
+    # Backdate the closed background record by 48h: retained record expires at OPEN_INTERVAL_MAX_SECONDS.
+    jpath = io.journal_path(state_age)
+    import json as _json
+    aged_lines = []
+    old_ns = time.time_ns() - (io.OPEN_INTERVAL_MAX_SECONDS + 3600) * 10**9
+    for line in jpath.read_text(encoding="utf-8").splitlines():
+        rec = _json.loads(line)
+        if rec.get("call") == "c-bg-notask":
+            rec["wall_ns"] = old_ns
+        aged_lines.append(_json.dumps(rec, sort_keys=True) + "\n")
+    jpath.write_text("".join(aged_lines), encoding="utf-8")
+    assert changes.notes_during_bash(root_age, "claude", "s1", "c-fg-after-bg")
+
+    # 2. Eligible subproject notes on the session's path earn credit ONLY when also tracked
+    #    by the active baseline Stop reads; sibling projects and root-only baselines do not.
     root_sub = tmp_path / "repo-sub"
     state_sub = root_sub / ".mycelium"
     (root_sub / ".living").mkdir(parents=True)
@@ -906,6 +950,10 @@ def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_n
     (root_sub / "proj_a" / ".living" / "learnings.md").write_text("a1\n", encoding="utf-8")
     (root_sub / "proj_b" / ".living" / "learnings.md").write_text("b1\n", encoding="utf-8")
     proj_a_dir = str(root_sub / "proj_a")
+    root_only_bl = state_sub / "root-baseline.json"
+    proj_a_bl = state_sub / "proj-a-baseline.json"
+    changes.write_living_snapshot(root_sub, root_only_bl, session_dirs=())
+    changes.write_living_snapshot(root_sub, proj_a_bl, session_dirs=(proj_a_dir,))
     io.pre(
         state_sub, host="claude", session="s1", call_id="c-sub", tool="Bash",
         snapshot=True, repo_root=root_sub, command_checked=True, session_dir=proj_a_dir,
@@ -913,10 +961,14 @@ def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_n
     # Updating sibling proj_b must NOT credit a proj_a session.
     (root_sub / "proj_b" / ".living" / "learnings.md").write_text("b2\n", encoding="utf-8")
     assert not changes.notes_during_bash(
-        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,)
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=proj_a_bl
     )
-    # Updating eligible proj_a DOES earn credit.
+    # Updating proj_a when Stop's baseline started at repo root (root-only) must NOT credit.
     (root_sub / "proj_a" / ".living" / "learnings.md").write_text("a2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=root_only_bl
+    )
+    # Updating eligible proj_a when Stop's baseline tracks proj_a DOES earn credit.
     assert changes.notes_during_bash(
-        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,)
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=proj_a_bl
     )

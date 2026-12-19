@@ -2095,6 +2095,8 @@ def notes_during_bash(
     *,
     state_dir: Path | None = None,
     session_dirs: Iterable[str] = (),
+    baseline_path: Path | None = None,
+    session_baseline_path: Path | None = None,
 ) -> bool:
     """True when this matched, non-overlapping foreground Bash call changed notes.
 
@@ -2153,15 +2155,24 @@ def notes_during_bash(
             for k, v in before.items()
         ):
             return False
-        # Only compare subproject notes roots that were BOTH snapshotted at Pre
-        # and eligible for this session's path (never sibling projects, and never
-        # pre-existing files from a nested root that Pre did not snapshot).
+        # Only compare subproject notes roots that were snapshotted at Pre,
+        # eligible for this session's path, AND recorded in the baseline Stop
+        # will actually read (when baseline paths are supplied).
         post_nested = (
             discover_nested_living_roots(repo_root, anchors=list(session_dirs))
             if session_dirs
             else []
         )
-        eligible_nested = sorted(set(post_nested) & set(raw_nested))
+        eligible_set = set(post_nested) & set(raw_nested)
+        if baseline_path is not None or session_baseline_path is not None:
+            active_bl = load_snapshot(baseline_path) if baseline_path is not None else None
+            if active_bl is None and session_baseline_path is not None:
+                active_bl = load_snapshot(session_baseline_path)
+            if active_bl is not None:
+                eligible_set &= set(_baseline_nested_roots(active_bl))
+            else:
+                eligible_set = set()
+        eligible_nested = sorted(eligible_set)
         # Capture post-call note hashes BEFORE scanning open markers and reading
         # the journal (matching io_observer.post() ordering), so a concurrent
         # call starting before or during hashing cannot slip past overlap checks.
@@ -2211,11 +2222,11 @@ def notes_during_bash(
             return False
         # Reject histories spanning journal compaction: a call that overlapped
         # `own` and ended before the compaction horizon may have been dropped.
-        # Also carry forward any compacted detached-writer timestamp so a
-        # detached child whose shell interval was compacted away still blocks
-        # automatic note credit for OPEN_INTERVAL_MAX_SECONDS.
+        # Also carry forward any unconfirmed background/detached writer
+        # timestamp across compaction and apply the same OPEN_INTERVAL_MAX_SECONDS
+        # window to both retained and compacted background intervals.
         journal_floor = 0
-        floor_detached_ns: int | None = None
+        latest_bg_ns: int | None = None
         for rec in records:
             if rec.get("ev") == "floor":
                 fl = rec.get("floor")
@@ -2224,30 +2235,32 @@ def notes_during_bash(
                     return False
                 if fl > journal_floor:
                     journal_floor = fl
-                if "detached_wall_ns" in rec and rec["detached_wall_ns"] is not None:
-                    d_ns = rec["detached_wall_ns"]
-                    if type(d_ns) is not int or d_ns < 0:
-                        return False
-                    if floor_detached_ns is None or d_ns > floor_detached_ns:
-                        floor_detached_ns = d_ns
+                for bg_key in ("unconfirmed_bg_wall_ns", "detached_wall_ns"):
+                    if bg_key in rec and rec[bg_key] is not None:
+                        d_ns = rec[bg_key]
+                        if type(d_ns) is not int or d_ns < 0:
+                            return False
+                        if latest_bg_ns is None or d_ns > latest_bg_ns:
+                            latest_bg_ns = d_ns
         if own.pre_seq < journal_floor:
             return False
         # Reject ALL overlapping writers — journaled (same-session, foreign,
         # subagent) AND unjournaled open markers (e.g. journal lock timeouts).
         if io.overlapping(intervals, key) or io.filter_unjournaled(markers, intervals):
             return False
-        # A detached background writer (e.g. `bash notes.sh &`) closes its
-        # journal interval at shell Post with no host completion event, so its
-        # background child may still be writing `.living/` during this call
-        # (even after compaction drops the closed interval from `records`).
-        if any(
-            iv.detached and iv.end_reason != "denied"
-            for iv in intervals.values()
-        ):
-            return False
-        if floor_detached_ns is not None and (
-            own.pre_wall_ns < floor_detached_ns
-            or own.pre_wall_ns - floor_detached_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
+        # Unconfirmed background/detached writers (no host completion task ID)
+        # close at shell Post while their child may still write `.living/`.
+        # Apply the same OPEN_INTERVAL_MAX_SECONDS age bound to both retained
+        # and compacted records.
+        for iv in intervals.values():
+            if io.is_unconfirmed_background(iv):
+                if type(iv.pre_wall_ns) is not int or iv.pre_wall_ns < 0:
+                    return False
+                if latest_bg_ns is None or iv.pre_wall_ns > latest_bg_ns:
+                    latest_bg_ns = iv.pre_wall_ns
+        if latest_bg_ns is not None and (
+            own.pre_wall_ns < latest_bg_ns
+            or own.pre_wall_ns - latest_bg_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
         ):
             return False
         # If io_observer.post() already closed this interval (parallel PostToolUse),
@@ -3558,6 +3571,8 @@ def _build_parser() -> argparse.ArgumentParser:
     call_parser.add_argument("--repo-root", type=Path, required=True)
     call_parser.add_argument("--state-dir", type=Path, default=None)
     call_parser.add_argument("--session-dir", action="append", default=[])
+    call_parser.add_argument("--baseline", type=Path, default=None)
+    call_parser.add_argument("--session-baseline", type=Path, default=None)
     call_parser.add_argument("--identity", nargs=3, required=True)
 
     living_parser = subparsers.add_parser("living-changed")
@@ -3605,6 +3620,8 @@ def main() -> int:
             *args.identity,
             state_dir=args.state_dir,
             session_dirs=args.session_dir,
+            baseline_path=args.baseline,
+            session_baseline_path=args.session_baseline,
         ) else 1
 
     if args.command == "living-changed":

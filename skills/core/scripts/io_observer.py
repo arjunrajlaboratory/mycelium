@@ -436,6 +436,11 @@ def read_note_hashes(path: Path, *, io_root: Path) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def is_unconfirmed_background(iv: Interval) -> bool:
+    """True for a background/detached writer that lacks host completion tracking."""
+    return bool((iv.detached or (iv.background and not iv.task)) and iv.end_reason != "denied")
+
+
 def done_note_hashes_path(path: Path) -> Path:
     """Retired path for a completed call's note-hash sidecar."""
     return path.with_name(path.name + ".done")
@@ -1657,23 +1662,25 @@ def journal_event(
             # be gone, so the index proves nothing it cannot see past it.
             floor = max([horizon] + [r.get("floor", 0) for r in records
                                      if r.get("ev") == "floor"])
-            # Preserve the newest non-denied detached writer timestamp across
-            # compaction so a detached background child that closed its shell
-            # interval before compaction cannot be credited to a later call.
-            detached_walls = [
+            # Preserve the newest non-denied unconfirmed background/detached writer
+            # timestamp across compaction so a background child without host task
+            # completion tracking cannot be credited to a later foreground call.
+            bg_walls = [
                 iv.pre_wall_ns
                 for iv in intervals.values()
-                if iv.detached and iv.end_reason != "denied" and type(iv.pre_wall_ns) is int
+                if is_unconfirmed_background(iv) and type(iv.pre_wall_ns) is int
             ] + [
-                r["detached_wall_ns"]
+                r[k]
                 for r in records
-                if r.get("ev") == "floor" and type(r.get("detached_wall_ns")) is int
+                if r.get("ev") == "floor"
+                for k in ("unconfirmed_bg_wall_ns", "detached_wall_ns")
+                if type(r.get(k)) is int
             ]
             floor_rec: dict[str, Any] = {
                 "seq": 0, "ev": "floor", "call": "", "floor": floor, "jid": jid,
             }
-            if detached_walls:
-                floor_rec["detached_wall_ns"] = max(detached_walls)
+            if bg_walls:
+                floor_rec["unconfirmed_bg_wall_ns"] = max(bg_walls)
             kept.insert(0, floor_rec)
             if not kept or kept[-1]["seq"] != seq:
                 # The counter lives in the file: keep the newest line so
@@ -3999,6 +4006,7 @@ def pre(
         tool == "Bash"
         and not background
         and agent is None
+        and command_checked
         and seq is not None
         and isinstance(journal_meta.get("journal_id"), str)
     ):

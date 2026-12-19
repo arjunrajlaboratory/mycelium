@@ -383,19 +383,28 @@ def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch)
     import init_repo
 
     init_repo.write_plugin_root_pointer(repo)
-    for cmd, expect_directive in [
-        ("dvc repro", True),
-        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc", False),
-        ("dvc repro && python3 .mycelium/helper.py export-declared-steps --root . dvc", False),
-        ('dvc repro && python3 ".mycelium/helper.py" "export-declared-steps" dvc', False),
-        ("dvc repro && python3 .mycelium/helper.py export_declared_steps --help", True),
-        ("dvc repro && python3 .mycelium/helper.py export_declared_steps snakemake", True),
-        ("python3 .mycelium/helper.py export_declared_steps dvc && dvc repro", True),
-        ('dvc repro && echo "next: python3 .mycelium/helper.py export_declared_steps dvc"', True),
-        ("dvc repro && echo export_declared_steps", True),
+    other_repo = tmp_path / "other-repo"
+    other_repo.mkdir()
+    for cmd, exit_code, expect_directive in [
+        ("dvc repro", 0, True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc", 0, False),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc 2>&1", 0, False),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc && dvc status", 0, False),
+        ("dvc repro && python3 .mycelium/helper.py export-declared-steps --root . dvc", 0, False),
+        ('dvc repro && python3 ".mycelium/helper.py" "export-declared-steps" dvc', 0, False),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps --help", 0, True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps snakemake", 0, True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps --root ../other-repo dvc", 0, True),
+        ("dvc repro; python3 .mycelium/helper.py export_declared_steps dvc", 1, True),
+        ("python3 .mycelium/helper.py export_declared_steps dvc && dvc repro", 0, True),
+        ("python3 .mycelium/helper.py export_declared_steps dvc && python3 -m dvc repro", 0, True),
+        ('dvc repro && echo "next: python3 .mycelium/helper.py export_declared_steps dvc"', 0, True),
+        ("dvc repro && echo export_declared_steps", 0, True),
     ]:
+        # Claude PostToolUse only fires for exit 0; Codex delivers nonzero exits via PostToolUse.
+        call_host = "codex" if exit_code != 0 else "claude"
         out = _hook(
-            "claude",
+            call_host,
             "mycelium-post-action.sh",
             repo,
             {
@@ -403,7 +412,7 @@ def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch)
                 "hook_event_name": "PostToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": cmd},
-                "tool_response": {"exit_code": 0},
+                "tool_response": {"exit_code": exit_code},
             },
         )
         ctx = (
@@ -411,4 +420,4 @@ def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch)
             if out.stdout.strip()
             else ""
         )
-        assert ("DECLARED STEPS:" in ctx) == expect_directive, (cmd, ctx)
+        assert ("DECLARED STEPS:" in ctx) == expect_directive, (cmd, exit_code, ctx)
