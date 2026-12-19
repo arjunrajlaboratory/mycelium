@@ -319,3 +319,88 @@ def test_same_session_overlap_does_not_earn_bundled_note_credit(tmp_path, host):
     _hook(host, "mycelium-data-tracker.sh", repo, post_main)
     verdict = _stop(host, repo, sid)
     assert verdict.get("decision") == "block", verdict
+
+
+def test_host_promoted_background_job_cannot_earn_note_credit(tmp_path):
+    """Claude promoting a foreground call to background via backgroundTaskId must not earn credit."""
+    repo = _repo(tmp_path)
+    sid = "bg-promoted"
+    _start("claude", repo, sid)
+    _edit("claude", repo, sid, "print('changed')\n")
+    _run("claude", repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    payload = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-bg",
+        "tool_input": {"command": "bash review.sh"},
+    }
+    _hook("claude", "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "partial note\n"
+    )
+    # PostToolUse reports backgroundTaskId BEFORE data-tracker updates the journal.
+    post_payload = {
+        **payload,
+        "hook_event_name": "PostToolUse",
+        "tool_response": {"backgroundTaskId": "bg-task-1"},
+    }
+    _hook("claude", "mycelium-post-action.sh", repo, post_payload)
+    _hook("claude", "mycelium-data-tracker.sh", repo, post_payload)
+    verdict = _stop("claude", repo, sid)
+    assert verdict.get("decision") == "block", verdict
+
+
+def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch):
+    """Post-action uses configured MYCELIUM_STATE_DIR for notes-during-bash and recognizes launcher export aliases."""
+    repo = _repo(tmp_path)
+    (repo / ".living" / "workflow.json").write_text('{"tool": "dvc"}\n')
+    (repo / "dvc.yaml").write_text("stages:\n  s:\n    cmd: echo hi\n")
+    monkeypatch.setenv("MYCELIUM_STATE_DIR", "custom/state")
+    sid = "custom-state-sid"
+    _start("claude", repo, sid)
+    _edit("claude", repo, sid, "print('changed')\n")
+    _run("claude", repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    payload = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-custom",
+        "tool_input": {"command": "bash review.sh"},
+    }
+    _hook("claude", "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "custom-state learning\n"
+    )
+    post_payload = {**payload, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    _hook("claude", "mycelium-post-action.sh", repo, post_payload)
+    _hook("claude", "mycelium-data-tracker.sh", repo, post_payload)
+    verdict = _stop("claude", repo, sid)
+    assert verdict.get("decision") != "block", verdict
+
+    # Launcher spellings of export_declared_steps suppress the duplicate DVC export reminder.
+    for cmd, expect_directive in [
+        ("dvc repro", True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc", False),
+        ("dvc repro && python3 .mycelium/helper.py export-declared-steps dvc", False),
+        ('dvc repro && python3 .mycelium/helper.py "export_declared_steps" dvc', False),
+        ("dvc repro && echo export_declared_steps", True),
+    ]:
+        out = _hook(
+            "claude",
+            "mycelium-post-action.sh",
+            repo,
+            {
+                "session_id": sid,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+                "tool_response": {"exit_code": 0},
+            },
+        )
+        ctx = (
+            json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"]
+            if out.stdout.strip()
+            else ""
+        )
+        assert ("DECLARED STEPS:" in ctx) == expect_directive, (cmd, ctx)

@@ -2042,23 +2042,75 @@ def bash_note_hashes(repo_root: Path) -> dict[str, str] | None:
     return out
 
 
-def notes_during_bash(repo_root: Path, host: str, session: str, call: str) -> bool:
+def notes_during_bash(
+    repo_root: Path,
+    host: str,
+    session: str,
+    call: str,
+    *,
+    state_dir: Path | None = None,
+) -> bool:
     """True when this matched, non-overlapping foreground Bash call changed notes.
 
-    Rejects ALL overlapping calls (same-session, foreign-session, and subagent),
-    missing/tampered sidecars, and post-close races where a later call already
-    started before PostToolUse ran. Two snapshots cannot prove ordering inside a
-    wrapper command; prefer running the bundled note writer in its own step.
+    Rejects ALL overlapping calls (journaled same-session/foreign/subagent and
+    unjournaled open markers), histories spanning journal compaction, missing or
+    tampered sidecars, and post-close races where a later call started before
+    validation. Captures post-call note hashes BEFORE scanning open markers and
+    reading the journal so a concurrent writer starting during hashing is caught.
+    Two snapshots cannot prove intra-command order; prefer running the bundled
+    note writer in its own step when ordering matters.
     """
     import io_observer as io
     import mycelium_guards
 
-    state = repo_root / ".mycelium"
+    state = state_dir if state_dir is not None else (repo_root / ".mycelium")
     journal = io.journal_path(state)
     io_root = state / "io"
-    if not (host and session and call) or state.is_symlink() or journal.parent.is_symlink():
+    if (
+        not (host and session and call)
+        or state.is_symlink()
+        or io_root.is_symlink()
+        or journal.parent.is_symlink()
+    ):
         return False
     try:
+        sidecar = io.read_note_hashes_for_call(
+            state, host, session, call, io_root=io_root
+        )
+        if (
+            not isinstance(sidecar, dict)
+            or sidecar.get("version") != 1
+            or sidecar.get("host") != host
+            or sidecar.get("session") != session
+            or sidecar.get("call") != call
+            or not isinstance(sidecar.get("jid"), str)
+            or not sidecar["jid"]
+            or type(sidecar.get("pre_seq")) is not int
+            or sidecar["pre_seq"] <= 0
+            or not isinstance(sidecar.get("repo_root"), str)
+            or mycelium_guards.same_file(repo_root, sidecar["repo_root"]) is not True
+        ):
+            return False
+        before = sidecar.get("note_hashes")
+        if not isinstance(before, dict) or not all(
+            isinstance(k, str)
+            and isinstance(v, str)
+            and len(v) == 64
+            and set(v) <= set("0123456789abcdef")
+            for k, v in before.items()
+        ):
+            return False
+        # Capture post-call note hashes BEFORE scanning open markers and reading
+        # the journal (matching io_observer.post() ordering), so a concurrent
+        # call starting before or during hashing cannot slip past overlap checks.
+        after = bash_note_hashes(repo_root)
+        if not after or not any(before.get(k) != v for k, v in after.items()):
+            return False
+        # Scan open markers BEFORE reading the journal so a call leaving the
+        # marker set to enter the journal cannot fall between the two reads.
+        markers = io.unjournaled_open_calls(
+            state, {}, call, own_host=host, own_session=session
+        )
         if not io.journal_intact(journal):
             return False
         records, torn = io._read_journal_strict(journal)
@@ -2078,15 +2130,6 @@ def notes_during_bash(repo_root: Path, host: str, session: str, call: str) -> bo
             or not 0 <= time.time_ns() - own.pre_wall_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
         ):
             return False
-        # Reject ALL overlapping writers — including concurrent calls in the SAME session.
-        if io.overlapping(intervals, key):
-            return False
-        # If io_observer.post() already closed this interval (e.g. parallel PostToolUse),
-        # refuse credit once any later call has started after own.post_seq.
-        if own.post_seq is not None and any(
-            iv.pre_seq > own.post_seq for iv in intervals.values()
-        ):
-            return False
         starts = [
             r for r in records
             if r.get("ev") == "pre"
@@ -2096,32 +2139,38 @@ def notes_during_bash(repo_root: Path, host: str, session: str, call: str) -> bo
             return False
         jid = starts[0].get("jid")
         pre_seq = starts[0].get("seq")
-        if not isinstance(jid, str) or not jid or type(pre_seq) is not int or pre_seq != own.pre_seq:
-            return False
-        sidecar = io.read_note_hashes(io.note_hashes_path(state, host, session, call), io_root=io_root)
         if (
-            not isinstance(sidecar, dict)
-            or sidecar.get("version") != 1
-            or sidecar.get("host") != host
-            or sidecar.get("session") != session
-            or sidecar.get("call") != call
-            or sidecar.get("jid") != jid
-            or sidecar.get("pre_seq") != pre_seq
-            or not isinstance(sidecar.get("repo_root"), str)
-            or mycelium_guards.same_file(repo_root, sidecar["repo_root"]) is not True
+            not isinstance(jid, str)
+            or jid != sidecar["jid"]
+            or type(pre_seq) is not int
+            or pre_seq != own.pre_seq
+            or pre_seq != sidecar["pre_seq"]
         ):
             return False
-        before = sidecar.get("note_hashes")
-        if not isinstance(before, dict) or not all(
-            isinstance(k, str)
-            and isinstance(v, str)
-            and len(v) == 64
-            and set(v) <= set("0123456789abcdef")
-            for k, v in before.items()
+        # Reject histories spanning journal compaction: a call that overlapped
+        # `own` and ended before the compaction horizon may have been dropped.
+        journal_floor = 0
+        for rec in records:
+            if rec.get("ev") == "floor":
+                fl = rec.get("floor")
+                fl_jid = rec.get("jid")
+                if type(fl) is not int or fl < 0 or (fl_jid is not None and fl_jid != jid):
+                    return False
+                if fl > journal_floor:
+                    journal_floor = fl
+        if own.pre_seq < journal_floor:
+            return False
+        # Reject ALL overlapping writers — journaled (same-session, foreign,
+        # subagent) AND unjournaled open markers (e.g. journal lock timeouts).
+        if io.overlapping(intervals, key) or io.filter_unjournaled(markers, intervals):
+            return False
+        # If io_observer.post() already closed this interval (parallel PostToolUse),
+        # refuse credit once any later call has started after own.post_seq.
+        if own.post_seq is not None and any(
+            iv.pre_seq > own.post_seq for iv in intervals.values()
         ):
             return False
-        after = bash_note_hashes(repo_root)
-        return bool(after and any(before.get(k) != v for k, v in after.items()))
+        return True
     except (OSError, ValueError, TypeError):
         return False
 
@@ -3421,6 +3470,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     call_parser = subparsers.add_parser("notes-during-bash")
     call_parser.add_argument("--repo-root", type=Path, required=True)
+    call_parser.add_argument("--state-dir", type=Path, default=None)
     call_parser.add_argument("--identity", nargs=3, required=True)
 
     living_parser = subparsers.add_parser("living-changed")
@@ -3463,7 +3513,9 @@ def main() -> int:
         return 0 if living_touched_since(repo_root, args.since) else 1
 
     if args.command == "notes-during-bash":
-        return 0 if notes_during_bash(repo_root, *args.identity) else 1
+        return 0 if notes_during_bash(
+            repo_root, *args.identity, state_dir=args.state_dir
+        ) else 1
 
     if args.command == "living-changed":
         changed = living_changed(repo_root, load_snapshot(args.baseline))

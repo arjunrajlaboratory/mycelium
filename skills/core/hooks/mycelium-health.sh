@@ -102,7 +102,7 @@ EXPLAIN="+reason"
 [[ "$REOPEN" == true ]] && EXPLAIN=""
 if ! mycelium__state "$REPO_ROOT" "$INPUT" \
   "prepare:bootstrap$EXPLAIN" lock:stop "prepare:write$EXPLAIN" select:create lock:session \
-  marker owner; then
+  marker owner seed:helper; then
   # The marker (op 6) and owner (op 7) reads never fail, so a failure there
   # means the process died with both locks held. An unread owner is treated
   # as invalid, which never supersedes another root. An unread marker is
@@ -129,25 +129,6 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" \
       fi
     fi
     exit 0
-  fi
-fi
-
-# Seed/refresh the deterministic repo-local helper launcher (.mycelium/helper.py)
-# whenever .living/ exists and the shared state directory is `.mycelium`.
-# Steady-state check uses pure bash builtins (0 subprocesses when already current).
-if [[ "${MYCELIUM_SHARED_STATE_DIR:-}" == "$REPO_ROOT/.mycelium" ]] \
-  && [[ -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]] \
-  && [[ -d "$REPO_ROOT/.mycelium" && ! -L "$REPO_ROOT/.mycelium" ]]; then
-  _HELPER_SHIM="$REPO_ROOT/.mycelium/helper.py"
-  _HELPER_DISP="$HERE/../scripts/mycelium_helper.py"
-  if [[ -f "$_HELPER_DISP" && ! -L "$_HELPER_SHIM" ]]; then
-    _SHIM_VER=""
-    if [[ -f "$_HELPER_SHIM" ]]; then
-      { IFS= read -r _ && IFS= read -r _SHIM_VER; } < "$_HELPER_SHIM" 2>/dev/null || _SHIM_VER=""
-    fi
-    if [[ "$_SHIM_VER" != "# mycelium-helper-shim:v1" ]]; then
-      python3 "$_HELPER_DISP" --install-launcher "$REPO_ROOT" >/dev/null 2>&1 || true
-    fi
   fi
 fi
 

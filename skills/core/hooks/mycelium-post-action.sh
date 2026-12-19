@@ -163,8 +163,10 @@ SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/sess
 # As with an edit containing its own reflection, don't snapshot past notes
 # written inside the matched non-overlapping foreground Bash call itself.
 CALL_ID=$(mycelium_json_get_optional_string 'tool_use_id' INPUT) || CALL_ID=""
-if [[ -n "$HOST_SESSION_ID" && -n "$CALL_ID" && -f "$SESSION_CHANGES_HELPER" ]] \
+if [[ "${MYCELIUM_BACKGROUND_LAUNCH:-0}" != 1 ]] \
+  && [[ -n "$HOST_SESSION_ID" && -n "$CALL_ID" && -f "$SESSION_CHANGES_HELPER" ]] \
   && python3 "$SESSION_CHANGES_HELPER" notes-during-bash --repo-root "$REPO_ROOT" \
+    --state-dir "${MYCELIUM_SHARED_STATE_DIR:-$REPO_ROOT/.mycelium}" \
     --identity "$(mycelium_hook_host)" "$HOST_SESSION_ID" "$CALL_ID" >/dev/null 2>&1; then
   mycelium_note_recovered_work || true
 else
@@ -282,8 +284,11 @@ DVC_Q="[\"']"
 DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
 DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:]]|$)'
 DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
+EXPORT_LAUNCHER_RE='(helper|mycelium_helper)\.py[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?([[:space:];&|()]|$)'
 if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
-  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE && "$COMMAND" != *export_declared_steps.py* ]]; then
+  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE \
+  && "$COMMAND" != *export_declared_steps.py* \
+  && ! "$COMMAND" =~ $EXPORT_LAUNCHER_RE ]]; then
   EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_shell_word "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
 fi
 

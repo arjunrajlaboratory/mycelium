@@ -271,14 +271,18 @@ def migrate_runtime_state(repo_path: Path, dry_run: bool = False) -> bool:
         not pointer.exists()
         or pointer.read_text(encoding="utf-8") != expected_pointer
     )
+    import mycelium_helper as _mh
+
+    ir.ensure_safe_regular_file(state_dir / "helper.py")
+    needs_helper = _mh.ensure_writable_helper_launcher(repo_path)
     if dry_run:
-        return needs_copy or needs_gitignore or needs_pointer
+        return needs_copy or needs_gitignore or needs_pointer or needs_helper
     if not gitignore.exists():
         ir._atomic_write_text(gitignore, "*\n!.gitignore\n")
     if needs_copy:
         ir._atomic_write_text(destination, legacy.read_text(encoding="utf-8"))
     ir.write_plugin_root_pointer(repo_path)
-    return needs_copy or needs_gitignore or needs_pointer
+    return needs_copy or needs_gitignore or needs_pointer or needs_helper
 
 
 def topup_codex_hooks(repo_path: Path, dry_run: bool = False) -> bool:
@@ -572,6 +576,7 @@ def migrate_one(repo_path: Path, dry_run: bool = False) -> dict[str, str]:
         ".living/INDEX.md",
         ".mycelium/.gitignore",
         ".mycelium/plugin-root",
+        ".mycelium/helper.py",
         ".mycelium/last-session.md",
         ".claude/settings.local.json",
         ".claude/last-session.md",
@@ -583,6 +588,9 @@ def migrate_one(repo_path: Path, dry_run: bool = False) -> dict[str, str]:
     )
     for relative in managed_files:
         ir.ensure_safe_regular_file(repo_path / relative)
+    import mycelium_helper as _mh
+
+    _mh.ensure_writable_helper_launcher(repo_path)
     ir.preflight_hook_config_files(repo_path)
 
     claude_md_applied = reanchor_claude_md(repo_path, dry_run=dry_run)

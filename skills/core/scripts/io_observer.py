@@ -436,38 +436,54 @@ def read_note_hashes(path: Path, *, io_root: Path) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _prune_stale_note_hashes(
-    state_dir: Path,
-    *,
-    io_root: Path,
-    keep_safe_names: set[str],
-    max_entries: int = 256,
-) -> None:
-    """Best-effort bounded GC of compacted `.notes.json` sidecars under `io/pre/`."""
-    pre_root = io_root / "pre"
-    if not _io_dir_chain_safe(io_root, pre_root):
+def done_note_hashes_path(path: Path) -> Path:
+    """Retired path for a completed call's note-hash sidecar."""
+    return path.with_name(path.name + ".done")
+
+
+def _note_hashes_for_snap(snap_file: Path) -> Path | None:
+    if not snap_file.name.endswith(".snap"):
+        return None
+    return snap_file.with_name(snap_file.name[: -len(".snap")] + ".notes.json")
+
+
+def _retire_note_hashes(snap_file: Path, *, io_root: Path) -> None:
+    """Retire a completed call's `.notes.json` sidecar to `.notes.json.done`.
+
+    Updates mtime to Post completion time so `sweep_stale_snapshots()` retires it
+    after `DONE_SNAPSHOT_MAX_AGE_SECONDS` even for long-running Bash calls, while
+    parallel PostToolUse hooks can still read it via `read_note_hashes_for_call()`.
+    """
+    nh_file = _note_hashes_for_snap(snap_file)
+    if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
         return
-    scanned = 0
-    try:
-        for host_entry in os.scandir(pre_root):
-            if not host_entry.is_dir(follow_symlinks=False):
-                continue
-            for sess_entry in os.scandir(host_entry.path):
-                if not sess_entry.is_dir(follow_symlinks=False):
-                    continue
-                for item in os.scandir(sess_entry.path):
-                    if not item.name.endswith(".notes.json"):
-                        continue
-                    scanned += 1
-                    if scanned > max_entries:
-                        return
-                    if item.name in keep_safe_names:
-                        continue
-                    if item.is_file(follow_symlinks=False):
-                        with contextlib.suppress(OSError):
-                            os.unlink(item.path)
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        info = os.lstat(nh_file)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return
+        os.utime(nh_file, None)
+        os.replace(nh_file, done_note_hashes_path(nh_file))
+
+
+def _unlink_note_hashes(snap_file: Path, *, io_root: Path) -> None:
+    nh_file = _note_hashes_for_snap(snap_file)
+    if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
+        return
+    with contextlib.suppress(OSError):
+        info = os.lstat(nh_file)
+        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+            os.unlink(nh_file)
+
+
+def read_note_hashes_for_call(
+    state_dir: Path, host: str, session: str, call_id: str, *, io_root: Path
+) -> dict[str, Any] | None:
+    """Read a call's note-hash sidecar, whether live or already retired by `post()`."""
+    live = note_hashes_path(state_dir, host, session, call_id)
+    found = read_note_hashes(live, io_root=io_root)
+    if found is not None:
+        return found
+    return read_note_hashes(done_note_hashes_path(live), io_root=io_root)
 
 
 def write_snapshot(
@@ -1586,9 +1602,6 @@ def journal_event(
     pub_deadline = time.monotonic() + min(LOCK_WAIT_SECONDS, LIVENESS_BUDGET_SECONDS)
     _publish_expired(state_dir, jid, expired, deadline=pub_deadline)
     _retry_pending_owner_dead(state_dir, deadline=pub_deadline)
-    if compacting:
-        keep_safe = {f"{_safe_component(c)}.notes.json" for c in keep}
-        _prune_stale_note_hashes(state_dir, io_root=state_dir / "io", keep_safe_names=keep_safe)
     return seq, intervals, expired
 
 
@@ -4467,6 +4480,7 @@ def post(
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(snap_file).st_mode):
                     os.unlink(snap_file)
+            _unlink_note_hashes(snap_file, io_root=state_dir / "io")
         return observation
     if loaded is None or journal_error is not None:
         # Without the snapshot there is no "before"; without the journal
@@ -4491,6 +4505,7 @@ def post(
         # config proofs entirely, not retired for the extractor.
         with contextlib.suppress(OSError):
             os.unlink(snap_file)
+        _unlink_note_hashes(snap_file, io_root=state_dir / "io")
         return observation
     if own is None or meta.get("journal_error"):
         # This call's own Pre never reached the journal, so which calls
@@ -5916,6 +5931,7 @@ def sweep_stale_snapshots(
     base = state_dir / "io" / "pre"
     now = time.time() if now is None else now
     swept = 0
+    keep_notes = _note_hashes_for_snap(keep) if keep is not None else None
     try:
         hosts = list(os.scandir(base))
     except OSError:
@@ -5928,7 +5944,9 @@ def sweep_stale_snapshots(
                 continue
             for snap_entry in os.scandir(session_entry.path):
                 path = Path(snap_entry.path)
-                if keep is not None and path == keep:
+                if (keep is not None and path == keep) or (
+                    keep_notes is not None and path == keep_notes
+                ):
                     continue
                 try:
                     info = snap_entry.stat(follow_symlinks=False)
@@ -5936,7 +5954,7 @@ def sweep_stale_snapshots(
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
-                if snap_entry.name.startswith((".snap.", ".unresolved.")):
+                if snap_entry.name.startswith((".snap.", ".unresolved.", ".notes.")):
                     # A temp file from a writer killed mid-write.
                     if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
                         with contextlib.suppress(OSError):
@@ -5944,8 +5962,14 @@ def sweep_stale_snapshots(
                     continue
                 if snap_entry.name.endswith(".done"):
                     # Its observation is already published; only the
-                    # extractor's input proof was still to use it.
+                    # extractor's input proof (or parallel post-action) still uses it.
                     if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                    continue
+                if snap_entry.name.endswith(".notes.json"):
+                    # Orphaned Pre note-hash sidecar whose Post never ran.
+                    if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
                         with contextlib.suppress(OSError):
                             os.unlink(path)
                     continue
@@ -6255,6 +6279,7 @@ def _publish(
                 io_root=state_dir / "io")
     with contextlib.suppress(OSError):
         os.replace(snap_file, done_snapshot_path(snap_file))
+    _retire_note_hashes(snap_file, io_root=state_dir / "io")
 
 
 # --------------------------------------------------------------------------

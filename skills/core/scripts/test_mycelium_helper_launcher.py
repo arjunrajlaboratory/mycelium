@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.platform
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SCRIPTS_DIR.parent.parent.parent
 HOOKS_DIR = SCRIPTS_DIR.parent / "hooks"
@@ -157,6 +159,9 @@ def test_extractor_fails_closed_on_tampered_dynamic_or_chained_launcher_calls(
         'python3 .mycelium/helper.py "$TOOL"',
         "python3 .mycelium/helper.py $(echo claim_ledger)",
         'python3 .mycelium/helper.py claim_ledger"$(id)"',
+        "python3 .mycelium/helper.py claim_ledger#other",
+        "python3 .mycelium/helper.py claim_ledger<(echo x)",
+        "python3 .mycelium/helper.py claim_ledger>(cat)",
         "python3 .mycelium/helper.py claim_*",
         "python3 .mycelium/helper.py ../analysis/fit.py",
         "python3 .mycelium/helper.py evil",
@@ -251,11 +256,46 @@ def test_init_repo_and_session_start_seed_helper_launcher_and_refuse_symlinks(
     outside.write_text("KEEP\n", encoding="utf-8")
     launcher.unlink()
     launcher.symlink_to(outside)
-    assert mh.write_helper_launcher(repo) is False
+    with pytest.raises(ValueError, match="symlink|non-regular"):
+        mh.write_helper_launcher(repo)
     assert outside.read_text(encoding="utf-8") == "KEEP\n"
     with pytest.raises(ValueError, match="symlink"):
         init_repo.write_plugin_root_pointer(repo)
     assert outside.read_text(encoding="utf-8") == "KEEP\n"
+
+    # Pre-existing user-authored .mycelium/helper.py is preserved (never clobbered),
+    # and --install-launcher reports non-zero exit code on refusal.
+    launcher.unlink()
+    user_script = "#!/usr/bin/env python3\n# user custom script\nprint('mine')\n"
+    launcher.write_text(user_script, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-Mycelium"):
+        mh.write_helper_launcher(repo)
+    assert launcher.read_text(encoding="utf-8") == user_script
+    cli_fail = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "mycelium_helper.py"), "--install-launcher", str(repo)],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert cli_fail.returncode != 0 and "non-Mycelium" in cli_fail.stderr
+    assert launcher.read_text(encoding="utf-8") == user_script
+
+    # SessionStart also preserves user-authored .mycelium/helper.py without crashing.
+    proc_user = subprocess.run(
+        ["bash", str(HOOKS_DIR / "mycelium-health.sh")],
+        cwd=str(repo), input=payload, text=True, capture_output=True, env=env, timeout=30, check=False,
+    )
+    assert proc_user.returncode == 0, proc_user.stderr
+    assert launcher.read_text(encoding="utf-8") == user_script
+
+    # Refreshing an older Mycelium-managed shim preserves existing file permissions.
+    launcher.write_text("#!/usr/bin/env python3\n# mycelium-helper-shim:v0\n", encoding="utf-8")
+    launcher.chmod(0o600)
+    assert mh.write_helper_launcher(repo) is True
+    assert (launcher.stat().st_mode & 0o777) == 0o600
+    assert mh.write_helper_launcher(repo) is False
+    launcher.chmod(0o755)
+    launcher.write_text("#!/usr/bin/env python3\n# mycelium-helper-shim:v0\n", encoding="utf-8")
+    assert mh.write_helper_launcher(repo) is True
+    assert (launcher.stat().st_mode & 0o777) == 0o755
 
     # Custom MYCELIUM_STATE_DIR override does not touch repo/.mycelium/helper.py.
     launcher.unlink()
@@ -266,6 +306,34 @@ def test_init_repo_and_session_start_seed_helper_launcher_and_refuse_symlinks(
     )
     assert proc_custom.returncode == 0, proc_custom.stderr
     assert not launcher.exists()
+
+
+def test_migrate_existing_repos_preflights_and_reports_helper_launcher(tmp_path: Path) -> None:
+    import migrate_existing_repos as mig
+
+    repo = tmp_path / "mig-repo"
+    repo.mkdir()
+    init_repo.create_directory_structure(repo)
+    init_repo.create_living_layer(repo)
+    init_repo.create_agent_guidance(repo)
+    init_repo.create_todo_list(repo)
+    launcher = repo / ".mycelium" / "helper.py"
+    assert launcher.is_file()
+
+    # Dry-run detects missing helper.py even when plugin-root and everything else are current.
+    launcher.unlink()
+    dry = mig.migrate_one(repo, dry_run=True)
+    assert dry["Runtime state migration"] == "applied"
+    assert not launcher.exists()
+
+    # Preflight refuses a user-authored helper.py BEFORE modifying guidance files.
+    user_script = "#!/usr/bin/env python3\nprint('keep')\n"
+    launcher.write_text(user_script, encoding="utf-8")
+    (repo / "MYCELIUM.md").write_text("# old guidance\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-Mycelium"):
+        mig.migrate_one(repo, dry_run=False)
+    assert (repo / "MYCELIUM.md").read_text(encoding="utf-8") == "# old guidance\n"
+    assert launcher.read_text(encoding="utf-8") == user_script
 
 
 def test_launcher_runs_under_system_python_floor(tmp_path: Path) -> None:

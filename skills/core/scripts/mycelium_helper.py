@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 
 LAUNCHER_SHIM_VERSION = "mycelium-helper-shim:v1"
+LAUNCHER_MANAGED_PREFIX = b"# mycelium-helper-shim:v"
 LAUNCHER_MAX_BYTES = 16 * 1024
 PLUGIN_ROOT_MAX_BYTES = 4096
 PLUGIN_MANIFEST_MAX_BYTES = 64 * 1024
@@ -287,43 +288,87 @@ def verify_helper_launcher(
     return True, plugin_root
 
 
+def is_managed_launcher_bytes(raw: bytes) -> bool:
+    """True when ``raw`` carries the Mycelium-managed helper launcher header."""
+    lines = raw.splitlines()
+    return (
+        len(lines) >= 2
+        and lines[0] == b"#!/usr/bin/env python3"
+        and lines[1].startswith(LAUNCHER_MANAGED_PREFIX)
+    )
+
+
+def ensure_writable_helper_launcher(repo_root: Path) -> bool:
+    """Validate `.mycelium/helper.py` ownership and safety without writing.
+
+    Returns ``False`` when `.mycelium/helper.py` already matches
+    ``LAUNCHER_SHIM_BYTES`` exactly (no-op), ``True`` when it is absent or an
+    older Mycelium-managed shim that needs refresh, and raises ``ValueError``
+    on symlinks, non-regular files, unreadable/oversized files, or a
+    user-authored file that does not carry the Mycelium launcher header.
+    """
+    state_dir = repo_root / ".mycelium"
+    if os.path.lexists(state_dir):
+        sd_st = os.lstat(state_dir)
+        if stat.S_ISLNK(sd_st.st_mode) or not stat.S_ISDIR(sd_st.st_mode):
+            raise ValueError(f"Refusing unsafe state directory: {state_dir}")
+    launcher = state_dir / "helper.py"
+    if not os.path.lexists(launcher):
+        return True
+    st = os.lstat(launcher)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing unsafe helper launcher path (symlink or non-regular): {launcher}")
+    existing = _read_regular_nofollow(launcher, LAUNCHER_MAX_BYTES)
+    if existing is None:
+        raise ValueError(f"Refusing to overwrite unreadable or oversized {launcher}")
+    if existing == LAUNCHER_SHIM_BYTES:
+        return False
+    if not is_managed_launcher_bytes(existing):
+        raise ValueError(
+            f"Refusing to overwrite non-Mycelium file at {launcher} "
+            "(missing Mycelium helper launcher header)"
+        )
+    return True
+
+
 def write_helper_launcher(repo_root: Path) -> bool:
     """Atomically install or refresh `<repo_root>/.mycelium/helper.py`.
 
-    Refuses symlinked `.mycelium` or symlinked/non-regular `.mycelium/helper.py`.
-    Returns True if the launcher was created or updated, False if unchanged or refused.
+    Returns ``True`` when created or refreshed, ``False`` only when the
+    existing launcher already matches ``LAUNCHER_SHIM_BYTES`` byte-for-byte.
+    Raises ``ValueError`` on symlinks, non-regular files, unreadable/oversized
+    files, or pre-existing user-authored scripts, and propagates ``OSError``
+    on filesystem failures. Preserves existing file permissions when refreshing
+    a managed launcher.
     """
-    state_dir = repo_root / ".mycelium"
-    try:
-        if os.path.lexists(state_dir):
-            sd_st = os.lstat(state_dir)
-            if stat.S_ISLNK(sd_st.st_mode) or not stat.S_ISDIR(sd_st.st_mode):
-                return False
-        else:
-            state_dir.mkdir(parents=True, exist_ok=True)
-        launcher = state_dir / "helper.py"
-        if os.path.lexists(launcher):
-            st = os.lstat(launcher)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                return False
-            existing = _read_regular_nofollow(launcher, LAUNCHER_MAX_BYTES)
-            if existing == LAUNCHER_SHIM_BYTES:
-                return False
-        fd, temp = tempfile.mkstemp(prefix=".helper.py.tmp.", dir=state_dir)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(LAUNCHER_SHIM_BYTES)
-            os.chmod(temp, 0o644)
-            os.replace(temp, launcher)
-        except BaseException:
-            try:
-                os.unlink(temp)
-            except OSError:
-                pass
-            raise
-        return True
-    except OSError:
+    needs_write = ensure_writable_helper_launcher(repo_root)
+    if not needs_write:
         return False
+    state_dir = repo_root / ".mycelium"
+    if not os.path.lexists(state_dir):
+        state_dir.mkdir(parents=True, exist_ok=True)
+    launcher = state_dir / "helper.py"
+    mode = 0o644
+    if os.path.lexists(launcher):
+        st = os.lstat(launcher)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing unsafe helper launcher path (symlink or non-regular): {launcher}")
+        mode = stat.S_IMODE(st.st_mode)
+    fd, temp = tempfile.mkstemp(prefix=".helper.py.tmp.", dir=state_dir)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(LAUNCHER_SHIM_BYTES)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, launcher)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def _print_help() -> None:
@@ -351,7 +396,11 @@ def main(argv: list[str] | None = None) -> int:
         if len(args) != 2 or not args[1]:
             sys.stderr.write("Usage: mycelium_helper.py --install-launcher <repo-root>\n")
             return 2
-        write_helper_launcher(Path(args[1]))
+        try:
+            write_helper_launcher(Path(args[1]))
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"mycelium_helper: {exc}\n")
+            return 2
         return 0
 
     key = normalize_helper_name(args[0])

@@ -47,6 +47,7 @@ explicitly because bash may hold them unexported. The ops are:
     owner             read STATE_DIR's owner token (never fails)
     marker-at=PATH    mycelium_read_active_log_marker on PATH
     owner-at=PATH     mycelium_read_session_owner_id on PATH
+    seed:helper       best-effort seed/refresh of .mycelium/helper.py (never fails)
 
 Output is a sequence of NUL-terminated fields:
 
@@ -1004,6 +1005,61 @@ class State:
             return
         emit("owner", "valid", owner_id)
 
+    def seed_helper(self) -> None:
+        """Best-effort seed/refresh of `.mycelium/helper.py` in the existing interpreter.
+
+        Steady state reads only the first two lines without importing
+        `mycelium_helper`. Never fails the state batch and never overwrites a
+        pre-existing user-authored file or touches custom `MYCELIUM_STATE_DIR`
+        overrides.
+        """
+        expected_shared = os.path.normpath(os.path.join(self.repo_root, ".mycelium"))
+        if os.path.normpath(self.shared_state_dir) != expected_shared:
+            return
+        living = os.path.join(self.repo_root, ".living")
+        if not (
+            isdir(living)
+            and not islink(living)
+            and isdir(expected_shared)
+            and not islink(expected_shared)
+        ):
+            return
+        helper_path = os.path.join(expected_shared, "helper.py")
+        if islink(helper_path):
+            return
+        try:
+            if isfile(helper_path):
+                flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                )
+                fd = os.open(helper_path, flags)
+                try:
+                    if stat.S_ISREG(os.fstat(fd).st_mode):
+                        head = os.read(fd, 512)
+                        lines = head.splitlines()
+                        if (
+                            len(lines) >= 2
+                            and lines[0] == b"#!/usr/bin/env python3"
+                            and lines[1] == b"# mycelium-helper-shim:v1"
+                        ):
+                            return
+                finally:
+                    os.close(fd)
+            from pathlib import Path
+
+            scripts_dir = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"
+            )
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import mycelium_helper as _mh
+
+            _mh.write_helper_launcher(Path(self.repo_root))
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Mycelium: helper launcher not updated: {exc}\n")
+
     # -- driver -------------------------------------------------------------
 
     def run(self) -> None:
@@ -1029,6 +1085,8 @@ class State:
                     self.marker(op[len("marker-at="):])
                 elif op.startswith("owner-at="):
                     self.owner(op[len("owner-at="):])
+                elif op == "seed:helper":
+                    self.seed_helper()
                 else:
                     raise OpFailed
             except Busy:

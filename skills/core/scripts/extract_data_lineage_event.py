@@ -525,7 +525,7 @@ def _is_managed_utility_path(resolved: Path) -> bool:
 
 
 _HELPER_LAUNCHER_FIRST_ARG_RX = re.compile(
-    r"""[ \t]+(?:(?P<bare>[A-Za-z0-9_.-]+)|"(?P<dq>[A-Za-z0-9_.-]+)"|'(?P<sq>[A-Za-z0-9_.-]+)')(?=$|[ \t;&|()\n#<>])"""
+    r"""[ \t]+(?:(?P<bare>[A-Za-z0-9_.-]+)|"(?P<dq>[A-Za-z0-9_.-]+)"|'(?P<sq>[A-Za-z0-9_.-]+)')(?=$|[ \t;&|()\n])"""
 )
 
 
