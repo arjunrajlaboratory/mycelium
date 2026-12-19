@@ -729,6 +729,22 @@ def test_owner_dead_publication_retries_durably_after_obs_lock_contention_and_st
     obs_path = io.observations_path(state, "claude", "s-locked")
     obs_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = obs_path.with_name(obs_path.name + ".lock")
+    # Count lock attempts on the contended observation store directly so the
+    # batching / shared-deadline invariant does not depend on sub-second wall clocks.
+    import contextlib
+
+    orig_locked = io._locked
+    obs_lock_attempts = 0
+
+    @contextlib.contextmanager
+    def _counting_locked(path: Path, *args, **kwargs):
+        nonlocal obs_lock_attempts
+        if path == obs_path:
+            obs_lock_attempts += 1
+        with orig_locked(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(io, "_locked", _counting_locked)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -742,8 +758,9 @@ def test_owner_dead_publication_retries_durably_after_obs_lock_contention_and_st
         os.close(lock_fd)
 
     assert len(expired) == 3
-    # Shared deadline + per-store batching must NOT burn 3x LOCK_WAIT_SECONDS.
-    assert elapsed < 0.6, f"contended expiry publication took {elapsed:.2f}s"
+    # Shared deadline + per-store batching must NOT attempt 3 separate waits.
+    assert obs_lock_attempts == 1, f"expected 1 batched obs lock attempt, got {obs_lock_attempts}"
+    assert elapsed < 3.0, f"contended expiry publication took {elapsed:.2f}s"
     # Markers MUST still exist because observation publication has not succeeded yet!
     for idx in range(3):
         assert io._open_marker_path(state, "claude", "s-locked", f"edit-{idx}").exists()

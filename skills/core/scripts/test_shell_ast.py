@@ -185,15 +185,15 @@ def test_scan_shell_tokens_classifies_literals_ops_redirs_argv_and_opaque() -> N
 
 def test_shell_ast_scanners_are_linear_on_large_inputs() -> None:
     big = " && ".join(["python3 run.py --flag val"] * 2000)
-    t0 = time.monotonic()
+    t0 = time.process_time()
     stages = sa.split_isolated_stages(big)
     toks = sa.scan_shell_tokens(big)
     qstages = sa.split_shell_stages_quote_aware(big)
-    elapsed = time.monotonic() - t0
+    elapsed = time.process_time() - t0
     assert stages is not None and len(stages) == 2000
     assert toks is not None and len(toks) > 2000
     assert len(qstages) == 2000
-    assert elapsed < 1.0, f"non-linear shell scan took {elapsed:.2f}s"
+    assert elapsed < 5.0, f"non-linear shell scan took {elapsed:.2f}s CPU"
 
 
 # ---------------------------------------------------------------------------

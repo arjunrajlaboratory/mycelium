@@ -22,10 +22,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 import extract_data_lineage_event as lineage_event  # noqa: E402
 from extract_data_lineage_event import detect_scripts, is_analysis  # noqa: E402
 
-# See test_lineage_data_commands.py: linear growth is about 2x per doubling,
-# the regressions these tests caught were 4x to exponential; below the floor
-# a scan is too fast to judge. The only absolute bound is a sanity limit.
-SCALING_RATIO_LIMIT = 3.2
+# See test_lineage_data_commands.py: linear growth is about 4x across a 4x
+# size jump (n/4 -> n), while the quadratic/exponential regressions these tests
+# caught are 16x to exponential; below the floor a scan is too fast to judge.
+# The only absolute bound is a sanity limit.
+SCALING_RATIO_LIMIT = 9.0
 SCALING_FLOOR_SECONDS = 0.5
 SANITY_CPU_SECONDS = 60.0
 
@@ -33,14 +34,17 @@ SCANNED_PATTERNS = lineage_event.ANALYSIS_PATTERNS + lineage_event.RUNNER_PATTER
 
 
 def _timed(function, *args):
+    import gc
+
+    gc.collect()
     started = time.process_time()
     result = function(*args)
     return result, time.process_time() - started
 
 
 def _assert_linear(function, build, n: int, *args) -> None:
-    """CPU for ``function(build(n), *args)`` grows about linearly from n/2."""
-    small_input, large_input = build(n // 2), build(n)
+    """CPU for ``function(build(n), *args)`` grows about linearly from n/4."""
+    small_input, large_input = build(n // 4), build(n)
     smalls, larges = [], []
     for _ in range(3):  # interleaved, so a load spike cannot hit one side only
         smalls.append(_timed(function, small_input, *args)[1])

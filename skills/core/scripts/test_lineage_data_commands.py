@@ -38,14 +38,14 @@ EXTRACTOR = Path(__file__).parent / "extract_data_lineage_event.py"
 HOOKS_DIR = Path(__file__).resolve().parent.parent / "hooks"
 HOSTS = ["claude", "codex"]
 # Linear-scan tests assert how the scan SCALES, not how long it takes: CPU
-# seconds at size n against size n/2, measured in this process, interleaved,
-# best of three.
-# Linear growth is about 2x and the quadratic regressions these tests were
-# written for were 4x or far worse (58 s on 5,000 words). An absolute CPU
+# seconds at size n against size n/4 (4x growth), measured in this process,
+# interleaved, best of three.
+# Linear growth is about 4x and the quadratic regressions these tests were
+# written for are 16x or far worse (58 s on 5,000 words). An absolute CPU
 # bound (5 s) still failed on loaded CI runners at 5.3-12.7 s, so the only
 # absolute bound left is a generous sanity limit. Below the floor a scan is
 # too fast to judge, and a quadratic one at these sizes is never that fast.
-SCALING_RATIO_LIMIT = 3.2
+SCALING_RATIO_LIMIT = 9.0
 SCALING_FLOOR_SECONDS = 0.5
 SANITY_CPU_SECONDS = 60.0
 # Wall-clock bound for calls that must return rather than block (FIFOs).
@@ -767,16 +767,19 @@ def test_the_manifest_keeps_data_commands_apart_from_actions(tmp_path):
 
 def _timed_event(command: str, cwd: Path, bash_exit: int | None = 0):
     """Build the event and return it with the CPU seconds the scan used."""
+    import gc
+
+    gc.collect()
     started = time.process_time()
     event = _event(command, cwd, bash_exit)
     return event, time.process_time() - started
 
 
 def _assert_scans_linearly(build, n: int, cwd: Path):
-    """Scan ``build(n)`` and ``build(n // 2)``; require roughly linear growth
+    """Scan ``build(n)`` and ``build(n // 4)``; require roughly linear growth
     in CPU time (see SCALING_RATIO_LIMIT). Returns the event for ``build(n)``."""
     event, _ = _timed_event(build(n), cwd)
-    small_command, large_command = build(n // 2), build(n)
+    small_command, large_command = build(n // 4), build(n)
     smalls, larges = [], []
     for _ in range(3):  # interleaved, so a load spike cannot hit one side only
         smalls.append(_timed_event(small_command, cwd)[1])

@@ -5141,11 +5141,12 @@ def test_stdlib_review_probe(case: str) -> None:
 # The stdlib scan's bounds are asserted on how its CPU cost SCALES, with its
 # wall-clock deadline switched off so the deadline cannot hide the growth: a
 # tight wall-clock limit (1.5 s, once 0.5 s) failed on loaded CI runners. CPU
-# at size n against n/2, interleaved, best of three, must grow at most about
-# linearly (a quadratic or worse regression is 4x or far more); below the
-# floor a scan is too fast to judge. The only absolute bound is a sanity limit.
+# at size n against n/4 (4x growth), interleaved, best of three, must grow at
+# most roughly linearly (~4x, vs ~16x or worse for quadratic regressions);
+# below the floor a scan is too fast to judge. The only absolute bound is a
+# sanity limit.
 STDLIB_SANITY_SECONDS = 60.0
-STDLIB_SCALING_RATIO = 3.2
+STDLIB_SCALING_RATIO = 9.0
 STDLIB_SCALING_FLOOR = 0.5
 
 
@@ -5157,14 +5158,16 @@ def stdlib_no_deadline(monkeypatch):
 
 def _assert_scan_scales(build, n: int):
     """``build(size) -> (source, script_args)``; returns the result at n."""
+    import gc
     import time
 
     def cpu(case):
+        gc.collect()
         started = time.process_time()
         result = lineage_event._stdlib_static_io(*case)
         return result, time.process_time() - started
 
-    small_case, large_case = build(n // 2), build(n)
+    small_case, large_case = build(n // 4), build(n)
     smalls, larges, result = [], [], None
     for _ in range(3):  # interleaved, so a load spike cannot hit one side only
         smalls.append(cpu(small_case)[1])
@@ -5686,18 +5689,21 @@ def test_stdlib_framing_of_many_outside_paths_is_bounded(
     serial = itertools.count()
 
     def framed(count: int):
+        import gc
+
         repo = tmp_path / f"repo{next(serial)}"
         repo.mkdir()
         source = f"BASE = {str(out) + '/'!r}\n" + "".join(
             f"open(BASE + '{i:05}.csv', 'w').close()\n" for i in range(count))
         calls.clear()
+        gc.collect()
         started = time.process_time()
         _, _, outputs = _stdlib_event(repo, source)
         seconds = time.process_time() - started
         assert outputs == []
         return collections.Counter(calls), seconds
 
-    runs = [(framed(4000), framed(8000)) for _ in range(3)]  # interleaved
+    runs = [(framed(2000), framed(8000)) for _ in range(3)]  # interleaved 4x growth
     assert all(small[0] == large[0] for small, large in runs)
     small = min(pair[0][1] for pair in runs)
     large = min(pair[1][1] for pair in runs)
