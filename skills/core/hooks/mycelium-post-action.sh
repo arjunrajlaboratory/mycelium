@@ -64,26 +64,15 @@ DETECT_ARGS=(
   --bash-cmd "$COMMAND"
   --check-post-action
   --log-command
-  --mark-dvc-export
 )
 if [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]]; then
   DETECT_ARGS+=(--bash-exit "$BASH_EXIT")
 fi
-# On a pass the detector prints the run's label on line 1 (repo-relative paths
-# of verified scripts, never arguments) and optionally MYCELIUM_DVC_EXPORT=1
-# on line 2 when the command also proves an export_declared_steps invocation.
-if ! _DETECT_OUT=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
+# On a pass the detector prints the run's label for the session log: the
+# repo-relative paths of the scripts it verified, never arguments (the log is
+# committed). The label is ASCII; its formatting never changes the verdict.
+if ! LOG_COMMAND=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
   exit 0
-fi
-DVC_EXPORT_RAN=0
-if [[ "$_DETECT_OUT" == *$'\nMYCELIUM_DVC_EXPORT=1' ]]; then
-  DVC_EXPORT_RAN=1
-  LOG_COMMAND="${_DETECT_OUT%$'\nMYCELIUM_DVC_EXPORT=1'}"
-elif [[ "$_DETECT_OUT" == "MYCELIUM_DVC_EXPORT=1" ]]; then
-  DVC_EXPORT_RAN=1
-  LOG_COMMAND=""
-else
-  LOG_COMMAND="$_DETECT_OUT"
 fi
 LOG_COMMAND="${LOG_COMMAND//$'\n'/ }"
 # Bash 3.2 and 5 differ on a quoted quote in a replacement; a variable is portable.
@@ -180,7 +169,7 @@ if [[ "${MYCELIUM_BACKGROUND_LAUNCH:-0}" != 1 ]] \
     --state-dir "${MYCELIUM_SHARED_STATE_DIR:-$REPO_ROOT/.mycelium}" \
     --session-dir "$SESSION_CWD" \
     --baseline "$STATE_DIR/living-reminder-baseline.json" \
-    --session-baseline "$STATE_DIR/session-baseline.json" \
+    --session-baseline "$STATE_DIR/session-file-baseline.json" \
     --identity "$(mycelium_hook_host)" "$HOST_SESSION_ID" "$CALL_ID" >/dev/null 2>&1; then
   mycelium_note_recovered_work || true
 else
@@ -298,8 +287,11 @@ DVC_Q="[\"']"
 DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
 DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:];&|()]|$)'
 DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
+EXPORT_LAUNCHER_RE='(helper|mycelium_helper)\.py["'\'']?[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+[^[:space:];&|()]+|=[^[:space:];&|()]+)[[:space:]]+)?dvc([[:space:];&|()<>]|$)'
 if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
-  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE && "${DVC_EXPORT_RAN:-0}" != 1 ]]; then
+  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE \
+  && "$COMMAND" != *export_declared_steps.py* \
+  && ! "$COMMAND" =~ $EXPORT_LAUNCHER_RE ]]; then
   EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_shell_word "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
 fi
 

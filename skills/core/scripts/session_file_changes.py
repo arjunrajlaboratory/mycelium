@@ -2263,6 +2263,86 @@ def notes_during_bash(
             or own.pre_wall_ns - latest_bg_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
         ):
             return False
+        # Cross-host safety: Antigravity's edit observer excludes ordinary
+        # `.living/` edits from `calls.ndjson`. Fail closed if any Antigravity
+        # host state directory has a non-terminal turn, a `native-state.json`
+        # modified during (or within 2s before) this call's interval, or an
+        # unreadable/symlinked state tree.
+        ag_state_roots: list[Path] = []
+        seen_state_reals: set[str] = set()
+        for candidate_state in (state, repo_root / ".mycelium"):
+            if not os.path.lexists(candidate_state):
+                continue
+            try:
+                cs_info = os.lstat(candidate_state)
+            except OSError:
+                return False
+            if stat_module.S_ISLNK(cs_info.st_mode) or not stat_module.S_ISDIR(cs_info.st_mode):
+                return False
+            cs_real = os.path.realpath(candidate_state)
+            if cs_real not in seen_state_reals:
+                seen_state_reals.add(cs_real)
+                ag_state_roots.append(candidate_state)
+        ag_checked = 0
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        for ag_state_root in ag_state_roots:
+            for ag_host in ("antigravity", "antigravity-ide", "antigravity-app", "antigravity-cli"):
+                ag_root = ag_state_root / ag_host
+                if not os.path.lexists(ag_root):
+                    continue
+                if ag_root.is_symlink() or not ag_root.is_dir():
+                    return False
+                for entry in os.scandir(ag_root):
+                    if entry.is_symlink():
+                        return False
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    ag_checked += 1
+                    if ag_checked > 64:
+                        return False
+                    ns_path = Path(entry.path) / "native-state.json"
+                    if not os.path.lexists(ns_path):
+                        return False
+                    try:
+                        fd = os.open(ns_path, open_flags)
+                    except OSError:
+                        return False
+                    try:
+                        st = os.fstat(fd)
+                        if (
+                            not stat_module.S_ISREG(st.st_mode)
+                            or st.st_size > 8 * 1024 * 1024
+                        ):
+                            return False
+                        if st.st_mtime_ns >= own.pre_wall_ns - 2 * 10**9:
+                            return False
+                        with os.fdopen(fd, "rb") as fh:
+                            fd = -1
+                            raw_ns = fh.read(8 * 1024 * 1024 + 1)
+                        if len(raw_ns) > 8 * 1024 * 1024:
+                            return False
+                        ns_data = json.loads(raw_ns.decode("utf-8"))
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        return False
+                    finally:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    if not isinstance(ns_data, dict):
+                        return False
+                    turns = ns_data.get("turns")
+                    if not isinstance(turns, dict) or any(
+                        not isinstance(t, dict)
+                        or t.get("status") not in ("accepted", "incomplete")
+                        for t in turns.values()
+                    ):
+                        return False
         # If io_observer.post() already closed this interval (parallel PostToolUse),
         # refuse credit once any later call has started after own.post_seq.
         if own.post_seq is not None and any(

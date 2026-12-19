@@ -822,7 +822,7 @@ def test_antigravity_pre_tool_use_withholds_note_recovery_and_skips_unused_sidec
     (root / ".living").mkdir(parents=True)
     (root / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
     cid = "11111111-1111-1111-1111-111111111111"
-    state_dir = root / ".mycelium" / "antigravity" / cid
+    state_dir = root / ".mycelium" / "antigravity-ide" / cid
     state_dir.mkdir(parents=True)
     (state_dir / "native-state.json").write_text(
         json.dumps(
@@ -867,6 +867,70 @@ def test_antigravity_pre_tool_use_withholds_note_recovery_and_skips_unused_sidec
     assert not changes.notes_during_bash(
         root, "antigravity-ide", f"{cid}-turn-1", ag.observer_call_id(2)
     )
+
+    # Close the Antigravity command interval so the cross-host checks below
+    # isolate the Antigravity native-state.json gate rather than call overlap.
+    io.post(
+        root / ".mycelium", host="antigravity-ide", session=f"{cid}-turn-1",
+        call_id=ag.observer_call_id(2), tool="Bash", repo_root=root, outcome="success",
+    )
+
+    # Cross-host safety: while an Antigravity turn is active in `.mycelium/antigravity-ide/`,
+    # a concurrent Claude Bash call in the same checkout must not credit `.living/` changes
+    # (Antigravity's edit observer excludes `.living/` from `calls.ndjson`).
+    io.pre(
+        root / ".mycelium", host="claude", session="s-cross-active", call_id="c-cross-active", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    (root / ".living" / "learnings.md").write_text("v3 during active ag turn\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root, "claude", "s-cross-active", "c-cross-active")
+    io.post(
+        root / ".mycelium", host="claude", session="s-cross-active", call_id="c-cross-active",
+        tool="Bash", repo_root=root, outcome="success",
+    )
+
+    # Even if Antigravity closes its turn during the Claude call (updating native-state.json
+    # mtime inside the call's window), Claude must still fail closed.
+    io.pre(
+        root / ".mycelium", host="claude", session="s-cross-recent", call_id="c-cross-recent", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    ns_file = state_dir / "native-state.json"
+    ns_file.write_text(
+        json.dumps(
+            {
+                "schema": ag.STATE_SCHEMA,
+                "conversationId": cid,
+                "turns": {
+                    "1": {
+                        "status": "accepted",
+                        "actions": {},
+                        "retries": 0,
+                        "context": [],
+                        "uncertain": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / ".living" / "learnings.md").write_text("v4 closed mid-call\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root, "claude", "s-cross-recent", "c-cross-recent")
+    io.post(
+        root / ".mycelium", host="claude", session="s-cross-recent", call_id="c-cross-recent",
+        tool="Bash", repo_root=root, outcome="success",
+    )
+
+    # Once the accepted Antigravity turn's native-state.json is strictly older than
+    # the new Claude call's start window, clean non-overlapping recovery succeeds again.
+    old_ts = time.time() - 30.0
+    os.utime(ns_file, (old_ts, old_ts))
+    io.pre(
+        root / ".mycelium", host="claude", session="s-cross-after", call_id="c-cross-after", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    (root / ".living" / "learnings.md").write_text("v5 after ag finished\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, "claude", "s-cross-after", "c-cross-after")
 
 
 def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_notes(

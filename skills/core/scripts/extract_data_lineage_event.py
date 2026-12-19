@@ -551,6 +551,9 @@ def _is_verified_helper_launcher_call(
     token = arg_match.group("bare") or arg_match.group("dq") or arg_match.group("sq") or ""
     if not token:
         return False
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     import mycelium_helper as _mh
 
     if token not in _mh.LAUNCHER_META_FLAGS and _mh.normalize_helper_name(token) is None:
@@ -15368,248 +15371,6 @@ def _detection_passes_post_action(
     return bool(inline_source)
 
 
-def _is_dvc_export_argv(
-    shell_cmd: str, masked_shell: str, arg_start: int
-) -> tuple[bool, str | None, int]:
-    """Return ``(True, root_arg, seg_end)`` when the simple-command argv starting
-    at ``arg_start`` selects ``export_declared_steps`` DVC export mode
-    (``[--root <dir>] dvc``), scanning only until the simple command's end
-    using the pre-masked command text (O(1) per call in total command length).
-    Preserves descriptor duplication such as ``2>&1`` and ``&>/dev/null``."""
-    n = len(shell_cmd)
-    end = n
-    idx = arg_start
-    while idx < n:
-        ch = masked_shell[idx]
-        if ch in ";|\n()":
-            end = idx
-            break
-        if ch == "&":
-            # Keep `>&`, `<&`, and `&>` redirections inside the simple command.
-            prev = masked_shell[idx - 1] if idx > arg_start else ""
-            nxt = masked_shell[idx + 1] if idx + 1 < n else ""
-            if prev not in (">", "<") and nxt != ">":
-                end = idx
-                break
-        if ch == "#" and (idx == arg_start or masked_shell[idx - 1] in " \t"):
-            end = idx
-            break
-        idx += 1
-    segment = shell_cmd[arg_start:end]
-    decoded = _simple_command_words(segment)
-    if decoded is None:
-        return False, None, end
-    words, _redirs = decoded
-    if any(w in ("-h", "--help", "--version") for w in words):
-        return False, None, end
-    widx = 0
-    root_arg: str | None = None
-    saw_root = False
-    positionals: list[str] = []
-    while widx < len(words):
-        w = words[widx]
-        if w == "--root":
-            if saw_root or widx + 1 >= len(words):
-                return False, None, end
-            root_arg = words[widx + 1]
-            saw_root = True
-            widx += 2
-            continue
-        if w.startswith("--root="):
-            if saw_root or len(w) <= len("--root="):
-                return False, None, end
-            root_arg = w[len("--root=") :]
-            saw_root = True
-            widx += 1
-            continue
-        if w.startswith("-"):
-            return False, None, end
-        positionals.append(w)
-        widx += 1
-    if positionals != ["dvc"]:
-        return False, None, end
-    if root_arg is not None and any(ch in root_arg for ch in ("$", "`", "\0")):
-        return False, None, end
-    return True, root_arg, end
-
-
-def _export_root_matches_repo(
-    root_arg: str | None, effective_cwd: Path, target_repo: Path
-) -> bool:
-    """True when the exporter's `--root` (defaulting to `effective_cwd`) resolves
-    to the same repository root as ``target_repo``."""
-    import mycelium_guards
-
-    raw_candidate = (
-        (Path(root_arg) if os.path.isabs(root_arg) else (effective_cwd / root_arg))
-        if root_arg is not None
-        else effective_cwd
-    )
-    try:
-        candidate = Path(os.path.realpath(raw_candidate))
-    except OSError:
-        return False
-    if mycelium_guards.same_file(candidate, target_repo) is True:
-        return True
-    if root_arg is None:
-        resolved_root = _project_root(str(candidate))
-        if resolved_root is not None and mycelium_guards.same_file(resolved_root, target_repo) is True:
-            return True
-    return False
-
-
-def _is_dvc_run_invocation(inv: dict[str, Any] | None, bash_cmd: str) -> bool:
-    """True when a proven post-action invocation is a DVC execution (`dvc repro`,
-    `dvc exp run`, `dvc stage add`, or `python -m dvc repro`)."""
-    if not isinstance(inv, dict) or not isinstance(inv.get("offset"), int):
-        return False
-    if inv.get("kind") == "module":
-        return inv.get("script_word") == "dvc"
-    if inv.get("kind") == "runner":
-        entry = str(inv.get("runner_entry") or "")
-        if entry == "dvc.yaml" or entry.endswith("/dvc.yaml"):
-            return True
-        off = inv["offset"]
-        if 0 <= off < len(bash_cmd):
-            head = bash_cmd[off:].lstrip().split(None, 1)
-            if head and Path(head[0].strip("\"'")).name == "dvc":
-                return True
-    return False
-
-
-def _command_invokes_dvc_export(
-    bash_cmd: str,
-    cwd: Path,
-    bash_exit: int | None,
-    *,
-    after_offset: int = -1,
-    repo_root: Path | None = None,
-) -> bool:
-    """True when ``bash_cmd`` contains a proven-executed Python invocation of
-    ``export_declared_steps`` in DVC export mode targeting ``repo_root``,
-    occurring after ``after_offset``, with no explicit nonzero exit status."""
-    if bash_exit is not None and bash_exit != 0:
-        return False
-    shell_cmd = _shell_text_for_execution_proof(bash_cmd)
-    if shell_cmd is None:
-        return False
-    masked_shell = _unquoted_shell_text(shell_cmd)
-    if masked_shell is None or len(masked_shell) != len(shell_cmd):
-        return False
-    target_repo = repo_root if repo_root is not None else Path(_project_root(str(cwd)) or cwd)
-    check_exit = 0 if bash_exit is None else bash_exit
-
-    def _stage_proven(match_start: int, arg_start: int, seg_end: int) -> bool:
-        # Strip only the validated exporter's own trailing redirections (such as
-        # `2>&1`) when proving execution so `&` inside `>&` is not misread by
-        # `_shell_tokens` as a background operator, while keeping all enclosing
-        # and surrounding shell structure intact.
-        cleaned = shell_cmd[:arg_start] + " dvc" + shell_cmd[seg_end:]
-        return _match_is_proven_executed(cleaned, match_start, check_exit, cwd)
-
-    for m in _scan_word_pattern(RX_PYTHON_SCRIPT_PATH, shell_cmd):
-        if after_offset >= 0 and m.start() <= after_offset:
-            continue
-        if not _match_has_expected_executable(m, RX_PYTHON_SCRIPT_PATH):
-            continue
-        effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
-        if effective_cwd is None:
-            continue
-        path_word = m.group("path")
-        try:
-            path_words = shlex.split(path_word, comments=False, posix=True)
-        except ValueError:
-            continue
-        if len(path_words) != 1:
-            continue
-        raw_path = path_words[0]
-        if raw_path.endswith("/export_declared_steps.py") or raw_path == "export_declared_steps.py":
-            ok_argv, root_arg, seg_end = _is_dvc_export_argv(shell_cmd, masked_shell, m.end("path"))
-            if (
-                ok_argv
-                and _export_root_matches_repo(root_arg, effective_cwd, target_repo)
-                and _stage_proven(m.start(), m.end("path"), seg_end)
-            ):
-                return True
-            continue
-        if "$" in raw_path:
-            via_var = _variable_script_path(
-                bash_cmd,
-                m.start(),
-                raw_path,
-                effective_cwd,
-                command_cwd=cwd,
-                raw_word=path_word,
-                operand_end=m.end("path"),
-            )
-            if (
-                via_var is not None
-                and via_var.name == "export_declared_steps.py"
-                and _is_managed_utility_path(via_var)
-            ):
-                ok_argv, root_arg, seg_end = _is_dvc_export_argv(
-                    shell_cmd, masked_shell, m.end("path")
-                )
-                if (
-                    ok_argv
-                    and _export_root_matches_repo(root_arg, effective_cwd, target_repo)
-                    and _stage_proven(m.start(), m.end("path"), seg_end)
-                ):
-                    return True
-        _, prefix_cwd_modeled = _effective_cwd_state(shell_cmd, m.start(), cwd)
-        cwd_unknown = _effective_cwd_unknown(shell_cmd, m.start(), cwd)
-        expanded = None
-        if prefix_cwd_modeled and not cwd_unknown:
-            expanded = _accessor_expanded_script_path(path_word, raw_path, effective_cwd)
-        if expanded is not None and expanded.name == "export_declared_steps.py":
-            ok_argv, root_arg, seg_end = _is_dvc_export_argv(shell_cmd, masked_shell, m.end("path"))
-            if (
-                ok_argv
-                and _export_root_matches_repo(root_arg, effective_cwd, target_repo)
-                and _stage_proven(m.start(), m.end("path"), seg_end)
-            ):
-                return True
-            continue
-        unresolved = expanded if expanded is not None else Path(raw_path)
-        if not unresolved.is_absolute():
-            if cwd_unknown:
-                continue
-            unresolved = effective_cwd / unresolved
-        arg_match = _HELPER_LAUNCHER_FIRST_ARG_RX.match(shell_cmd, m.end("path"))
-        if not arg_match:
-            continue
-        token = arg_match.group("bare") or arg_match.group("dq") or arg_match.group("sq") or ""
-        import mycelium_helper as _mh
-
-        if _mh.normalize_helper_name(token) != "export_declared_steps":
-            continue
-        ok_argv, root_arg, seg_end = _is_dvc_export_argv(shell_cmd, masked_shell, arg_match.end())
-        if (
-            not ok_argv
-            or not _export_root_matches_repo(root_arg, effective_cwd, target_repo)
-            or not _stage_proven(m.start(), arg_match.end(), seg_end)
-        ):
-            continue
-        if unresolved.name == "mycelium_helper.py":
-            try:
-                if _is_managed_utility_path(Path(os.path.realpath(unresolved))):
-                    return True
-            except ValueError:
-                pass
-        if (
-            not _has_unquoted_glob_or_tilde(path_word)
-            and not _expansion(path_word)[0]
-            and _is_verified_helper_launcher_call(
-                unresolved,
-                shell_cmd,
-                m.end("path"),
-                cwd_modeled=prefix_cwd_modeled and not cwd_unknown,
-            )
-        ):
-            return True
-    return False
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cwd", required=True)
@@ -15641,15 +15402,6 @@ def main() -> int:
             "With --check-post-action: when the check passes, print the run's "
             "label for the session log the hook appends to: the repo-relative "
             "paths of the verified scripts, never arguments, in ASCII."
-        ),
-    )
-    ap.add_argument(
-        "--mark-dvc-export",
-        action="store_true",
-        help=(
-            "With --check-post-action --log-command: append a second line "
-            "'MYCELIUM_DVC_EXPORT=1' when the command also proves an "
-            "export_declared_steps invocation."
         ),
     )
     ap.add_argument(
@@ -15743,24 +15495,6 @@ def main() -> int:
         if matched:
             if args.check_post_action and args.log_command:
                 _print_session_log_label(matched, cwd, matched_invs)
-                if args.mark_dvc_export:
-                    last_dvc_offset = max(
-                        (
-                            inv["offset"]
-                            for inv in matched_invs
-                            if _is_dvc_run_invocation(inv, args.bash_cmd)
-                        ),
-                        default=-1,
-                    )
-                    target_root = Path(args.repo_root) if args.repo_root else None
-                    if _command_invokes_dvc_export(
-                        args.bash_cmd,
-                        cwd,
-                        args.bash_exit,
-                        after_offset=last_dvc_offset,
-                        repo_root=target_root,
-                    ):
-                        print("MYCELIUM_DVC_EXPORT=1")
             # The tracker reopens and runs the owned extraction next; it
             # proves inputs against the retired snapshot and deletes it.
             return 0

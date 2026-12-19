@@ -389,26 +389,30 @@ def test_helper_fallback_scan_stays_linear_on_repeated_quoted_args(tmp_path: Pat
     if times[400] > 0.002:
         assert times[1600] / times[400] < 8.0, times
 
-    # Export-check scan on repeated non-matching exporter lines also stays linear.
-    export_times: dict[int, float] = {}
-    for n in (150, 600):
-        cmd = "dvc repro\n" + "python3 export_declared_steps.py snakemake\n" * n
-        best = float("inf")
-        for _ in range(3):
-            t0 = time.process_time()
-            assert ev._command_invokes_dvc_export(cmd, repo, 0) is False
-            best = min(best, time.process_time() - t0)
-        export_times[n] = best
-    assert export_times[600] < 0.5, export_times
-    if export_times[150] > 0.002:
-        assert export_times[600] / export_times[150] < 8.0, export_times
+    # Extractor helper-launcher recognition must also work under PYTHONSAFEPATH=1.
+    safe_env = dict(os.environ, PYTHONSAFEPATH="1")
+    safe_proc = subprocess.run(
+        [
+            sys.executable,
+            str(EXTRACTOR),
+            "--cwd", str(repo),
+            "--ts", "2026-12-19T12:00:00Z",
+            "--bash-cmd", "python3 .mycelium/helper.py claim_ledger verify",
+            "--bash-exit", "0",
+            "--repo-root", str(repo),
+            "--check-execution",
+        ],
+        capture_output=True, text=True, env=safe_env, timeout=30, check=False,
+    )
+    assert safe_proc.returncode == 1, safe_proc.stderr
 
 
 def test_lineage_index_wrapper_proof_accepts_verified_launcher_and_rejects_tampered(
     tmp_path: Path,
 ) -> None:
     """Shared contract: DVC wrappers exporting via verified `.mycelium/helper.py` remain joinable
-    through production `li.load()` (with string `self.root_real`), while unverified dispatchers fail closed."""
+    through production `li.load()` (with string `self.root_real`) respecting launch cwd,
+    while unverified dispatchers and mismatched subdirs fail closed."""
     import hashlib
     import lineage_index as li
 
@@ -426,16 +430,42 @@ def test_lineage_index_wrapper_proof_accepts_verified_launcher_and_rejects_tampe
     (repo / "run.sh").write_text(wrapper_text, encoding="utf-8")
     wrapper_sha = hashlib.sha256(wrapper_text.encode("utf-8")).hexdigest()
     idx = li.load(repo, write=False)
+    base_ev = {
+        "script": "run.sh",
+        "script_sha256": wrapper_sha,
+        "script_sha256_origin": "pre-run-proven",
+        "call_isolation": "single-stage",
+        "cwd": str(repo),
+        "step": {"argv": []},
+    }
+    assert idx._event_wrapper_ran_tool(base_ev, "dvc", "dvc.yaml") is True
+    # Same wrapper launched from a subdirectory (`cd analysis && bash ../run.sh`) must NOT
+    # resolve relative `.mycelium/helper.py` or `dvc.yaml` against the repository root.
+    assert idx._event_wrapper_ran_tool(
+        {**base_ev, "cwd": str(repo / "analysis")}, "dvc", "dvc.yaml"
+    ) is False
+    # Unknown launch cwd (`cwd: None`) fails closed.
+    assert idx._event_wrapper_ran_tool(
+        {**base_ev, "cwd": None}, "dvc", "dvc.yaml"
+    ) is False
+    # Wrapper launched from `analysis/` using `../.mycelium/helper.py` verifies cleanly.
+    sub_wrapper = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "dvc repro dvc.yaml\n"
+        "python3 ../.mycelium/helper.py export_declared_steps dvc\n"
+    )
+    (repo / "analysis" / "run.sh").write_text(sub_wrapper, encoding="utf-8")
+    sub_sha = hashlib.sha256(sub_wrapper.encode("utf-8")).hexdigest()
     assert idx._event_wrapper_ran_tool(
         {
-            "script": "run.sh",
-            "script_sha256": wrapper_sha,
-            "script_sha256_origin": "pre-run-proven",
-            "call_isolation": "single-stage",
-            "step": {"argv": []},
+            **base_ev,
+            "script": "analysis/run.sh",
+            "script_sha256": sub_sha,
+            "cwd": str(repo / "analysis"),
         },
         "dvc",
-        "dvc.yaml",
+        "analysis/dvc.yaml",
     ) is True
     # Unverified local mycelium_helper.py path (not under a verified plugin root) fails closed.
     fake_wrapper = wrapper_text.replace(

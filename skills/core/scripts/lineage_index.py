@@ -363,6 +363,7 @@ def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: 
         "ts": record.get("ts"),
         "ts_ns": record.get("ts_ns"),
         "script": record.get("script"),
+        **({"cwd": record.get("cwd")} if "cwd" in record else {}),
         "bash_exit": record.get("bash_exit"),
         "tool_outcome": record.get("tool_outcome"),
         "observation_id": record.get("observation_id"),
@@ -1001,6 +1002,9 @@ def _is_export_declared_steps_cmd(
     else:
         if len(words) < 4 or words[2][1] != "literal":
             return False
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
         import extract_data_lineage_event as _ex
         import mycelium_helper as _mh
 
@@ -1467,6 +1471,7 @@ def _wrapper_runs_tool(
     script_args: list[str] | None = None,
     *,
     repo_root: Path | None = None,
+    launch_cwd: str | None = "",
 ) -> bool:
     """Whether verified shell wrapper ``script_text`` is a strictly unconditional,
     single-purpose wrapper invoking ``tool`` for ``workflow_file`` (and ``step_name``).
@@ -1518,7 +1523,7 @@ def _wrapper_runs_tool(
         statements.append((prec_op, cur))
 
     script_dir = posixpath.dirname(script_rel)
-    cwd: str | None = ""
+    cwd: str | None = launch_cwd
     dir_vars: dict[str, str] = {}
 
     for stmt_idx, (p_op, words) in enumerate(statements):
@@ -2189,7 +2194,26 @@ class Index:
             if raw_sargs is not None:
                 script_args = raw_sargs
         args_key = tuple(script_args) if script_args is not None else None
-        memo_key = (script_rel, script_sha, tool, workflow_file, step_name, args_key)
+        if "cwd" in ev:
+            raw_cwd = ev.get("cwd")
+            if not isinstance(raw_cwd, str) or not raw_cwd or "\0" in raw_cwd:
+                launch_cwd: str | None = None
+            elif os.path.isabs(raw_cwd):
+                cand_cwd = os.path.realpath(raw_cwd)
+                if cand_cwd == self.root_real:
+                    launch_cwd = ""
+                else:
+                    prefix = self.root_real.rstrip(os.sep) + os.sep
+                    launch_cwd = (
+                        cand_cwd[len(prefix):].replace(os.sep, "/")
+                        if cand_cwd.startswith(prefix)
+                        else None
+                    )
+            else:
+                launch_cwd = "" if raw_cwd in (".", "./") else _declared_path(raw_cwd)
+        else:
+            launch_cwd = ""
+        memo_key = (script_rel, script_sha, tool, workflow_file, step_name, args_key, launch_cwd)
         cached = self._wrapper_runs_memo.get(memo_key)
         if cached is not None:
             return cached
@@ -2208,6 +2232,7 @@ class Index:
                 step_name,
                 script_args,
                 repo_root=Path(self.root_real),
+                launch_cwd=launch_cwd,
             )
             if text is not None
             else False

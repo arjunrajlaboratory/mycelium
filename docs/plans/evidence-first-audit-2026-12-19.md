@@ -152,7 +152,7 @@ reflection files under `.living/`):
 Hashing `.living/` reflection files is fast (< 0.7 ms p95), but embedding the
 full `note_hashes` dictionary inline on every `pre` line of `calls.ndjson`
 roughly **2.6×** inflates every foreground Bash journal entry. Storing the
-per-call note snapshot in a disposable sidecar under `.mycelium/io/pre/` keeps
+per-call note snapshot in a disposable sidecar under `.mycelium/io/notes/` keeps
 `calls.ndjson` size unchanged while preserving exact per-file hash comparison.
 
 ---
