@@ -8,6 +8,10 @@
 
 set -euo pipefail
 
+# Wait for knowledge_audit.py inside health hooks (matching conftest.py) so
+# detached audit children cannot outlive a test and race with temp-dir cleanup.
+export MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1
+
 PASS=0
 FAIL=0
 # tests/ is at skills/core/tests/ — go up to mycelium root (3 levels)
@@ -38,6 +42,19 @@ make_repo() {
 make_living() {
   local repo="$1"
   mkdir -p "$repo/.living/log" "$repo/.living/findings"
+}
+
+safe_rm_rf() {
+  local target="${1:-}"
+  [ -n "$target" ] && [ "$target" != "/" ] || return 0
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    rm -rf "$target" 2>/dev/null && return 0
+    sleep 0.05
+  done
+  local err
+  err=$(rm -rf "$target" 2>&1) && return 0
+  fail "cleanup" "failed to remove $target: $err"
 }
 
 # Write N ### entries to a learnings.md (appends or creates)
@@ -125,7 +142,7 @@ echo "TEST 1: counts-only creates INDEX.md with correct counts, updates on chang
       fail "T1" "initial counts wrong — expected 5 entries / 3 entries / 2 sections"
     fi
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -175,7 +192,7 @@ INDEX_EOF
   else
     fail "T2" "KNOWLEDGE SUMMARY was modified by --counts-only"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -227,7 +244,7 @@ SUMMARY_EOF
       fail "T3" "output is not valid JSON: $(echo "$HOOK_OUTPUT" | head -c 200)"
     fi
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -272,7 +289,7 @@ echo "TEST 4: Read tracker logs only .living/ reads"
       fail "T4" "expected 5 .living/ entries, got $LINE_COUNT; all_living=$ALL_LIVING"
     fi
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -293,7 +310,7 @@ echo "TEST 5: Full pipeline sequence — empty → populate → summarize → co
   CONTENT_0=$(cat "$REPO/.living/INDEX.md")
   if ! echo "$CONTENT_0" | grep -q "<!-- BEGIN QUICK REFERENCE -->"; then
     fail "T5" "step 1: INDEX.md missing quick reference sentinel"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
@@ -306,7 +323,7 @@ echo "TEST 5: Full pipeline sequence — empty → populate → summarize → co
 
   if ! echo "$CONTENT_10" | grep -q "10 entries"; then
     fail "T5" "step 2: expected 10 learnings entries"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
@@ -337,7 +354,7 @@ SUMBLK_EOF
   else
     fail "T5" "final INDEX.md missing expected content"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -365,13 +382,13 @@ LEGACY_EOF
 
   if ! echo "$CONTENT_1" | grep -q "<!-- BEGIN QUICK REFERENCE -->"; then
     fail "T6" "sentinels not added after migration"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
   if ! echo "$CONTENT_1" | grep -q "4 entries"; then
     fail "T6" "stale count not replaced (still shows 99?)"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
@@ -385,7 +402,7 @@ LEGACY_EOF
   else
     fail "T6" "second run changed content (not idempotent)"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -425,7 +442,7 @@ echo "TEST 7: Concurrent --counts-only runs don't corrupt INDEX.md"
   else
     fail "T7" "concurrent corruption detected: BEGIN=$QR_BEGIN_COUNT END=$QR_END_COUNT counts=$(echo "$CONTENT" | grep 'entries')"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -454,7 +471,7 @@ echo "TEST 8: Health hook with missing .living/ → valid JSON output"
       fail "T8" "hook produced non-JSON output: $(echo "$HOOK_OUTPUT" | head -c 200)"
     fi
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -490,7 +507,7 @@ echo "TEST 9: Read tracker accumulates entries across multiple sessions"
   else
     fail "T9" "expected 3 then 7, got $AFTER_SESSION1 then $AFTER_SESSION2"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -555,7 +572,7 @@ echo "TEST 10: Realistic project structure — all directories and counts verifi
   else
     fail "T10" "$CHECKS_PASSED/5 checks passed. Content:\n$(echo "$CONTENT" | grep -E 'entries|sections|sessions|findings' | head -10)"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -618,14 +635,14 @@ echo "TEST 12: 1000-entry stress — counts, large note, snippet sampling, promp
 
   if ! echo "$CONTENT" | grep -q "1000 entries"; then
     fail "T12a" "expected '1000 entries' in INDEX.md"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
 
   if ! echo "$CONTENT" | grep -q "large — read selectively"; then
     fail "T12b" "expected '(large — read selectively)' annotation for 1000-entry file"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
@@ -647,14 +664,14 @@ print(f'{count} {first_header}')
 
   if [ "$SNIPPET_COUNT" -gt 500 ]; then
     fail "T12c" "extract_entry_snippets returned $SNIPPET_COUNT > 500 entries"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
 
   if ! echo "$FIRST_HEADER" | grep -q "Stress Entry 1000"; then
     fail "T12d" "expected newest entry first (Stress Entry 1000), got: $FIRST_HEADER"
-    rm -rf "$REPO"
+    safe_rm_rf "$REPO"
     # shellcheck disable=SC2104
     continue 2>/dev/null || true
   fi
@@ -691,7 +708,7 @@ else:
   else
     fail "T12e" "prompt checks failed: $PROMPT_RESULT"
   fi
-  rm -rf "$REPO"
+  safe_rm_rf "$REPO"
 }
 
 # ─────────────────────────────────────────────────────────────────

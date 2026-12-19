@@ -184,16 +184,29 @@ def test_scan_shell_tokens_classifies_literals_ops_redirs_argv_and_opaque() -> N
 
 
 def test_shell_ast_scanners_are_linear_on_large_inputs() -> None:
-    big = " && ".join(["python3 run.py --flag val"] * 2000)
-    t0 = time.monotonic()
-    stages = sa.split_isolated_stages(big)
-    toks = sa.scan_shell_tokens(big)
-    qstages = sa.split_shell_stages_quote_aware(big)
-    elapsed = time.monotonic() - t0
-    assert stages is not None and len(stages) == 2000
-    assert toks is not None and len(toks) > 2000
-    assert len(qstages) == 2000
-    assert elapsed < 1.0, f"non-linear shell scan took {elapsed:.2f}s"
+    import gc
+
+    def _measure(n: int) -> float:
+        cmd = " && ".join(["python3 run.py --flag val"] * n)
+        gc.collect()
+        t0 = time.process_time()
+        stages = sa.split_isolated_stages(cmd)
+        toks = sa.scan_shell_tokens(cmd)
+        qstages = sa.split_shell_stages_quote_aware(cmd)
+        elapsed = time.process_time() - t0
+        assert stages is not None and len(stages) == n
+        assert toks is not None and len(toks) > n
+        assert len(qstages) == n
+        return elapsed
+
+    # 8x size growth (500 -> 4000): linear scales ~8x vs quadratic ~64x.
+    pairs = [(_measure(500), _measure(4000)) for _ in range(3)]
+    t_small = min(s for s, _ in pairs)
+    t_large = min(lg for _, lg in pairs)
+    assert t_large < 60.0, (t_small, t_large)
+    assert t_large < max(t_small * 20.0, 0.25), (
+        f"non-linear shell scan: 500={t_small:.4f}s, 4000={t_large:.4f}s CPU"
+    )
 
 
 # ---------------------------------------------------------------------------

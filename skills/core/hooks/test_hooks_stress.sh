@@ -7,6 +7,10 @@
 
 set -euo pipefail
 
+# Wait for knowledge_audit.py inside health hooks (matching conftest.py) so
+# detached audit children cannot outlive a test and race with temp-dir cleanup.
+export MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 READ_TRACKER_HOOK="$HERE/mycelium-read-tracker.sh"
 HEALTH_HOOK="$HERE/mycelium-health.sh"
@@ -50,8 +54,21 @@ setup_test_env() {
   printf "# Conventions\n\n## Conv 1\nDetails.\n" > "$TEST_DIR/.living/conventions.md"
 }
 
+safe_rm_rf() {
+  local target="${1:-}"
+  [ -n "$target" ] && [ "$target" != "/" ] || return 0
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    rm -rf "$target" 2>/dev/null && return 0
+    sleep 0.05
+  done
+  local err
+  err=$(rm -rf "$target" 2>&1) && return 0
+  fail "cleanup failed for $target" "$err"
+}
+
 cleanup_test_env() {
-  rm -rf "$TEST_DIR"
+  safe_rm_rf "$TEST_DIR"
   unset TEST_DIR
 }
 
@@ -264,7 +281,7 @@ echo "TEST 9: Not in a git repo → silent exit"
     fail "No git repo → unexpected result" \
       "exit=$RT_EXIT log_exists=$([ -f "$LOG" ] && echo yes || echo no)"
   fi
-  rm -rf "$NO_GIT_DIR"
+  safe_rm_rf "$NO_GIT_DIR"
 }
 
 # ── TEST 10: Path containing ".living" as substring but not as directory ──────
@@ -917,7 +934,7 @@ setup_fake_home() {
 }
 
 cleanup_fake_home() {
-  rm -rf "$FAKE_HOME"
+  safe_rm_rf "$FAKE_HOME"
   unset FAKE_HOME LAST_AUDIT
 }
 

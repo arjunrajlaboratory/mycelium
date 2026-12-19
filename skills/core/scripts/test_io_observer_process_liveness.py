@@ -729,27 +729,66 @@ def test_owner_dead_publication_retries_durably_after_obs_lock_contention_and_st
     obs_path = io.observations_path(state, "claude", "s-locked")
     obs_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = obs_path.with_name(obs_path.name + ".lock")
+    # Drive io._locked and the shared expiry budget with a simulated clock (as
+    # in test_io_observer_calls._Clock) so scheduler pauses never cause
+    # _publish_expired to skip the lock or inflate wall-clock wait measurements.
+    import contextlib
+
+    class _Clock:
+        def __init__(self, *, sleep_limit: float = 1.0) -> None:
+            self.slept = 0.0
+            self.sleep_limit = sleep_limit
+            self._base = time.monotonic()
+
+        def monotonic(self) -> float:
+            return self._base + self.slept
+
+        def sleep(self, seconds: float) -> None:
+            self.slept += seconds
+            if self.slept > self.sleep_limit:
+                raise AssertionError(f"waited {self.slept:.2f}s of simulated time")
+
+        def __getattr__(self, name: str):
+            return getattr(time, name)
+
+    clock = _Clock(sleep_limit=1.0)
+    monkeypatch.setattr(io, "time", clock)
+
+    orig_locked = io._locked
+    obs_lock_attempts = 0
+
+    @contextlib.contextmanager
+    def _counting_locked(path: Path, *args, **kwargs):
+        nonlocal obs_lock_attempts
+        if path == obs_path:
+            obs_lock_attempts += 1
+        with orig_locked(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(io, "_locked", _counting_locked)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        t0 = time.monotonic()
         _, _, expired = io.journal_event(
             state, "pre", "trigger-contended", host="claude", session="s-other", tool="Bash",
         )
-        elapsed = time.monotonic() - t0
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
 
     assert len(expired) == 3
-    # Shared deadline + per-store batching must NOT burn 3x LOCK_WAIT_SECONDS.
-    assert elapsed < 0.6, f"contended expiry publication took {elapsed:.2f}s"
+    # Shared deadline + per-store batching must make ONE wait within the 0.25s budget
+    # (never 3 separate waits, and never skipped due to scheduling pauses).
+    assert obs_lock_attempts == 1, f"expected 1 batched obs lock attempt, got {obs_lock_attempts}"
+    assert 0.25 <= clock.slept < 0.35, f"expected one ~0.25s budgeted wait, slept {clock.slept:.3f}s"
     # Markers MUST still exist because observation publication has not succeeded yet!
     for idx in range(3):
         assert io._open_marker_path(state, "claude", "s-locked", f"edit-{idx}").exists()
 
     # Now lock is free -> next journal_event retries and publishes all 3 durably and clears markers!
+    slept_before_retry = clock.slept
     io.journal_event(state, "pre", "trigger-retry", host="claude", session="s-other", tool="Bash")
+    assert clock.slept == slept_before_retry
     records = [json.loads(line) for line in obs_path.read_text().splitlines() if line.strip()]
     assert sorted(r["observation_id"] for r in records) == [
         "claude:edit-0", "claude:edit-1", "claude:edit-2"

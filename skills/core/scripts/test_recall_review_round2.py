@@ -231,19 +231,167 @@ def test_choice_is_rolled_back_when_the_settings_write_fails(repo: Path, monkeyp
 # --- the choice file is read at most 4 KB ----------------------------------------------
 
 
-def test_oversized_choice_file_is_read_no_further(repo: Path, capsys: pytest.CaptureFixture) -> None:
+def test_oversized_choice_file_is_read_no_further(
+    repo: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     big = 256 * 1024 * 1024
-    with _choice(repo).open("wb") as fh:  # sparse: cheap to make, slow to read whole
+    choice_path = _choice(repo)
+    with choice_path.open("wb") as fh:  # sparse: cheap to make, slow to read whole
         fh.seek(big)
         fh.write(b'{"active_recall": true}\n')
-    t0 = time.monotonic()
+
+    # Measure exact bytes read from the choice file rather than relying on I/O timing.
+    orig_open = Path.open
+    target_resolved = choice_path.resolve()
+    bytes_read_calls: list[int] = []
+
+    class _CountingFile:
+        def __init__(self, wrapped) -> None:
+            self._wrapped = wrapped
+            self.bytes_read = 0
+
+        def read(self, size: int = -1):
+            data = self._wrapped.read(size)
+            self.bytes_read += len(data)
+            return data
+
+        def read1(self, size: int = -1):
+            data = self._wrapped.read1(size)
+            self.bytes_read += len(data)
+            return data
+
+        def readline(self, size: int = -1):
+            data = self._wrapped.readline(size)
+            self.bytes_read += len(data)
+            return data
+
+        def readlines(self, hint: int = -1):
+            lines = self._wrapped.readlines(hint)
+            self.bytes_read += sum(len(line) for line in lines)
+            return lines
+
+        def readinto(self, buf):
+            n = self._wrapped.readinto(buf)
+            if n:
+                self.bytes_read += n
+            return n
+
+        def __iter__(self):
+            for line in self._wrapped:
+                self.bytes_read += len(line)
+                yield line
+
+        def __enter__(self):
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            bytes_read_calls.append(self.bytes_read)
+            return self._wrapped.__exit__(*exc)
+
+        def __getattr__(self, name: str):
+            return getattr(self._wrapped, name)
+
+    def _counting_open(self: Path, *args, **kwargs):
+        fh = orig_open(self, *args, **kwargs)
+        try:
+            if self.resolve() == target_resolved:
+                return _CountingFile(fh)
+        except OSError:
+            pass
+        return fh
+
+    monkeypatch.setattr(Path, "open", _counting_open)
     assert ar.repo_opted_out(repo) is True  # malformed: off
-    assert time.monotonic() - t0 < 0.5
     assert ar.repo_opted_out(repo, warn=True) is True
     assert "larger than 4096 bytes" in capsys.readouterr().err
-    t0 = time.monotonic()
-    proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big", "cwd": str(repo),
-                      "prompt": PROMPT}, repo)
-    elapsed = time.monotonic() - t0
-    assert proc.returncode == 0 and "L-1" not in proc.stdout
-    assert elapsed < 3, elapsed
+    assert len(bytes_read_calls) == 2
+    assert all(0 < n <= ar.ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1 for n in bytes_read_calls), (
+        f"expected bounded reads <= {ar.ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1} bytes, got {bytes_read_calls}"
+    )
+
+    # Verify the shell hook's independent choice-file read bound on BOTH:
+    # (1) a 512 MiB sparse file (catches unbounded shell pipelines like `tr`/`grep`),
+    # (2) a 64 MiB non-NUL ASCII file with a no-op python3 stub isolating the shell
+    #     fast-path (catches dropping `-n 4097` from `read -r -d ''`, which would
+    #     otherwise stop at the first NUL byte of a sparse hole).
+    import os
+    import resource
+
+    def _measure_shell_hook(size_bytes: int) -> tuple[float, float]:
+        with choice_path.open("wb") as fh:
+            fh.seek(size_bytes)
+            fh.write(b'{"active_recall": true}\n')
+        r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        c0 = r0.ru_utime + r0.ru_stime
+        t0 = time.monotonic()
+        proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big",
+                          "cwd": str(repo), "prompt": PROMPT}, repo)
+        wall = time.monotonic() - t0
+        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        child_cpu = (r1.ru_utime + r1.ru_stime) - c0
+        assert proc.returncode == 0 and "L-1" not in proc.stdout
+        return child_cpu, wall
+
+    pairs = [
+        (_measure_shell_hook(8 * 1024), _measure_shell_hook(512 * 1024 * 1024))
+        for _ in range(2)
+    ]
+    small_cpu = min(s[0] for s, _ in pairs)
+    big_cpu = min(lg[0] for _, lg in pairs)
+    big_wall = min(lg[1] for _, lg in pairs)
+    assert big_wall < 15.0, (small_cpu, big_cpu, big_wall)
+    assert big_cpu < max(small_cpu * 8.0, 1.0), (
+        f"shell hook CPU grew with sparse choice-file size: 8KiB={small_cpu:.3f}s, 512MiB={big_cpu:.3f}s"
+    )
+
+    stub_bin = repo.parent / "_stub_py_bin"
+    stub_bin.mkdir(exist_ok=True)
+    py_stub = stub_bin / "python3"
+    py_stub.write_text("#!/bin/sh\necho STUB_PY_RAN\nexit 0\n", encoding="utf-8")
+    py_stub.chmod(0o755)
+    shell_env = dict(os.environ, PATH=f"{stub_bin}:{os.environ.get('PATH', '')}")
+    # Omit `cwd` from the payload so the hook inspects `$PWD` directly (even if
+    # tmp_path contains non-ASCII characters that json.dumps escapes as \uXXXX).
+    payload_str = json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "s-nonnul",
+        "prompt": PROMPT,
+    })
+
+    # Positive control: exact opt-out short-circuits in shell without invoking python3.
+    choice_path.write_bytes(b'{"active_recall": false}\n')
+    ctrl = subprocess.run(
+        ["bash", str(RECALL_HOOK)], input=payload_str, text=True,
+        capture_output=True, cwd=repo, env=shell_env, timeout=15, check=False,
+    )
+    assert ctrl.returncode == 0 and "STUB_PY_RAN" not in ctrl.stdout, ctrl.stdout
+
+    def _measure_shell_non_nul(size_bytes: int) -> tuple[float, float]:
+        choice_path.write_bytes(b" " * size_bytes + b'{"active_recall": true}\n')
+        r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        c0 = r0.ru_utime + r0.ru_stime
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            ["bash", str(RECALL_HOOK)], input=payload_str, text=True,
+            capture_output=True, cwd=repo, env=shell_env, timeout=15, check=False,
+        )
+        wall = time.monotonic() - t0
+        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        child_cpu = (r1.ru_utime + r1.ru_stime) - c0
+        assert proc.returncode == 0 and "STUB_PY_RAN" in proc.stdout and "L-1" not in proc.stdout
+        return child_cpu, wall
+
+    try:
+        nn_pairs = [
+            (_measure_shell_non_nul(8 * 1024), _measure_shell_non_nul(64 * 1024 * 1024))
+            for _ in range(2)
+        ]
+    finally:
+        choice_path.write_bytes(b'{"active_recall": false}\n')
+    nn_small = min(s[0] for s, _ in nn_pairs)
+    nn_big = min(lg[0] for _, lg in nn_pairs)
+    nn_wall = min(lg[1] for _, lg in nn_pairs)
+    assert nn_wall < 15.0, (nn_small, nn_big, nn_wall)
+    assert nn_big < max(nn_small * 10.0, 0.15), (
+        f"shell hook CPU grew with non-NUL choice-file size: 8KiB={nn_small:.4f}s, 64MiB={nn_big:.4f}s"
+    )

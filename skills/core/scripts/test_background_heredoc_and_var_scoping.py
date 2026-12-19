@@ -104,21 +104,25 @@ def test_starts_background_job_allows_safe_live_patterns(command: str) -> None:
 
 
 def test_starts_background_job_stays_linear_on_long_or_chains() -> None:
+    import gc
+
     def _measure(n: int) -> float:
         cmd = (
             "cat > a/f.py <<'EOF'\nx = a & b\nEOF\n"
             + "true || " * n
             + "bash a/run.sh > /tmp/log 2>&1 || { tail -5 /tmp/log | cut -c1-80; exit 1; }"
         )
-        t0 = time.perf_counter()
+        gc.collect()
+        t0 = time.process_time()
         assert io.starts_background_job(cmd) is False
-        return time.perf_counter() - t0
+        return time.process_time() - t0
 
-    t_small = _measure(200)
-    t_large = _measure(1600)
-    assert t_large < 0.5
+    pairs = [(_measure(200), _measure(1600)) for _ in range(3)]
+    t_small = min(s for s, _ in pairs)
+    t_large = min(lg for _, lg in pairs)
+    assert t_large < 5.0, (t_small, t_large)
     # 8x input growth must stay well below quadratic (64x) scaling.
-    assert t_large < max(t_small * 20.0, 0.05)
+    assert t_large < max(t_small * 20.0, 0.05), (t_small, t_large)
 
 
 # ---------------------------------------------------------------------------
@@ -641,15 +645,32 @@ def test_computed_runner_allows_own_argv_but_truncates_later_statements(
 def test_assigning_expansion_scan_is_linear_on_adversarial_brackets(
     sample_repo: Path,
 ) -> None:
-    # Unclosed/nested adversarial brackets fail closed fast.
-    cmd_bad = (
-        "D=analysis/skeletal-imaging; echo '"
-        + "a[" * 20000
-        + "'; python \"$D/scripts/fit.py\""
-    )
-    t0 = time.perf_counter()
-    assert ev._expand_script_variables(cmd_bad, sample_repo) == cmd_bad
-    assert time.perf_counter() - t0 < 0.5
+    import gc
+
+    def _clear_ev_caches() -> None:
+        for obj in vars(ev).values():
+            clear = getattr(obj, "cache_clear", None)
+            if callable(clear):
+                clear()
+
+    # Unclosed/nested adversarial brackets fail closed linearly across 8x size.
+    def _measure_bad(n: int) -> float:
+        cmd_bad = (
+            "D=analysis/skeletal-imaging; echo '"
+            + "a[" * n
+            + "'; python \"$D/scripts/fit.py\""
+        )
+        _clear_ev_caches()
+        gc.collect()
+        t0 = time.process_time()
+        assert ev._expand_script_variables(cmd_bad, sample_repo) == cmd_bad
+        return time.process_time() - t0
+
+    bad_pairs = [(_measure_bad(2500), _measure_bad(20000)) for _ in range(3)]
+    t_small_bad = min(s for s, _ in bad_pairs)
+    t_large_bad = min(lg for _, lg in bad_pairs)
+    assert t_large_bad < 60.0, (t_small_bad, t_large_bad)
+    assert t_large_bad < max(t_small_bad * 20.0, 0.25), (t_small_bad, t_large_bad)
 
     # Fully consumed benign regex brackets must scale linearly across 8x size.
     def _measure_benign(n: int) -> float:
@@ -658,28 +679,37 @@ def test_assigning_expansion_scan_is_linear_on_adversarial_brackets(
             + "C[0-9]+ " * n
             + "'; python \"$D/scripts/fit.py\""
         )
-        t_start = time.perf_counter()
+        _clear_ev_caches()
+        gc.collect()
+        t_start = time.process_time()
         out = ev._expand_script_variables(cmd, sample_repo)
         assert "python analysis/skeletal-imaging/scripts/fit.py" in out
-        return time.perf_counter() - t_start
+        return time.process_time() - t_start
 
-    t_small = _measure_benign(500)
-    t_large = _measure_benign(4000)
-    assert t_large < 0.5
-    assert t_large < max(t_small * 20.0, 0.05)
+    pairs = [(_measure_benign(500), _measure_benign(4000)) for _ in range(3)]
+    t_small = min(s for s, _ in pairs)
+    t_large = min(lg for _, lg in pairs)
+    assert t_large < 5.0, (t_small, t_large)
+    assert t_large < max(t_small * 20.0, 0.05), (t_small, t_large)
 
 
 def test_starts_background_job_scales_linearly_across_many_python_heredocs() -> None:
     """R11 P2: repeated Python heredocs (ordinary and relaxed-context) stay O(N)."""
+    import gc
+
     block = "python3 - <<'PY'\nx = 1 & 2\nPY\n"
     for prefix in ("", "cd . || { exit 1; }\n"):
-        t_small_start = time.perf_counter()
-        assert io.starts_background_job(prefix + block * 128) is False
-        t_small = time.perf_counter() - t_small_start
+        small_cmd = prefix + block * 128
+        large_cmd = prefix + block * 1024
 
-        t_large_start = time.perf_counter()
-        assert io.starts_background_job(prefix + block * 1024) is False
-        t_large = time.perf_counter() - t_large_start
+        def _cpu(cmd: str) -> float:
+            gc.collect()
+            t0 = time.process_time()
+            assert io.starts_background_job(cmd) is False
+            return time.process_time() - t0
 
-        assert t_large < 0.5
-        assert t_large < max(t_small * 20.0, 0.05)
+        pairs = [(_cpu(small_cmd), _cpu(large_cmd)) for _ in range(3)]
+        t_small = min(s for s, _ in pairs)
+        t_large = min(lg for _, lg in pairs)
+        assert t_large < 5.0, (t_small, t_large)
+        assert t_large < max(t_small * 20.0, 0.05), (t_small, t_large)

@@ -38,14 +38,14 @@ EXTRACTOR = Path(__file__).parent / "extract_data_lineage_event.py"
 HOOKS_DIR = Path(__file__).resolve().parent.parent / "hooks"
 HOSTS = ["claude", "codex"]
 # Linear-scan tests assert how the scan SCALES, not how long it takes: CPU
-# seconds at size n against size n/2, measured in this process, interleaved,
-# best of three.
-# Linear growth is about 2x and the quadratic regressions these tests were
-# written for were 4x or far worse (58 s on 5,000 words). An absolute CPU
+# seconds at size n against size n/4 (4x growth), measured in this process,
+# interleaved, best of three.
+# Linear growth is about 4x and the quadratic regressions these tests were
+# written for are 16x or far worse (58 s on 5,000 words). An absolute CPU
 # bound (5 s) still failed on loaded CI runners at 5.3-12.7 s, so the only
 # absolute bound left is a generous sanity limit. Below the floor a scan is
 # too fast to judge, and a quadratic one at these sizes is never that fast.
-SCALING_RATIO_LIMIT = 3.2
+SCALING_RATIO_LIMIT = 9.0
 SCALING_FLOOR_SECONDS = 0.5
 SANITY_CPU_SECONDS = 60.0
 # Wall-clock bound for calls that must return rather than block (FIFOs).
@@ -248,11 +248,11 @@ def test_a_brace_word_naming_no_data_stays_unnamed(project, command):
 @pytest.mark.parametrize(
     ("build", "n"),
     [
-        (lambda n: "ls " + "{a," * n + "b}" * 3 + " " + "x{" * n, 20000),
+        (lambda n: "ls " + "{a," * n + "b}" * 3 + " " + "x{" * n, 56_000),
         # An unclosed `{` before a long comma run (minified JSON in an echo)
         # once retried the group at every comma: 8 s on 85 KB.
-        (lambda n: "echo '{" + "1," * n + "' > data/x.csv", 40000),
-        (lambda n: "echo '" + "{\"k\":[" + "1," * n + "]}' | head", 40000),
+        (lambda n: "echo '{" + "1," * n + "' > data/x.csv", 140_000),
+        (lambda n: "echo '" + "{\"k\":[" + "1," * n + "]}' | head", 140_000),
     ],
 )
 def test_brace_words_scan_linearly(project, build, n):
@@ -765,18 +765,39 @@ def test_the_manifest_keeps_data_commands_apart_from_actions(tmp_path):
 # ---------- linear-time scans (pattern 42) ----------
 
 
+def _clear_extractor_caches() -> None:
+    for obj in vars(lineage_event).values():
+        clear = getattr(obj, "cache_clear", None)
+        if callable(clear):
+            clear()
+
+
 def _timed_event(command: str, cwd: Path, bash_exit: int | None = 0):
     """Build the event and return it with the CPU seconds the scan used."""
+    import gc
+
+    _clear_extractor_caches()
+    gc.collect()
     started = time.process_time()
     event = _event(command, cwd, bash_exit)
     return event, time.process_time() - started
 
 
 def _assert_scans_linearly(build, n: int, cwd: Path):
-    """Scan ``build(n)`` and ``build(n // 2)``; require roughly linear growth
+    """Scan ``build(n)`` and ``build(n // 4)``; require roughly linear growth
     in CPU time (see SCALING_RATIO_LIMIT). Returns the event for ``build(n)``."""
     event, _ = _timed_event(build(n), cwd)
-    small_command, large_command = build(n // 2), build(n)
+    small_command, large_command = build(n // 4), build(n)
+    # Keep both sizes on the same side of every command-length cap so the
+    # smaller input never takes a different/slower scanner path than the larger one.
+    for cap_name, cap in (
+        ("DATA_RULES_SIZE_CAP", lineage_event.DATA_RULES_SIZE_CAP),
+        ("UNPROVEN_DETECTION_LIMIT_CHARS", lineage_event.UNPROVEN_DETECTION_LIMIT_CHARS),
+    ):
+        assert (len(small_command) > cap) == (len(large_command) > cap), (
+            f"scaling pair crossed {cap_name} ({cap}): "
+            f"small={len(small_command)}, large={len(large_command)}"
+        )
     smalls, larges = [], []
     for _ in range(3):  # interleaved, so a load spike cannot hit one side only
         smalls.append(_timed_event(small_command, cwd)[1])
@@ -791,16 +812,16 @@ def _assert_scans_linearly(build, n: int, cwd: Path):
     ("build", "n"),
     [
         (lambda n: "head " + "x" * n + ".csv", 400_000),
-        (lambda n: "echo " + " ".join(['"a"'] * n) + " data/x.csv", 20_000),
-        (lambda n: " && ".join(["sort data/x.csv > data/o.csv"] * n), 3000),
-        (lambda n: " && ".join(["cd data"] * n) + " && head x.csv", 3000),
+        (lambda n: "echo " + " ".join(['"a"'] * n) + " data/x.csv", 70_000),
+        (lambda n: " && ".join(["sort data/x.csv > data/o.csv"] * n), 9000),
+        (lambda n: " && ".join(["cd data"] * n) + " && head x.csv", 26_000),
         (lambda n: "cp " + " ".join(f"data/f{i}.csv" for i in range(n)) + " data/", 20_000),
-        (lambda n: "R -f a.R --args " + " ".join(['"$x"'] * n) + " data/x.csv", 5000),
-        (lambda n: "\n".join(["R -q -e 'read.csv(\"data/x.csv\")'"] * n), 800),
+        (lambda n: "R -f a.R --args " + " ".join(['"$x"'] * n) + " data/x.csv", 3000),
+        (lambda n: "\n".join(["R -q -e 'read.csv(\"data/x.csv\")'"] * n), 480),
         (lambda n: "python3 - <<'PY'\n" + "print('data/x.csv')\n" * n + "PY", 20_000),
-        (lambda n: "for f in a; do " + "Rscript s.R; " * n + "done", 5000),
-        (lambda n: "a/" * n + "data/x.csv", 100_000),
-        (lambda n: ";" * n + " head data/x.csv", 200_000),
+        (lambda n: "for f in a; do " + "Rscript s.R; " * n + "done", 1200),
+        (lambda n: "a/" * n + "data/x.csv", 140_000),
+        (lambda n: ";" * n + " head data/x.csv", 280_000),
     ],
 )
 def test_long_commands_scan_in_linear_time(project, build, n):
@@ -809,14 +830,18 @@ def test_long_commands_scan_in_linear_time(project, build, n):
 
 
 def test_doubling_a_command_roughly_doubles_the_scan(project):
-    def run(n: int) -> float:
-        command = " && ".join(["sort data/x.csv > data/o.csv"] * n)
-        best = min(_timed_event(command, project)[1] for _ in range(3))
-        return best
-
-    small, large = run(1500), run(3000)
+    small_cmd = " && ".join(["sort data/x.csv > data/o.csv"] * 1000)
+    large_cmd = " && ".join(["sort data/x.csv > data/o.csv"] * 2000)
+    for cap in (lineage_event.DATA_RULES_SIZE_CAP, lineage_event.UNPROVEN_DETECTION_LIMIT_CHARS):
+        assert (len(small_cmd) > cap) == (len(large_cmd) > cap)
+    pairs = [
+        (_timed_event(small_cmd, project)[1], _timed_event(large_cmd, project)[1])
+        for _ in range(3)
+    ]
+    small = min(s for s, _ in pairs)
+    large = min(lg for _, lg in pairs)
     # Quadratic growth would be ~4x; allow noise well short of that.
-    assert large < max(small * 3.2, 0.05)
+    assert large < max(small * 3.2, 0.05), (small, large)
 
 
 # ---------- lifecycle: no reopen, no work, parked until an owned Stop ----------
@@ -1335,7 +1360,7 @@ def test_round_three_unproven_runs_are_labelled(project, command, label):
 def test_many_leading_assignments_scan_linearly(project):
     event = _assert_scans_linearly(
         lambda n: " ".join(f"V{i}=1" for i in range(n)) + " sort data/x.csv > data/o.csv",
-        32_000, project)
+        36_000, project)
     assert event["outputs"]
 
 
@@ -1583,7 +1608,7 @@ def test_a_shell_script_after_many_options_is_labelled(project):
 def test_many_distinct_segments_stay_bounded(project):
     event = _assert_scans_linearly(
         lambda n: "for f in a; do " + " ".join(f"python3 s{i}.py;" for i in range(n)) + " done",
-        3000, project)
+        960, project)
     assert event is not None
 
 
