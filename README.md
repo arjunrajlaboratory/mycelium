@@ -147,7 +147,7 @@ with `--ref` (if `mycelium` is already configured, remove it first with
 `codex plugin marketplace remove mycelium`):
 
 ```bash
-codex plugin marketplace add arjunrajlaboratory/mycelium --ref mycelium--v0.12.2
+codex plugin marketplace add arjunrajlaboratory/mycelium --ref mycelium--v0.13.0
 codex plugin add mycelium@mycelium
 ```
 

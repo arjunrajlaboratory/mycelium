@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-19
+
 ### Added
 
 - **Citation and dataset-metadata grounding (`dataset_source_check.py`,
@@ -30,6 +32,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `access_checks` (`same_set`, `same_order`, `count_equals_value`,
   `disjoint_certified`) verified during `claim_ledger.py verify` and bound into
   evidence hashes and review snapshots under enforcing provenance modes.
+- **Tier-1 declared-tool provenance authority and covered Stop lineage-gap
+  reconciliation (`claim_provenance_verifier.py`, `declared_note.py`,
+  `extract_data_lineage.py`, `lineage_index.py`, `mycelium-stop-check.sh`).**
+  Declared DVC and Snakemake outputs with verified cryptographic digests (MD5
+  and `.dir` membership lists) and fresh upstream chains are now authoritative
+  over ambient hook noise (overlapping observations, open calls, historical
+  background jobs, or unhashed superseded writes), while still failing closed on
+  real drift, direct edits, or later conflicting writes. Stop-time lineage
+  reporting reconciles skipped commands whose writes are covered by `io_observer`
+  observations (including overlapping observations) instead of emitting spurious
+  `LINEAGE GAP:` warnings.
+- **OS-liveness expiry for orphaned edits and expanded Codex call reconciliation
+  (`io_observer.py`, `mycelium-hook-lib.sh`, `mycelium-data-tracker.sh`).**
+  In-process edit intervals record host-process identity (`owner_pid`,
+  `owner_start`, `owner_domain`) so edits whose owner process exited expire
+  deterministically instead of blocking later calls. Codex rollout
+  reconciliation (`close_codex_completed`, `close_codex_subagents_completed`)
+  now closes completed calls across prior turns, aged same-turn intervals, and
+  untracked (`task is None`) background/detached calls while preserving host
+  `task` identifiers across duplicate `PreToolUse` hooks.
+- **Claim-verification architecture overview (`docs/claim-verification.md`,
+  `README.md`).** Documents Mycelium's three-zone verification model (mechanical
+  kernel, 7-specialist adversarial review oracle, and human governance /
+  crystallization gate), staleness propagation across `.living/claims.json`,
+  inline `val`/`param`/`spec`/`cite` bindings, and multi-repo field metrics.
+
+### Changed
+
+- **Shared shell lexer with optional `shfmt` adapter (`shell_ast.py`).**
+  Consolidated duplicated shell lexing across `claim_provenance_verifier.py`,
+  `lineage_index.py`, `io_observer.py`, and `lineage_redact.py` into a shared
+  `shell_ast.py` module with an optional `shfmt` AST backend.
+- **Simplified `io_observer` background/wait detection and removal of 24-hour
+  global overlap poison (`io_observer.py`, `lineage_index.py`).** Replaced
+  heuristic shell-emulation background scanners and adversarial wait allowlists
+  with direct top-level launch detection (`&`, `nohup`, `setsid`, `disown`, `at`,
+  `batch`, `screen -d`, `tmux new -d`) and an O(N) flat top-level bare/`VAR=$!`
+  `wait` recognizer, eliminating false background flags on synchronous heredocs
+  and scripts. Removed the 24-hour cross-session global overlap poison window so
+  one background job no longer taints unrelated later sessions.
 
 ### Fixed
 
@@ -49,22 +91,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `superseded-unverified` entries alongside `superseded` (consistent with every
   other status check in the verifier); later maximal writes that are unhashed,
   conflicting, deleted, or direct edits still block verification.
-- **Background-job detector no longer falsely flags synchronous multi-heredoc,
-  `bash -n`, or non-shell heredoc + `bash *.sh` commands (`io_observer.py`).**
-  Plain `cat`/`tee` `.sh`/shebang heredocs still scan their own bodies for
-  launches without poisoning subsequent heredocs when no state mutation or body
-  expansion occurs; `sh`/`bash`/`dash`/`ksh`/`zsh -n <path>` syntax checks no
-  longer act as shell executions; and allowlisted non-shell data/code heredocs
-  (`.py`, `.yaml`, `.json`, etc.) are exempted from a later plain `bash *.sh`
-  call when every other command segment in the call matches a strict positive
-  allowlist of non-writing / read-only commands and safe redirections.
-- **`export PATH="$PWD/.venv/bin:$PATH"` no longer voids managed Mycelium helper
-  variables (`extract_data_lineage_event.py`).** `_inspect_root_var_command_start`
-  now reuses `_export_targets_explicit_names` for unquoted `export` statements
-  (and `_root_var_command_context` enforces the same guard on `export NAME=...`
-  assignments so unquoted word-splitting exports still fail closed), eliminating
-  spurious `script-unreadable` (`unresolved-variable`) skips on managed helper
-  invocations.
+- **Live DVC directory provenance, concurrent unlink ordering, DAG scaling, and
+  shell fallback proofs (`claim_provenance_verifier.py`, `claim_declared_dag.py`,
+  `export_declared_steps.py`, `extract_data_lineage_event.py`, `io_observer.py`,
+  `lineage_index.py`).** Fixed DVC `.dir` member export and `.dvcignore`/non-UTF-8
+  handling, pre-walk snapshot ordering for overlapping unlinks, O(1) lock-index
+  and DAG memoization scaling, and strict simple-command span guards on shell
+  fallback execution proofs.
+- **Managed helper variable scoping and `export PATH=...` handling
+  (`extract_data_lineage_event.py`).** `_inspect_root_var_command_start` and
+  scoped heredoc/variable hazard scans now preserve managed Mycelium helper
+  variables across `export PATH="$PWD/.venv/bin:$PATH"` and benign shell
+  constructs (eliminating spurious `script-unreadable` / `unresolved-variable`
+  skips) while keeping unquoted word-splitting exports and repo-local path
+  overrides fail-closed.
+- **Observation stores larger than 32 MiB now stream cleanly during lineage
+  extraction (`extract_data_lineage.py`).** Replaced the fixed 32 MiB whole-file
+  read cap on `.mycelium/io/obs/.../*.ndjson` with an `O_NOFOLLOW`-verified
+  streaming reader and incremental key reduction bounded by unique observation
+  IDs, eliminating silent `missing_obs` drops and false `LINEAGE GAP:` warnings
+  in long-running sessions while failing closed on symlinks, malformed/truncated
+  JSON, or cross-session records.
 
 ## [0.12.2] - 2026-12-14
 
