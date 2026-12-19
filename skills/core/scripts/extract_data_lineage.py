@@ -790,33 +790,22 @@ def _safe_component(value: str) -> str:
     return io_observer._safe_component(value)
 
 
-def _read_store(path: Path) -> list[dict[str, Any]]:
-    """Records of one observation store, never through a symlink."""
-    import os
-    import stat as stat_module
-
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return []
-    try:
-        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
-            return []
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            raw = handle.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    records = []
-    for line in raw.splitlines():
-        try:
-            value = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(value, dict) and value.get("kind") == "observation":
-            records.append(value)
-    return records
+def _read_store(
+    path: Path,
+    *,
+    wanted_ids: set[str] | frozenset[str] | None = None,
+    anchor_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Records of one observation store, streamed line-by-line without following symlinks."""
+    records: list[dict[str, Any]] = []
+    status = _stream_obs_store(
+        path,
+        on_record=records.append,
+        wanted_ids=wanted_ids,
+        anchor_dir=anchor_dir,
+        check_ancestors=False,
+    )
+    return records if status == "ok" else []
 
 
 def _store_path_safe(obs_dir: Path, path: Path) -> bool:
@@ -920,18 +909,43 @@ def join_observations(
         host = observation_id.split(":", 1)[0]
         wanted.setdefault((host, session), set()).add(observation_id)
     found: dict[tuple[str, str], dict[str, Any]] = {}
+    anchor_dir = (
+        obs_dir.parent.parent
+        if obs_dir.name == "obs" and obs_dir.parent.name == "io"
+        else obs_dir
+    )
     for (host, session), ids in wanted.items():
         path = obs_dir / _safe_component(host) / f"{_safe_component(session)}.ndjson"
         if not _store_path_safe(obs_dir, path):
             continue
-        for observation in _read_store(path):
+        store_found: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _collect_join(
+            observation: dict[str, Any],
+            *,
+            _session: str = session,
+            _ids: set[str] = ids,
+            _out: dict[tuple[str, str], dict[str, Any]] = store_found,
+        ) -> None:
             observation_id = observation.get("observation_id")
-            if observation_id not in ids:
-                continue
-            key = (session, observation_id)
-            previous = found.get(key)
+            if not isinstance(observation_id, str) or observation_id not in _ids:
+                return
+            if observation.get("host_session_id") != _session:
+                return
+            key = (_session, observation_id)
+            previous = _out.get(key)
             if previous is None or previous.get("reason") == "call-unresolved":
-                found[key] = observation
+                _out[key] = observation
+
+        status = _stream_obs_store(
+            path,
+            on_record=_collect_join,
+            wanted_ids=ids,
+            anchor_dir=anchor_dir,
+            check_ancestors=False,
+        )
+        if status == "ok":
+            found.update(store_found)
     referenced = sorted({(session, i) for (_, session), ids in wanted.items() for i in ids})
     missing = [i for key in referenced for i in [key[1]] if key not in found]
     # Calls of these host sessions whose Pre snapshot no Post has claimed
@@ -1136,6 +1150,9 @@ def summarize_skip_stream(events_path: Path | str) -> dict[str, Any]:
 
 
 _MAX_OBS_STORE_BYTES = 32 * 1024 * 1024
+_MAX_OBS_LINE_BYTES = 32 * 1024 * 1024
+_MAX_OBS_STORE_STREAM_BYTES = 512 * 1024 * 1024
+_OBS_ID_SCAN_RE = re.compile(rb'"observation_id"[ \t\r\n]*:[ \t\r\n]*"([^"\\]*)([\\"])')
 _DISQUALIFYING_UNWATCHED_REASONS = frozenset({"unreadable", "symlink", "other-device"})
 
 
@@ -1186,6 +1203,190 @@ def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes | None:
             os.close(fd)
 
 
+def _line_may_match_obs_ids(raw_line: bytes, wanted_utf8: frozenset[bytes]) -> bool:
+    """Lossless O(len(line)) pre-filter for NDJSON observation lines.
+
+    Returns True whenever ``raw_line`` could possibly decode to a JSON object
+    whose ``observation_id`` is in ``wanted_utf8``:
+      - UTF-16/UTF-32 (``b"\\x00"``) or any ``\\uXXXX`` escape (which could
+        encode either the ``"observation_id"`` key or its value) defers to
+        ``json.loads``.
+      - Otherwise scans every literal ``"observation_id": "..."`` pair in
+        linear time and defers to ``json.loads`` if the value contains any
+        backslash escape (``\\"``, ``\\\\``, ``\\/``, etc.) or matches
+        ``wanted_utf8`` directly.
+    """
+    if b"\x00" in raw_line or b"\\u" in raw_line:
+        return True
+    for match in _OBS_ID_SCAN_RE.finditer(raw_line):
+        if match.group(2) == b"\\" or match.group(1) in wanted_utf8:
+            return True
+    return False
+
+
+def _open_store_nofollow_chain(path: Path, anchor_dir: Path | None) -> tuple[int | None, str]:
+    """Open ``path`` without following symlinks on the leaf or any directory
+    component below ``anchor_dir`` (when supplied) using ``dir_fd`` traversal
+    so directory validation and file open share one descriptor chain.
+
+    Returns ``(fd, "ok")`` on success, ``(None, "missing")`` on strict
+    ``ENOENT`` (file or missing subdirectory below an existing real prefix),
+    or ``(None, "unsafe")`` on symlink, non-directory intermediate component,
+    or any other ``OSError``.
+    """
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if anchor_dir is None:
+        try:
+            return os.open(path, leaf_flags), "ok"
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unsafe"
+    try:
+        rel_parts = path.relative_to(anchor_dir).parts
+    except ValueError:
+        return None, "unsafe"
+    if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
+        return None, "unsafe"
+    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+    cur_fd = -1
+    try:
+        try:
+            cur_fd = os.open(anchor_dir, dir_flags)
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unsafe"
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            return None, "unsafe"
+        for part in rel_parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None, "missing"
+            except OSError:
+                return None, "unsafe"
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                return None, "unsafe"
+        try:
+            leaf_fd = os.open(rel_parts[-1], leaf_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unsafe"
+        return leaf_fd, "ok"
+    except OSError:
+        return None, "unsafe"
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def _strip_ndjson_eol(raw_line: bytes) -> bytes:
+    """Strip a single trailing LF or CRLF delimiter without corrupting
+    UTF-16/UTF-32 payloads (matching ``bytes.splitlines()`` line framing)."""
+    if raw_line.endswith(b"\r\n"):
+        return raw_line[:-2]
+    if raw_line.endswith(b"\n"):
+        return raw_line[:-1]
+    return raw_line
+
+
+def _stream_obs_store(
+    path: Path,
+    *,
+    on_record: Any,
+    wanted_ids: set[str] | frozenset[str] | None = None,
+    anchor_dir: Path | None = None,
+    check_ancestors: bool = False,
+    max_line_bytes: int | None = None,
+    max_stream_bytes: int | None = None,
+) -> str:
+    """Descriptor-pinned, no-follow, non-blocking line-by-line streaming reader
+    for an NDJSON observation store. Invokes ``on_record(record)`` incrementally
+    for each matching observation so callers retain O(unique keys) memory.
+
+    Returns:
+      - ``"ok"`` on a complete, verified scan (bytes consumed >= initial ``st_size``).
+      - ``"missing"`` on strict ``ENOENT`` (no store file / missing parent dir).
+      - ``"unsafe"`` (fail closed) on symlinked path/ancestors, non-regular file
+        (FIFO/directory/device), per-line cap breach, total stream cap breach,
+        premature EOF (``total_bytes < st_size``), or I/O error. Callers MUST
+        discard any records accumulated via ``on_record`` unless ``"ok"`` is
+        returned.
+    """
+    line_cap = _MAX_OBS_LINE_BYTES if max_line_bytes is None else max_line_bytes
+    stream_cap = _MAX_OBS_STORE_STREAM_BYTES if max_stream_bytes is None else max_stream_bytes
+    if check_ancestors and not _path_has_no_symlink_components(anchor_dir or path):
+        return "unsafe"
+
+    # Encode wanted IDs BEFORE opening any file descriptor so invalid
+    # surrogates can never leak an fd or abort scanning; any JSON containing a
+    # surrogate must use `\uXXXX` and is admitted by `_line_may_match_obs_ids`.
+    wanted_utf8: frozenset[bytes] | None = None
+    if wanted_ids is not None:
+        encoded: set[bytes] = set()
+        for oid in wanted_ids:
+            if not isinstance(oid, str):
+                continue
+            try:
+                encoded.add(oid.encode("utf-8"))
+            except UnicodeEncodeError:
+                continue
+        wanted_utf8 = frozenset(encoded)
+
+    fd, open_status = _open_store_nofollow_chain(path, anchor_dir)
+    if open_status != "ok" or fd is None:
+        return open_status
+
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > stream_cap:
+            return "unsafe"
+        expected_min_bytes = info.st_size
+        total_bytes = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                raw_line = handle.readline(line_cap + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > line_cap:
+                    return "unsafe"
+                total_bytes += len(raw_line)
+                if total_bytes > stream_cap:
+                    return "unsafe"
+                line = _strip_ndjson_eol(raw_line)
+                if not line.strip():
+                    continue
+                if wanted_utf8 is not None and not _line_may_match_obs_ids(line, wanted_utf8):
+                    continue
+                try:
+                    value = json.loads(line)
+                except RecursionError:
+                    # Deeply nested JSON cannot be verified free of conflicts;
+                    # fail closed on the entire store instead of skipping it.
+                    return "unsafe"
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(value, dict) and value.get("kind") == "observation":
+                    oid = value.get("observation_id")
+                    if not isinstance(oid, str):
+                        continue
+                    if wanted_ids is None or oid in wanted_ids:
+                        on_record(value)
+        if total_bytes < expected_min_bytes:
+            return "unsafe"
+        return "ok"
+    except OSError:
+        return "unsafe"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _load_observations_for_skips(
     skips: list[dict[str, Any]],
     *,
@@ -1194,11 +1395,14 @@ def _load_observations_for_skips(
 ) -> dict[tuple[str, str], Any]:
     """Load observation records matching `script-unreadable` skips from a manifest
     or observation store without following symlinks or exceeding bounded reads.
-    Conflicting duplicate observations for the same `(host_session_id, observation_id)`
-    poison that key to `_OBS_CONFLICT` so reconciliation fails closed."""
+    Observation stores are streamed line-by-line in O(unique requested keys)
+    memory so long-lived sessions (>32 MiB) stay reconcilable while remaining
+    bounded against DoS. Conflicting duplicate observations for the same
+    `(host_session_id, observation_id)` poison that key to `_OBS_CONFLICT` so
+    reconciliation fails closed."""
     obs_map: dict[tuple[str, str], Any] = {}
     needed_keys: set[tuple[str, str]] = set()
-    needed_stores: set[tuple[str, str]] = set()
+    wanted_by_store: dict[tuple[str, str], set[str]] = {}
     for rec in skips:
         if rec.get("skip_reason") != "script-unreadable":
             continue
@@ -1210,27 +1414,34 @@ def _load_observations_for_skips(
         if not host:
             continue
         needed_keys.add((host_sid, obs_id))
-        needed_stores.add((host, host_sid))
+        wanted_by_store.setdefault((host, host_sid), set()).add(obs_id)
     if not needed_keys:
         return obs_map
 
-    def _index_obs(record: Any) -> None:
+    def _index_into(
+        target: dict[tuple[str, str], Any],
+        record: Any,
+        *,
+        expected_session: str | None = None,
+    ) -> None:
         if not isinstance(record, dict) or record.get("kind") != "observation":
             return
         oid = record.get("observation_id")
         sid = record.get("host_session_id")
         if not isinstance(oid, str) or not isinstance(sid, str):
             return
+        if expected_session is not None and sid != expected_session:
+            return
         key = (sid, oid)
         if key not in needed_keys:
             return
-        prior = obs_map.get(key)
+        prior = target.get(key)
         if prior is None:
-            obs_map[key] = record
+            target[key] = record
         elif prior is _OBS_CONFLICT:
             return
         elif prior != record:
-            obs_map[key] = _OBS_CONFLICT
+            target[key] = _OBS_CONFLICT
 
     if manifest_path is not None:
         raw_manifest = _read_regular_file_bounded(Path(manifest_path), _MAX_OBS_STORE_BYTES)
@@ -1239,7 +1450,9 @@ def _load_observations_for_skips(
                 doc = json.loads(raw_manifest.decode("utf-8"))
                 if isinstance(doc, dict) and isinstance(doc.get("observations"), list):
                     for item in doc["observations"]:
-                        _index_obs(item)
+                        _index_into(obs_map, item)
+            except RecursionError:
+                return {key: _OBS_CONFLICT for key in needed_keys}
             except (ValueError, UnicodeDecodeError):
                 pass
 
@@ -1250,20 +1463,47 @@ def _load_observations_for_skips(
         import io_observer
 
         sd = Path(state_dir)
-        if _path_has_no_symlink_components(sd):
-            io_root = sd / "io"
-            for host, host_sid in sorted(needed_stores):
-                obs_file = io_observer.observations_path(sd, host, host_sid)
-                if not io_observer._io_dir_chain_safe(io_root, obs_file.parent):
-                    continue
-                raw = _read_regular_file_bounded(obs_file, _MAX_OBS_STORE_BYTES)
-                if raw is None:
-                    continue
-                for line in raw.splitlines():
-                    try:
-                        _index_obs(json.loads(line))
-                    except ValueError:
-                        continue
+        if not _path_has_no_symlink_components(sd):
+            # Unsafe/symlinked state_dir: poison any manifest-loaded keys so
+            # reconciliation fails closed when both sources were supplied.
+            for key in list(obs_map):
+                obs_map[key] = _OBS_CONFLICT
+            return obs_map
+        for (host, host_sid), store_wanted in sorted(wanted_by_store.items()):
+            obs_file = io_observer.observations_path(sd, host, host_sid)
+            store_map: dict[tuple[str, str], Any] = {}
+
+            def _collect_skip(
+                record: dict[str, Any],
+                *,
+                _sid: str = host_sid,
+                _out: dict[tuple[str, str], Any] = store_map,
+            ) -> None:
+                _index_into(_out, record, expected_session=_sid)
+
+            status = _stream_obs_store(
+                obs_file,
+                on_record=_collect_skip,
+                wanted_ids=store_wanted,
+                anchor_dir=sd,
+                check_ancestors=True,
+            )
+            if status == "missing":
+                continue
+            if status != "ok":
+                # Live store existed or directory chain failed safety/size
+                # bounds: discard partial store data and poison any manifest
+                # record for keys belonging to this store.
+                for oid in store_wanted:
+                    key = (host_sid, oid)
+                    if key in obs_map:
+                        obs_map[key] = _OBS_CONFLICT
+                continue
+            for key, value in store_map.items():
+                if value is _OBS_CONFLICT:
+                    obs_map[key] = _OBS_CONFLICT
+                else:
+                    _index_into(obs_map, value, expected_session=host_sid)
     return obs_map
 
 
