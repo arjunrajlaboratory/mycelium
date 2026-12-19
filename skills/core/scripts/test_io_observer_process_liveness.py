@@ -1127,7 +1127,7 @@ def test_codex_mismatched_payload_turn_id_fails_closed(
     assert closed == []
 
 
-def test_codex_same_turn_and_unturned_and_detached_calls_are_not_closed_mid_turn(
+def test_codex_same_turn_and_unturned_and_host_task_calls_are_not_closed_mid_turn(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     codex_home = tmp_path / "codex_home"
@@ -1139,6 +1139,7 @@ def test_codex_same_turn_and_unturned_and_detached_calls_are_not_closed_mid_turn
         _codex_item_completed("call_same_turn", turn_id="turn-2"),
         _codex_item_completed("call_no_turn", turn_id="turn-1"),
         _codex_item_completed("call_detached_t1", turn_id="turn-1"),
+        _codex_item_completed("call_host_task_t1", turn_id="turn-1"),
     )
 
     io.hook(state, project, "codex", json.dumps({
@@ -1147,6 +1148,12 @@ def test_codex_same_turn_and_unturned_and_detached_calls_are_not_closed_mid_turn
         "transcript_path": str(transcript),
         "tool_input": {"command": "nohup python daemon.py >/dev/null 2>&1 &"},
     }))
+    io.pre(state, host="codex", session=SID, call_id="call_host_task_t1", tool="Bash",
+           repo_root=project, snapshot=True, background=True, detached=True,
+           command_checked=True, turn_id="turn-1")
+    io.post(state, host="codex", session=SID, call_id="call_host_task_t1", tool="Bash",
+            repo_root=project, background=True, task_id="host-task-1",
+            bash_cmd="python daemon.py &")
     io.pre(state, host="codex", session=SID, call_id="call_no_turn", tool="Bash",
            repo_root=project, snapshot=True, command_checked=True)
     io.hook(state, project, "codex", json.dumps({
@@ -1161,8 +1168,10 @@ def test_codex_same_turn_and_unturned_and_detached_calls_are_not_closed_mid_turn
     }))
 
     intervals = io._intervals(io._journal_records(io.journal_path(state)))
-    for cid in ("call_same_turn", "call_no_turn", "call_detached_t1"):
+    for cid in ("call_same_turn", "call_no_turn", "call_host_task_t1"):
         assert intervals[io.interval_key("codex", SID, cid)].post_seq is None
+    # Untracked (`task=None`) prior-turn detached call closes on item_completed so it never poisons 24h overlap!
+    assert intervals[io.interval_key("codex", SID, "call_detached_t1")].end_reason == "host-completed"
 
 
 def test_codex_data_tracker_hook_passes_transcript_and_turn_id_and_handles_nul_and_dash(

@@ -661,11 +661,23 @@ def test_close_codex_completed_requires_affirmatively_checked_command(
         assert intervals[io.interval_key("codex", SID, cid)].post_seq is None
 
 
-def test_close_codex_completed_skips_detached_background_subagent_running_non_codex_and_already_closed(
+def test_close_codex_completed_closes_untracked_bg_and_skips_host_task_subagent_running_non_codex_and_already_closed(
     project: Path, tmp_path: Path
 ) -> None:
     _pre(project, "call_detached", background=True, detached=True)
     _pre(project, "call_bg_only", background=True, detached=False)
+    _pre(project, "call_host_task", background=True, detached=True)
+    io.post(
+        _state(project),
+        host="codex",
+        session=SID,
+        call_id="call_host_task",
+        tool="Bash",
+        repo_root=project,
+        background=True,
+        task_id="task-1",
+        bash_cmd="python train.py &",
+    )
     _pre(project, "call_subagent", agent="sub-1")
     _pre(project, "call_edit", tool="apply_patch", snapshot=False)
     _pre(project, "call_running")
@@ -678,6 +690,7 @@ def test_close_codex_completed_skips_detached_background_subagent_running_non_co
         tmp_path,
         _item_completed("call_detached"),
         _item_completed("call_bg_only"),
+        _item_completed("call_host_task"),
         _item_completed("call_subagent"),
         _item_completed("call_edit"),
         _item_completed("call_already_posted"),
@@ -695,9 +708,9 @@ def test_close_codex_completed_skips_detached_background_subagent_running_non_co
     closed = io.close_codex_completed(
         _state(project), host="codex", session=SID, transcript=str(transcript)
     )
-    assert closed == ["call_ok"]
+    assert sorted(closed) == ["call_bg_only", "call_detached", "call_ok"]
 
-    # Calling a second time does not double-close call_ok
+    # Calling a second time does not double-close already reconciled calls
     assert (
         io.close_codex_completed(
             _state(project), host="codex", session=SID, transcript=str(transcript)
@@ -706,8 +719,11 @@ def test_close_codex_completed_skips_detached_background_subagent_running_non_co
     )
 
     intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
-    for still_open in ("call_detached", "call_bg_only", "call_subagent", "call_edit", "call_running"):
+    for still_open in ("call_host_task", "call_subagent", "call_edit", "call_running"):
         assert intervals[io.interval_key("codex", SID, still_open)].post_seq is None
+    for closed_cid in ("call_bg_only", "call_detached", "call_ok"):
+        iv = intervals[io.interval_key("codex", SID, closed_cid)]
+        assert iv.post_seq is not None and iv.end_reason == "host-completed"
     assert intervals[io.interval_key("claude", SID, "call_claude")].post_seq is None
     posted = intervals[io.interval_key("codex", SID, "call_already_posted")]
     assert posted.expired is False and posted.end_reason is None
