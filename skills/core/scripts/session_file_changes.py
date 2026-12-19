@@ -1994,9 +1994,16 @@ def _reflection_entries(recorded: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def bash_note_hashes(repo_root: Path) -> dict[str, str] | None:
-    """Small, bounded subset of Stop's root notes for pre/post call comparison.
+def bash_note_hashes(
+    repo_root: Path,
+    session_dirs: Iterable[str] = (),
+    *,
+    nested_roots: Iterable[str] | None = None,
+) -> dict[str, str] | None:
+    """Small, bounded subset of Stop's eligible notes for pre/post call comparison.
 
+    Covers the repository root's ``.living/`` plus any eligible nested subproject
+    ``.living/`` roots on the session's ancestor path (never sibling projects).
     Returns ``{}`` when ``.living/`` exists with no reflection files yet, or
     ``None`` when ``.living/`` is absent, symlinked, or exceeds safety caps.
     The full Stop baseline remains authoritative; two snapshots establish only
@@ -2005,21 +2012,44 @@ def bash_note_hashes(repo_root: Path) -> dict[str, str] | None:
     root = repo_root / ".living"
     if root.is_symlink() or not root.is_dir():
         return None
-    paths = [root / name for name in LIVING_FILES]
-    findings = root / "findings"
+    if nested_roots is None:
+        resolved_nested = (
+            discover_nested_living_roots(repo_root, anchors=list(session_dirs))
+            if session_dirs
+            else []
+        )
+    else:
+        resolved_nested = list(nested_roots)
+    living_dirs: list[Path] = [root]
+    for rel_sub in resolved_nested:
+        if not isinstance(rel_sub, str) or not rel_sub or "\0" in rel_sub:
+            return None
+        sub_path = Path(rel_sub)
+        if sub_path.is_absolute() or ".." in sub_path.parts:
+            return None
+        sub_living = repo_root / sub_path / ".living"
+        if sub_living.is_symlink() or not sub_living.is_dir():
+            return None
+        living_dirs.append(sub_living)
+    paths: list[Path] = []
+    findings_seen = 0
     out: dict[str, str] = {}
     try:
-        if findings.is_symlink():
-            return None
-        if findings.is_dir():
-            with os.scandir(findings) as entries:
-                for index, entry in enumerate(entries):
-                    if index >= 64:
-                        return None
-                    if entry.is_symlink():
-                        return None
-                    if entry.is_file(follow_symlinks=False):
-                        paths.append(Path(entry.path))
+        for living_dir in living_dirs:
+            paths.extend(living_dir / name for name in LIVING_FILES)
+            findings = living_dir / "findings"
+            if findings.is_symlink():
+                return None
+            if findings.is_dir():
+                with os.scandir(findings) as entries:
+                    for entry in entries:
+                        findings_seen += 1
+                        if findings_seen > 64:
+                            return None
+                        if entry.is_symlink():
+                            return None
+                        if entry.is_file(follow_symlinks=False):
+                            paths.append(Path(entry.path))
         budget = 2 * 1024 * 1024
         for key, path in _reflection_paths(repo_root, paths):
             try:
@@ -2042,6 +2072,21 @@ def bash_note_hashes(repo_root: Path) -> dict[str, str] | None:
     return out
 
 
+def bash_note_snapshot(
+    repo_root: Path, session_dirs: Iterable[str] = ()
+) -> tuple[dict[str, str], list[str]] | None:
+    """Capture both bounded note hashes and the eligible nested roots covered."""
+    nested = (
+        discover_nested_living_roots(repo_root, anchors=list(session_dirs))
+        if session_dirs
+        else []
+    )
+    hashes = bash_note_hashes(repo_root, nested_roots=nested)
+    if hashes is None:
+        return None
+    return hashes, nested
+
+
 def notes_during_bash(
     repo_root: Path,
     host: str,
@@ -2049,16 +2094,19 @@ def notes_during_bash(
     call: str,
     *,
     state_dir: Path | None = None,
+    session_dirs: Iterable[str] = (),
 ) -> bool:
     """True when this matched, non-overlapping foreground Bash call changed notes.
 
     Rejects ALL overlapping calls (journaled same-session/foreign/subagent and
-    unjournaled open markers), histories spanning journal compaction, missing or
-    tampered sidecars, and post-close races where a later call started before
-    validation. Captures post-call note hashes BEFORE scanning open markers and
-    reading the journal so a concurrent writer starting during hashing is caught.
-    Two snapshots cannot prove intra-command order; prefer running the bundled
-    note writer in its own step when ordering matters.
+    unjournaled open markers), potentially active detached background writers,
+    histories spanning journal compaction, missing or tampered sidecars, and
+    post-close races where a later call started before validation. Captures
+    post-call note hashes BEFORE scanning open markers and reading the journal
+    so a concurrent writer starting during hashing is caught. Includes eligible
+    subproject `.living/` roots on the session's path that were also snapshotted
+    at Pre. Two snapshots cannot prove intra-command order; prefer running the
+    bundled note writer in its own step when ordering matters.
     """
     import io_observer as io
     import mycelium_guards
@@ -2091,6 +2139,11 @@ def notes_during_bash(
             or mycelium_guards.same_file(repo_root, sidecar["repo_root"]) is not True
         ):
             return False
+        raw_nested = sidecar.get("nested_roots", [])
+        if not isinstance(raw_nested, list) or not all(
+            isinstance(r, str) and bool(r) and "\0" not in r for r in raw_nested
+        ):
+            return False
         before = sidecar.get("note_hashes")
         if not isinstance(before, dict) or not all(
             isinstance(k, str)
@@ -2100,10 +2153,19 @@ def notes_during_bash(
             for k, v in before.items()
         ):
             return False
+        # Only compare subproject notes roots that were BOTH snapshotted at Pre
+        # and eligible for this session's path (never sibling projects, and never
+        # pre-existing files from a nested root that Pre did not snapshot).
+        post_nested = (
+            discover_nested_living_roots(repo_root, anchors=list(session_dirs))
+            if session_dirs
+            else []
+        )
+        eligible_nested = sorted(set(post_nested) & set(raw_nested))
         # Capture post-call note hashes BEFORE scanning open markers and reading
         # the journal (matching io_observer.post() ordering), so a concurrent
         # call starting before or during hashing cannot slip past overlap checks.
-        after = bash_note_hashes(repo_root)
+        after = bash_note_hashes(repo_root, nested_roots=eligible_nested)
         if not after or not any(before.get(k) != v for k, v in after.items()):
             return False
         # Scan open markers BEFORE reading the journal so a call leaving the
@@ -2163,6 +2225,14 @@ def notes_during_bash(
         # Reject ALL overlapping writers — journaled (same-session, foreign,
         # subagent) AND unjournaled open markers (e.g. journal lock timeouts).
         if io.overlapping(intervals, key) or io.filter_unjournaled(markers, intervals):
+            return False
+        # A detached background writer (e.g. `bash notes.sh &`) closes its
+        # journal interval at shell Post with no host completion event, so its
+        # background child may still be writing `.living/` during this call.
+        if any(
+            iv.detached and iv.end_reason != "denied"
+            for iv in intervals.values()
+        ):
             return False
         # If io_observer.post() already closed this interval (parallel PostToolUse),
         # refuse credit once any later call has started after own.post_seq.
@@ -3471,6 +3541,7 @@ def _build_parser() -> argparse.ArgumentParser:
     call_parser = subparsers.add_parser("notes-during-bash")
     call_parser.add_argument("--repo-root", type=Path, required=True)
     call_parser.add_argument("--state-dir", type=Path, default=None)
+    call_parser.add_argument("--session-dir", action="append", default=[])
     call_parser.add_argument("--identity", nargs=3, required=True)
 
     living_parser = subparsers.add_parser("living-changed")
@@ -3514,7 +3585,10 @@ def main() -> int:
 
     if args.command == "notes-during-bash":
         return 0 if notes_during_bash(
-            repo_root, *args.identity, state_dir=args.state_dir
+            repo_root,
+            *args.identity,
+            state_dir=args.state_dir,
+            session_dirs=args.session_dir,
         ) else 1
 
     if args.command == "living-changed":

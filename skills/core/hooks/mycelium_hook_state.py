@@ -1008,10 +1008,10 @@ class State:
     def seed_helper(self) -> None:
         """Best-effort seed/refresh of `.mycelium/helper.py` in the existing interpreter.
 
-        Steady state reads only the first two lines without importing
-        `mycelium_helper`. Never fails the state batch and never overwrites a
-        pre-existing user-authored file or touches custom `MYCELIUM_STATE_DIR`
-        overrides.
+        Always verifies full launcher bytes via `mycelium_helper.write_helper_launcher()`
+        so truncated or drifted managed shims are repaired. Never fails the state
+        batch, never overwrites a pre-existing user-authored file, and ignores
+        custom `MYCELIUM_STATE_DIR` overrides.
         """
         expected_shared = os.path.normpath(os.path.join(self.repo_root, ".mycelium"))
         if os.path.normpath(self.shared_state_dir) != expected_shared:
@@ -1028,25 +1028,6 @@ class State:
         if islink(helper_path):
             return
         try:
-            if isfile(helper_path):
-                flags = (
-                    os.O_RDONLY
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_NONBLOCK", 0)
-                )
-                fd = os.open(helper_path, flags)
-                try:
-                    if stat.S_ISREG(os.fstat(fd).st_mode):
-                        head = os.read(fd, 512)
-                        lines = head.splitlines()
-                        if (
-                            len(lines) >= 2
-                            and lines[0] == b"#!/usr/bin/env python3"
-                            and lines[1] == b"# mycelium-helper-shim:v1"
-                        ):
-                            return
-                finally:
-                    os.close(fd)
             from pathlib import Path
 
             scripts_dir = os.path.join(

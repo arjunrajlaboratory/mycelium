@@ -3297,6 +3297,7 @@ def _pre_tool_use(payload, host, deadline):
                                     repo_root=root, snapshot=command is not None,
                                     background=detached, detached=detached,
                                     command_checked=command is not None,
+                                    session_dir=args.get("Cwd") if isinstance(args.get("Cwd"), str) else None,
                                     walk_seconds=seconds)
                 except io_observer.LockTimeout:
                     pass  # the snapshot (if any) is still taken and records the journal gap

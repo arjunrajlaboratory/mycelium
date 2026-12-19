@@ -175,12 +175,22 @@ def test_extractor_fails_closed_on_tampered_dynamic_or_chained_launcher_calls(
         exe = _run_extractor(repo, cmd, "--check-execution")
         assert exe.returncode == 0, f"expected fail-closed detection for {cmd!r}, got rc={exe.returncode}"
 
-    # 1b. Unproven loop/cd-unknown fallback also fails closed (never suppressed).
+    # 1b. Unproven loop/cd-unknown and env -C wrapper fallbacks resolve cwd accurately.
     loop_candidates = ev._unproven_analysis_candidates(
         'for x in 1; do cd "$UNKNOWN_DIR" && python3 .mycelium/helper.py claim_ledger; done',
         repo,
     )
     assert any("helper.py" in c for c in loop_candidates), loop_candidates
+    env_unknown = ev._unproven_analysis_candidates(
+        'env -C "$DIR" python3 .mycelium/helper.py claim_ledger verify',
+        repo,
+    )
+    assert any("helper.py" in c for c in env_unknown), env_unknown
+    env_parent = ev._unproven_analysis_candidates(
+        "env -C .. python3 .mycelium/helper.py claim_ledger verify",
+        repo / "analysis",
+    )
+    assert env_parent == [], env_parent
 
     # 2. Tampered launcher (even a 1-byte comment edit) fails closed.
     launcher = repo / ".mycelium" / "helper.py"
@@ -296,6 +306,15 @@ def test_init_repo_and_session_start_seed_helper_launcher_and_refuse_symlinks(
     launcher.write_text("#!/usr/bin/env python3\n# mycelium-helper-shim:v0\n", encoding="utf-8")
     assert mh.write_helper_launcher(repo) is True
     assert (launcher.stat().st_mode & 0o777) == 0o755
+
+    # SessionStart also repairs a truncated managed launcher (header-only drift).
+    launcher.write_text("#!/usr/bin/env python3\n# mycelium-helper-shim:v1\n", encoding="utf-8")
+    proc_repair = subprocess.run(
+        ["bash", str(HOOKS_DIR / "mycelium-health.sh")],
+        cwd=str(repo), input=payload, text=True, capture_output=True, env=env, timeout=30, check=False,
+    )
+    assert proc_repair.returncode == 0, proc_repair.stderr
+    assert launcher.read_bytes() == mh.LAUNCHER_SHIM_BYTES
 
     # Custom MYCELIUM_STATE_DIR override does not touch repo/.mycelium/helper.py.
     launcher.unlink()

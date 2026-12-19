@@ -378,12 +378,17 @@ def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch)
     verdict = _stop("claude", repo, sid)
     assert verdict.get("decision") != "block", verdict
 
-    # Launcher spellings of export_declared_steps suppress the duplicate DVC export reminder.
+    # Launcher spellings of export_declared_steps suppress the duplicate DVC export reminder,
+    # while echo/quoted mentions do NOT suppress it.
+    import init_repo
+
+    init_repo.write_plugin_root_pointer(repo)
     for cmd, expect_directive in [
         ("dvc repro", True),
         ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc", False),
         ("dvc repro && python3 .mycelium/helper.py export-declared-steps dvc", False),
-        ('dvc repro && python3 .mycelium/helper.py "export_declared_steps" dvc', False),
+        ('dvc repro && python3 ".mycelium/helper.py" "export-declared-steps" dvc', False),
+        ('dvc repro && echo "next: python3 .mycelium/helper.py export_declared_steps dvc"', True),
         ("dvc repro && echo export_declared_steps", True),
     ]:
         out = _hook(

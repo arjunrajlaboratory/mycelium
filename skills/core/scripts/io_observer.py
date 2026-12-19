@@ -469,10 +469,30 @@ def _unlink_note_hashes(snap_file: Path, *, io_root: Path) -> None:
     nh_file = _note_hashes_for_snap(snap_file)
     if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
         return
-    with contextlib.suppress(OSError):
-        info = os.lstat(nh_file)
-        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
-            os.unlink(nh_file)
+    for candidate in (nh_file, done_note_hashes_path(nh_file)):
+        with contextlib.suppress(OSError):
+            info = os.lstat(candidate)
+            if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+                os.unlink(candidate)
+
+
+def _cleanup_done_note_hashes(
+    state_dir: Path, host: str, session: str, *, io_root: Path
+) -> None:
+    """Remove completed `.notes.json.done` sidecars for a session at turn end."""
+    session_dir = io_root / "pre" / _safe_component(host) / _safe_component(session)
+    if not _io_dir_chain_safe(io_root, session_dir):
+        return
+    try:
+        for entry in os.scandir(session_dir):
+            if not entry.name.endswith(".notes.json.done"):
+                continue
+            with contextlib.suppress(OSError):
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+                    os.unlink(entry.path)
+    except OSError:
+        pass
 
 
 def read_note_hashes_for_call(
@@ -1873,6 +1893,7 @@ def _retry_pending_owner_dead(state_dir: Path, *, deadline: float | None = None)
                     )
                     if snap.exists() and not snap.is_symlink() and stat.S_ISREG(os.lstat(snap).st_mode):
                         os.unlink(snap)
+                    _unlink_note_hashes(snap, io_root=io_root)
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(p).st_mode):
                     os.unlink(p)
@@ -1979,6 +2000,7 @@ def _publish_expired(
                     )
                     if snap_safe and stat.S_ISREG(os.lstat(snap).st_mode):
                         os.unlink(snap)
+                    _unlink_note_hashes(snap, io_root=io_root)
         else:
             for interval, rec, _, _ in group:
                 with contextlib.suppress(OSError):
@@ -2499,6 +2521,7 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                 # claims it) instead of the gap disappearing here.
                 _write_unresolved_stand_in(snap, {"call": call, "reason": "turn-ended"})
                 os.unlink(snap)
+                _unlink_note_hashes(snap, io_root=io_root)
             except OSError:
                 obs_ok = False
         if not obs_ok:
@@ -2517,6 +2540,7 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(marker_path).st_mode):
                     os.unlink(marker_path)
+    _cleanup_done_note_hashes(state_dir, host, session, io_root=io_root)
     return completed
 
 
@@ -3485,6 +3509,7 @@ def close_codex_completed(
                     if snap_exists:
                         with contextlib.suppress(OSError):
                             os.unlink(snap)
+                        _unlink_note_hashes(snap, io_root=io_root)
                 to_publish.append((call, bound, repo_root, agent, stand_in_snap))
 
     for call, bound, repo_root, stand_in_agent, entry_path in retries:
@@ -3609,6 +3634,7 @@ def close_denied(state_dir: Path, *, host: str, session: str, transcript: Any,
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(snap).st_mode):
                     os.unlink(snap)
+            _unlink_note_hashes(snap, io_root=io_root)
     return closed
 
 
@@ -3842,6 +3868,7 @@ def pre(
     owner_start: str | None = None,
     owner_domain: str | None = None,
     turn_id: str | None = None,
+    session_dir: str | None = None,
 ) -> None:
     """Open the call's interval; for Bash, snapshot the watched scope.
 
@@ -3904,10 +3931,14 @@ def pre(
             here = os.path.dirname(os.path.abspath(__file__))
             if here not in sys.path:
                 sys.path.insert(0, here)
-            from session_file_changes import bash_note_hashes
+            from session_file_changes import bash_note_snapshot
 
-            notes = bash_note_hashes(repo_root)
-            if notes is not None:
+            snap_notes = bash_note_snapshot(
+                repo_root,
+                session_dirs=(session_dir,) if session_dir else (),
+            )
+            if snap_notes is not None:
+                notes, nested_roots = snap_notes
                 write_note_hashes(
                     note_hashes_path(state_dir, host, session, call_id),
                     {
@@ -3918,6 +3949,7 @@ def pre(
                         "jid": journal_meta["journal_id"],
                         "pre_seq": seq,
                         "repo_root": str(repo_root),
+                        "nested_roots": nested_roots,
                         "note_hashes": notes,
                     },
                     io_root=io_root,
@@ -5531,9 +5563,10 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
             command_checked = isinstance(command, str) and bool(command.strip())
             detached = command_checked and starts_background_job(command)
             background = tool_input.get("run_in_background") is True or detached
+        pre_cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
         pre(state_dir, host=host, session=session, call_id=call_id, tool=tool, agent=agent,
             repo_root=repo_root, snapshot=is_bash, background=background, detached=detached,
-            command_checked=command_checked, turn_id=turn_id)
+            command_checked=command_checked, turn_id=turn_id, session_dir=pre_cwd)
     elif event in ("PostToolUse", "PostToolUseFailure") and not is_bash:
         edited = None
         edit_result = "success"
@@ -6085,6 +6118,7 @@ def sweep_stale_snapshots(
                         io_root=state_dir / "io",
                     )
                     os.unlink(path)
+                    _unlink_note_hashes(path, io_root=state_dir / "io")
                     swept += 1
                 except OSError:
                     continue
@@ -6372,6 +6406,9 @@ def main(argv: list[str] | None = None) -> int:
                             session=args.session,
                             transcript=payload.get("transcript_path"),
                         )
+                    _cleanup_done_note_hashes(
+                        args.state_dir, args.host, args.session, io_root=args.state_dir / "io"
+                    )
             return 0
         if isinstance(payload, dict) and payload.get("session_id") == args.session:
             # Refused calls close as denied before the rest close as turn-ended.

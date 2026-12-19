@@ -11331,17 +11331,23 @@ def _interpreter_runs_named(command: str, cwd: Path) -> list[str]:
         seg_cwd = cwd
         allow_helper = True
         if any("helper.py" in w for w in run_words):
-            cmd_offset = seg_start + (len(raw_segment) - len(raw_segment.lstrip()))
-            if len(command) > UNPROVEN_DETECTION_LIMIT_CHARS or not _match_is_proven_executed(
-                command, cmd_offset, 0, cwd
-            ):
+            if len(command) > UNPROVEN_DETECTION_LIMIT_CHARS or via_xargs:
                 allow_helper = False
             else:
-                eff_cwd, prefix_modeled = _effective_cwd_state(command, cmd_offset, cwd)
-                if prefix_modeled and not _effective_cwd_unknown(command, cmd_offset, cwd):
-                    seg_cwd = eff_cwd
-                else:
+                m_py = RX_PYTHON_SCRIPT_PATH.search(command, seg_start, boundary.start())
+                if m_py is None or not _match_is_proven_executed(command, m_py.start(), 0, cwd):
                     allow_helper = False
+                else:
+                    wrapper_cwd = _command_effective_cwd(command, m_py.start(), cwd)
+                    _, prefix_modeled = _effective_cwd_state(command, m_py.start(), cwd)
+                    if (
+                        wrapper_cwd is not None
+                        and prefix_modeled
+                        and not _effective_cwd_unknown(command, m_py.start(), cwd)
+                    ):
+                        seg_cwd = wrapper_cwd
+                    else:
+                        allow_helper = False
             key = f"{seg_cwd}\0{int(allow_helper)}\0" + "\0".join(run_words)
         else:
             key = "\0".join(run_words)
@@ -15348,6 +15354,94 @@ def _detection_passes_post_action(
     return bool(inline_source)
 
 
+def _command_invokes_dvc_export(
+    bash_cmd: str, cwd: Path, bash_exit: int | None
+) -> bool:
+    """True when ``bash_cmd`` contains a proven-executed Python invocation of
+    ``export_declared_steps.py`` or a verified helper-launcher call for
+    ``export_declared_steps``."""
+    shell_cmd = _shell_text_for_execution_proof(bash_cmd)
+    if shell_cmd is None:
+        return False
+    for m in _scan_word_pattern(RX_PYTHON_SCRIPT_PATH, shell_cmd):
+        if not _match_has_expected_executable(m, RX_PYTHON_SCRIPT_PATH):
+            continue
+        effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
+        if effective_cwd is None:
+            continue
+        # Codex PostToolUse payloads may omit exit_code on successful calls;
+        # treat absent exit_code as 0 for the advisory export-reminder check
+        # while still rejecting explicit nonzero exits and non-executed forms
+        # (`false && ...`, quoted `echo "..."`, loops/branches).
+        check_exit = 0 if bash_exit is None else bash_exit
+        if not _match_is_proven_executed(bash_cmd, m.start(), check_exit, cwd):
+            continue
+        path_word = m.group("path")
+        try:
+            path_words = shlex.split(path_word, comments=False, posix=True)
+        except ValueError:
+            continue
+        if len(path_words) != 1:
+            continue
+        raw_path = path_words[0]
+        if raw_path.endswith("/export_declared_steps.py") or raw_path == "export_declared_steps.py":
+            return True
+        if "$" in raw_path:
+            via_var = _variable_script_path(
+                bash_cmd,
+                m.start(),
+                raw_path,
+                effective_cwd,
+                command_cwd=cwd,
+                raw_word=path_word,
+                operand_end=m.end("path"),
+            )
+            if (
+                via_var is not None
+                and via_var.name == "export_declared_steps.py"
+                and _is_managed_utility_path(via_var)
+            ):
+                return True
+        _, prefix_cwd_modeled = _effective_cwd_state(shell_cmd, m.start(), cwd)
+        cwd_unknown = _effective_cwd_unknown(shell_cmd, m.start(), cwd)
+        expanded = None
+        if prefix_cwd_modeled and not cwd_unknown:
+            expanded = _accessor_expanded_script_path(path_word, raw_path, effective_cwd)
+        if expanded is not None and expanded.name == "export_declared_steps.py":
+            return True
+        unresolved = expanded if expanded is not None else Path(raw_path)
+        if not unresolved.is_absolute():
+            if cwd_unknown:
+                continue
+            unresolved = effective_cwd / unresolved
+        arg_match = _HELPER_LAUNCHER_FIRST_ARG_RX.match(shell_cmd, m.end("path"))
+        if not arg_match:
+            continue
+        token = arg_match.group("bare") or arg_match.group("dq") or arg_match.group("sq") or ""
+        import mycelium_helper as _mh
+
+        if _mh.normalize_helper_name(token) != "export_declared_steps":
+            continue
+        if unresolved.name == "mycelium_helper.py":
+            try:
+                if _is_managed_utility_path(Path(os.path.realpath(unresolved))):
+                    return True
+            except ValueError:
+                pass
+        if (
+            not _has_unquoted_glob_or_tilde(path_word)
+            and not _expansion(path_word)[0]
+            and _is_verified_helper_launcher_call(
+                unresolved,
+                shell_cmd,
+                m.end("path"),
+                cwd_modeled=prefix_cwd_modeled and not cwd_unknown,
+            )
+        ):
+            return True
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cwd", required=True)
@@ -15379,6 +15473,15 @@ def main() -> int:
             "With --check-post-action: when the check passes, print the run's "
             "label for the session log the hook appends to: the repo-relative "
             "paths of the verified scripts, never arguments, in ASCII."
+        ),
+    )
+    ap.add_argument(
+        "--mark-dvc-export",
+        action="store_true",
+        help=(
+            "With --check-post-action --log-command: append a second line "
+            "'MYCELIUM_DVC_EXPORT=1' when the command also proves an "
+            "export_declared_steps invocation."
         ),
     )
     ap.add_argument(
@@ -15472,6 +15575,10 @@ def main() -> int:
         if matched:
             if args.check_post_action and args.log_command:
                 _print_session_log_label(matched, cwd, matched_invs)
+                if args.mark_dvc_export and _command_invokes_dvc_export(
+                    args.bash_cmd, cwd, args.bash_exit
+                ):
+                    print("MYCELIUM_DVC_EXPORT=1")
             # The tracker reopens and runs the owned extraction next; it
             # proves inputs against the retired snapshot and deletes it.
             return 0

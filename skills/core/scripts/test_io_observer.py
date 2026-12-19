@@ -857,3 +857,56 @@ def test_antigravity_pre_tool_use_sets_command_checked_for_note_recovery(
     assert changes.notes_during_bash(
         root, "antigravity-ide", f"{cid}-turn-1", ag.observer_call_id(2)
     )
+
+
+def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_notes(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as changes
+
+    # 1. Potentially active detached background writer (`bash notes.sh &`) fails closed
+    #    even after its shell Post closed its journal interval before the foreground call.
+    root_bg = tmp_path / "repo-detached"
+    state_bg = root_bg / ".mycelium"
+    (root_bg / ".living").mkdir(parents=True)
+    state_bg.mkdir(parents=True)
+    (root_bg / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    io.pre(
+        state_bg, host="codex", session="s1", call_id="c-bg", tool="Bash",
+        snapshot=True, repo_root=root_bg, background=True, detached=True, command_checked=True,
+    )
+    io.post(
+        state_bg, host="codex", session="s1", call_id="c-bg", tool="Bash",
+        repo_root=root_bg, background=True, bash_cmd="bash notes.sh &",
+    )
+    io.pre(
+        state_bg, host="codex", session="s1", call_id="c-fg", tool="Bash",
+        snapshot=True, repo_root=root_bg, command_checked=True,
+    )
+    (root_bg / ".living" / "learnings.md").write_text("from detached job\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root_bg, "codex", "s1", "c-fg")
+
+    # 2. Eligible subproject notes on the session's path earn credit; sibling projects do not.
+    root_sub = tmp_path / "repo-sub"
+    state_sub = root_sub / ".mycelium"
+    (root_sub / ".living").mkdir(parents=True)
+    (root_sub / "proj_a" / ".living").mkdir(parents=True)
+    (root_sub / "proj_b" / ".living").mkdir(parents=True)
+    state_sub.mkdir(parents=True)
+    (root_sub / "proj_a" / ".living" / "learnings.md").write_text("a1\n", encoding="utf-8")
+    (root_sub / "proj_b" / ".living" / "learnings.md").write_text("b1\n", encoding="utf-8")
+    proj_a_dir = str(root_sub / "proj_a")
+    io.pre(
+        state_sub, host="claude", session="s1", call_id="c-sub", tool="Bash",
+        snapshot=True, repo_root=root_sub, command_checked=True, session_dir=proj_a_dir,
+    )
+    # Updating sibling proj_b must NOT credit a proj_a session.
+    (root_sub / "proj_b" / ".living" / "learnings.md").write_text("b2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,)
+    )
+    # Updating eligible proj_a DOES earn credit.
+    (root_sub / "proj_a" / ".living" / "learnings.md").write_text("a2\n", encoding="utf-8")
+    assert changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,)
+    )
