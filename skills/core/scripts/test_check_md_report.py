@@ -150,11 +150,24 @@ def test_scan_malformed_markers_fail_closed(md: str, expected_code: str) -> None
 
 
 def test_scan_linear_time_under_adversarial_backticks_and_comments() -> None:
-    adversarial = ("` " * 10000) + ("\n\nx " + "<!-- " * 5000) + "\n\n<!-- val:ok -->1<!-- /val -->\n"
-    t0 = time.process_time()
-    spans, findings = cmr.scan_markdown_spans(adversarial)
-    elapsed = time.process_time() - t0
-    assert elapsed < 5.0, f"scanner took {elapsed:.3f}s CPU on adversarial input"
+    import gc
+
+    def _measure(n: int) -> tuple[float, list[cmr.MdSpan], list[dict[str, object]]]:
+        adversarial = ("` " * n) + ("\n\nx " + "<!-- " * (n // 2)) + "\n\n<!-- val:ok -->1<!-- /val -->\n"
+        gc.collect()
+        t0 = time.process_time()
+        spans, findings = cmr.scan_markdown_spans(adversarial)
+        return time.process_time() - t0, spans, findings
+
+    # 8x size growth (1,250 -> 10,000 backticks + n/2 comments): linear ~8x vs quadratic ~64x.
+    pairs = [(_measure(1_250), _measure(10_000)) for _ in range(3)]
+    t_small = min(s[0] for s, _ in pairs)
+    t_large = min(lg[0] for _, lg in pairs)
+    _, spans, findings = pairs[-1][1]
+    assert t_large < 60.0, (t_small, t_large)
+    assert t_large < max(t_small * 20.0, 0.25), (
+        f"adversarial backtick/comment scan scaled superlinearly: small={t_small:.4f}s, large={t_large:.4f}s CPU"
+    )
     assert findings == []
     assert len(spans) == 1
     assert spans[0].target == "ok"
@@ -631,11 +644,23 @@ def test_p1_7_write_refuses_corrupting_backtick_replacement_and_nul(
 
 
 def test_p2_9_unterminated_block_comments_scale_linearly() -> None:
-    md_8k = ("<!-- open\n\n" * 8000) + "<!-- val:ok -->1<!-- /val -->\n"
-    t0 = time.process_time()
-    _spans, _findings = cmr.scan_markdown_spans(md_8k)
-    elapsed = time.process_time() - t0
-    assert elapsed < 5.0, f"unterminated comments took {elapsed:.3f}s CPU (expected linear time)"
+    import gc
+
+    def _measure(n: int) -> float:
+        md = ("<!-- open\n\n" * n) + "<!-- val:ok -->1<!-- /val -->\n"
+        gc.collect()
+        t0 = time.process_time()
+        _spans, _findings = cmr.scan_markdown_spans(md)
+        return time.process_time() - t0
+
+    # 8x size growth (1,000 -> 8,000 blocks): linear ~8x vs quadratic ~64x.
+    pairs = [(_measure(1_000), _measure(8_000)) for _ in range(3)]
+    t_small = min(s for s, _ in pairs)
+    t_large = min(lg for _, lg in pairs)
+    assert t_large < 60.0, (t_small, t_large)
+    assert t_large < max(t_small * 20.0, 0.25), (
+        f"unterminated block comments scaled superlinearly: 1k={t_small:.4f}s, 8k={t_large:.4f}s CPU"
+    )
 
 
 def test_p2_10_to_p2_13_metadata_validation_explicit_params_sources_warnings_and_spec_str(

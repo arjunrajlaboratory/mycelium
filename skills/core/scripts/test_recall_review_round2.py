@@ -310,9 +310,35 @@ def test_oversized_choice_file_is_read_no_further(
         f"expected bounded reads <= {ar.ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1} bytes, got {bytes_read_calls}"
     )
 
-    t0 = time.monotonic()
-    proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big", "cwd": str(repo),
-                      "prompt": PROMPT}, repo)
-    elapsed = time.monotonic() - t0
-    assert proc.returncode == 0 and "L-1" not in proc.stdout
-    assert elapsed < 15.0, elapsed
+    # Verify the shell hook's independent choice-file read bound via child CPU
+    # scaling across a 65,536x file-size jump (8 KiB vs 512 MiB sparse): bounded
+    # `read -n 4097` stays ~1x while an unbounded shell scan (`tr`/`grep`) scales
+    # with file size and blows past the child CPU bound.
+    import resource
+
+    def _measure_shell_hook(size_bytes: int) -> tuple[float, float]:
+        with choice_path.open("wb") as fh:
+            fh.seek(size_bytes)
+            fh.write(b'{"active_recall": true}\n')
+        r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        c0 = r0.ru_utime + r0.ru_stime
+        t0 = time.monotonic()
+        proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big",
+                          "cwd": str(repo), "prompt": PROMPT}, repo)
+        wall = time.monotonic() - t0
+        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        child_cpu = (r1.ru_utime + r1.ru_stime) - c0
+        assert proc.returncode == 0 and "L-1" not in proc.stdout
+        return child_cpu, wall
+
+    pairs = [
+        (_measure_shell_hook(8 * 1024), _measure_shell_hook(512 * 1024 * 1024))
+        for _ in range(2)
+    ]
+    small_cpu = min(s[0] for s, _ in pairs)
+    big_cpu = min(lg[0] for _, lg in pairs)
+    big_wall = min(lg[1] for _, lg in pairs)
+    assert big_wall < 15.0, (small_cpu, big_cpu, big_wall)
+    assert big_cpu < max(small_cpu * 8.0, 1.0), (
+        f"shell hook CPU grew with sparse choice-file size: 8KiB={small_cpu:.3f}s, 512MiB={big_cpu:.3f}s"
+    )

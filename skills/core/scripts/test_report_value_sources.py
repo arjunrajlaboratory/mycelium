@@ -1729,12 +1729,23 @@ def test_codex_r2_p1_p2_p3_invariants(project: Path, monkeypatch: pytest.MonkeyP
     assert all(x == 0 for x in after_clear_parsed) and all(x == 0 for x in after_clear_bytes)
 
     # [P2-5] Unambiguous linear numeric regex shared by check_report_values and sync_html_report!
+    import gc
+
     assert shr._NUMBER_RE is crv._STRICT_NUMBER_RX
-    long_bad = "1" * 20_000 + "x"
-    t0 = time.process_time()
-    assert crv._is_strict_csv_number(long_bad) is False
-    assert shr._is_number(long_bad) is False
-    assert (time.process_time() - t0) < 5.0
+
+    def _measure_num_rx(n: int) -> float:
+        s = "1" * n + "x"
+        gc.collect()
+        t0 = time.process_time()
+        assert crv._is_strict_csv_number(s) is False
+        assert shr._is_number(s) is False
+        return time.process_time() - t0
+
+    rx_pairs = [(_measure_num_rx(2_500), _measure_num_rx(20_000)) for _ in range(3)]
+    t_small_rx = min(s for s, _ in rx_pairs)
+    t_large_rx = min(lg for _, lg in rx_pairs)
+    assert t_large_rx < 60.0, (t_small_rx, t_large_rx)
+    assert t_large_rx < max(t_small_rx * 20.0, 0.15), (t_small_rx, t_large_rx)
 
     # [P2-6] Entry-level finite-scalar validation applies BEFORE locator/role/unlinked dispatch,
     # and strict manifest loading rejects overflowing 1e999 floats!
@@ -2009,27 +2020,45 @@ def test_codex_r3_p1_p2_p3_invariants(project: Path, tmp_path: Path, monkeypatch
         assert shr._is_number(uni_num) is False
 
     # [P3-2] O(n) dotted JSON key parsing and wide composite CSV `where` lookups!
-    t0 = time.process_time()
-    steps = crv._parse_dotted_json_key("a" + "[0]" * 5000)
-    assert steps is not None and len(steps) == 5001
-    assert (time.process_time() - t0) < 5.0
+    import gc
 
-    n_cols = 2000
-    wide_hdr = ",".join(f"c{i}" for i in range(n_cols))
-    wide_row = ",".join(str(i) for i in range(n_cols))
-    wide_csv = tables / "wide_where.csv"
-    wide_bytes = f"{wide_hdr}\n{wide_row}\n".encode("utf-8")
-    wide_csv.write_bytes(wide_bytes)
-    t1 = time.process_time()
-    assert crv.check_numbers([
-        _entry(
-            "analysis/qc/outputs/tables/wide_where.csv",
+    def _measure_dotted(n: int) -> float:
+        expr = "a" + "[0]" * n
+        gc.collect()
+        t0 = time.process_time()
+        steps = crv._parse_dotted_json_key(expr)
+        elapsed = time.process_time() - t0
+        assert steps is not None and len(steps) == n + 1
+        return elapsed
+
+    dot_pairs = [(_measure_dotted(625), _measure_dotted(5000)) for _ in range(3)]
+    t_small_dot = min(s for s, _ in dot_pairs)
+    t_large_dot = min(lg for _, lg in dot_pairs)
+    assert t_large_dot < 60.0, (t_small_dot, t_large_dot)
+    assert t_large_dot < max(t_small_dot * 20.0, 0.15), (t_small_dot, t_large_dot)
+
+    def _measure_wide_csv(n_cols: int) -> float:
+        wide_hdr = ",".join(f"c{i}" for i in range(n_cols))
+        wide_row = ",".join(str(i) for i in range(n_cols))
+        wide_csv = tables / f"wide_where_{n_cols}.csv"
+        wide_bytes = f"{wide_hdr}\n{wide_row}\n".encode("utf-8")
+        wide_csv.write_bytes(wide_bytes)
+        entry = _entry(
+            f"analysis/qc/outputs/tables/wide_where_{n_cols}.csv",
             wide_bytes,
             0,
             {"where": {f"c{i}": i for i in range(n_cols)}, "column": "c0"},
         )
-    ], project) == []
-    assert (time.process_time() - t1) < 5.0
+        gc.collect()
+        t1 = time.process_time()
+        assert crv.check_numbers([entry], project) == []
+        return time.process_time() - t1
+
+    wide_pairs = [(_measure_wide_csv(250), _measure_wide_csv(2000)) for _ in range(3)]
+    t_small_wide = min(s for s, _ in wide_pairs)
+    t_large_wide = min(lg for _, lg in wide_pairs)
+    assert t_large_wide < 60.0, (t_small_wide, t_large_wide)
+    assert t_large_wide < max(t_small_wide * 20.0, 0.25), (t_small_wide, t_large_wide)
 
     # [P3-3] Non-string source.path emits schema-valid `path: None`!
     (bad_path_f,) = crv.check_numbers([{
@@ -2146,10 +2175,11 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
     assert "changed while it was hashed" in res_pub.stdout
     assert not (root_a / "analysis" / "ef" / "outputs" / "numbers.json").exists()
 
-    # [R4 P2-4] Sparse JSON `where` short-circuits on definitive mismatch:
-    # verify exact O(rows) predicate checks (1 lookup per empty row, not rows * predicates)
-    # plus end-to-end check_numbers() on a 25k x 2k fixture.
+    # [R4 P2-4] Sparse JSON `where` short-circuits on definitive mismatch and hoists
+    # predicate-dict traversal outside the row loop: verify exact O(rows) row lookups
+    # AND O(1) predicate traversals, plus end-to-end check_numbers() on 25k x 2k.
     lookup_count = 0
+    where_traversals = 0
 
     class _CountingRow(dict):
         def __contains__(self, key: object) -> bool:
@@ -2167,8 +2197,29 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
             lookup_count += 1
             return super().get(key, default)
 
+    class _CountingWhere(dict):
+        def items(self):
+            nonlocal where_traversals
+            where_traversals += 1
+            return super().items()
+
+        def keys(self):
+            nonlocal where_traversals
+            where_traversals += 1
+            return super().keys()
+
+        def values(self):
+            nonlocal where_traversals
+            where_traversals += 1
+            return super().values()
+
+        def __iter__(self):
+            nonlocal where_traversals
+            where_traversals += 1
+            return super().__iter__()
+
     sparse_rows = [_CountingRow() for _ in range(500)]
-    sparse_loc = {"where": {f"k{i}": i for i in range(200)}, "column": "v"}
+    sparse_loc = {"where": _CountingWhere({f"k{i}": i for i in range(200)}), "column": "v"}
     (direct_f,) = crv._evaluate_json_locator(
         number_id="sp",
         entry={"id": "sp", "value": 1},
@@ -2180,6 +2231,9 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
     assert direct_f["code"] == "locator-missing"
     assert lookup_count == len(sparse_rows), (
         f"expected 1 predicate lookup per empty row ({len(sparse_rows)}), got {lookup_count}"
+    )
+    assert 1 <= where_traversals <= 2, (
+        f"expected O(1) predicate traversal hoisted outside row loop, got {where_traversals}"
     )
 
     sparse_json = tables / "sparse_where.json"
