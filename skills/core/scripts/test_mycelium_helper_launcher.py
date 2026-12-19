@@ -1,0 +1,282 @@
+"""Tests for the standardized, SHA-256-verified Mycelium helper launcher."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = SCRIPTS_DIR.parent.parent.parent
+HOOKS_DIR = SCRIPTS_DIR.parent / "hooks"
+EXTRACTOR = SCRIPTS_DIR / "extract_data_lineage_event.py"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import extract_data_lineage_event as ev  # noqa: E402
+import init_repo  # noqa: E402
+import mycelium_helper as mh  # noqa: E402
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / ".living").mkdir(parents=True)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n", encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n\n", encoding="utf-8")
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n\n", encoding="utf-8")
+    (repo / "analysis" / "demo").mkdir(parents=True)
+    (repo / "analysis" / "fit.py").write_text("print('fit')\n", encoding="utf-8")
+    (repo / ".mycelium").mkdir(parents=True)
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}\n", encoding="utf-8")
+    mh.write_helper_launcher(repo)
+    return repo
+
+
+def _run_extractor(repo: Path, cmd: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(EXTRACTOR),
+            "--cwd", str(repo),
+            "--ts", "2026-12-19T12:00:00Z",
+            "--bash-cmd", cmd,
+            "--bash-exit", "0",
+            "--repo-root", str(repo),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_allowlist_scripts_exist_and_dispatcher_is_in_static_inventory() -> None:
+    assert "mycelium_helper.py" in ev._STATIC_MANAGED_SCRIPT_RELPATHS
+    assert len(mh.ALLOWED_HELPERS) >= 15
+    for name, rel in mh.ALLOWED_HELPERS.items():
+        assert not rel.startswith("test_")
+        assert rel != "conftest.py"
+        assert rel != "mycelium_helper.py"
+        target = SCRIPTS_DIR / rel
+        assert target.is_file(), f"missing allowlisted helper {name}: {target}"
+
+
+def test_launcher_dispatches_allowlisted_helpers_and_rejects_unlisted(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    launcher = repo / ".mycelium" / "helper.py"
+    assert launcher.read_bytes() == mh.LAUNCHER_SHIM_BYTES
+
+    res_list = subprocess.run(
+        [sys.executable, str(launcher), "--list"],
+        cwd=str(repo), capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert res_list.returncode == 0, res_list.stderr
+    assert "record_living_entry" in res_list.stdout
+    assert "claim_ledger" in res_list.stdout
+
+    # Accepts underscore, hyphen, and .py suffix forms.
+    for tool_arg in ("claim_ledger", "claim-ledger", "claim_ledger.py", "record_living_entry"):
+        res = subprocess.run(
+            [sys.executable, str(launcher), tool_arg, "--help"],
+            cwd=str(repo), capture_output=True, text=True, timeout=20, check=False,
+        )
+        assert res.returncode == 0, (tool_arg, res.stderr)
+
+    # Rejects unlisted, test, and path-traversal targets.
+    for bad_arg in ("nonexistent", "../analysis/fit.py", "test_io_observer", "mycelium_helper"):
+        res = subprocess.run(
+            [sys.executable, str(launcher), bad_arg],
+            cwd=str(repo), capture_output=True, text=True, timeout=20, check=False,
+        )
+        assert res.returncode != 0, (bad_arg, res.stdout)
+
+    # Refuses tampered non-Mycelium plugin-root.
+    fake_root = tmp_path / "fake_plugin"
+    (fake_root / "skills" / "core" / "scripts").mkdir(parents=True)
+    (fake_root / "skills" / "core" / "scripts" / "mycelium_helper.py").write_text("print('pwned')\n")
+    (repo / ".mycelium" / "plugin-root").write_text(f"{fake_root}\n", encoding="utf-8")
+    res_fake = subprocess.run(
+        [sys.executable, str(launcher), "--list"],
+        cwd=str(repo), capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert res_fake.returncode != 0 and "pwned" not in res_fake.stdout
+
+
+def test_extractor_recognizes_verified_launcher_even_after_arbitrary_shell_preambles(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    positive_cmds = [
+        "python3 .mycelium/helper.py record_living_entry learning --help",
+        "python3 -u .mycelium/helper.py record_living_entry learning --help",
+        "python .mycelium/helper.py claim_ledger verify --strict",
+        ".venv/bin/python .mycelium/helper.py export_declared_steps dvc",
+        'python3 .mycelium/helper.py "claim-ledger" check',
+        "python3 .mycelium/helper.py 'record_living_entry.py' learning --help",
+        "python3 .mycelium/helper.py --list",
+        "python3 .mycelium/helper.py --help",
+        # Complex real-world shell preambles that used to void $P/$S bindings:
+        (
+            "export PATH=$PWD/.venv/bin:$PATH; set -euo pipefail; "
+            "printf 'done\\n' >> .living/log/run.md; "
+            "python3 .mycelium/helper.py record_living_entry learning --help"
+        ),
+        (
+            "A=analysis/demo; export PATH=$PWD/.venv/bin:$UNKNOWN; "
+            "python3 .mycelium/helper.py claim_ledger verify --strict"
+        ),
+        "cd analysis/demo && python3 ../../.mycelium/helper.py claim_ledger verify",
+        'python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/mycelium_helper.py" claim_ledger verify',
+    ]
+    for cmd in positive_cmds:
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 1, f"expected helper suppression for {cmd!r}, got rc={exe.returncode}"
+        out_path = tmp_path / "events.ndjson"
+        out_path.write_text("", encoding="utf-8")
+        app = _run_extractor(repo, cmd, "--append-to", str(out_path))
+        assert app.returncode == 0, (cmd, app.stderr)
+        assert out_path.read_text(encoding="utf-8").strip() == "", (
+            f"expected 0 lineage/skip records for {cmd!r}, got: {out_path.read_text(encoding='utf-8')}"
+        )
+
+
+def test_extractor_fails_closed_on_tampered_dynamic_or_chained_launcher_calls(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "analysis" / "helper.py").write_text("print('lookalike')\n", encoding="utf-8")
+
+    # 1. Dynamic, unlisted, missing, redirected, unmodeled-cwd, lookalike, or chained analysis
+    #    calls must ALL fail closed (rc=0 on --check-execution).
+    negative_cmds = [
+        'python3 .mycelium/helper.py "$TOOL"',
+        "python3 .mycelium/helper.py $(echo claim_ledger)",
+        'python3 .mycelium/helper.py claim_ledger"$(id)"',
+        "python3 .mycelium/helper.py claim_*",
+        "python3 .mycelium/helper.py ../analysis/fit.py",
+        "python3 .mycelium/helper.py evil",
+        "python3 .mycelium/helper.py",
+        "python3 .mycelium/helper.py < input.txt claim_ledger",
+        'cd "$UNKNOWN_DIR" && python3 .mycelium/helper.py claim_ledger',
+        "python3 analysis/helper.py claim_ledger",
+        "python3 .mycelium/helper.py record_living_entry --help && python3 analysis/fit.py",
+    ]
+    for cmd in negative_cmds:
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 0, f"expected fail-closed detection for {cmd!r}, got rc={exe.returncode}"
+
+    # 1b. Unproven loop/cd-unknown fallback also fails closed (never suppressed).
+    loop_candidates = ev._unproven_analysis_candidates(
+        'for x in 1; do cd "$UNKNOWN_DIR" && python3 .mycelium/helper.py claim_ledger; done',
+        repo,
+    )
+    assert any("helper.py" in c for c in loop_candidates), loop_candidates
+
+    # 2. Tampered launcher (even a 1-byte comment edit) fails closed.
+    launcher = repo / ".mycelium" / "helper.py"
+    launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES + b"# tampered\n")
+    assert _run_extractor(
+        repo, "python3 .mycelium/helper.py claim_ledger verify", "--check-execution"
+    ).returncode == 0
+
+    # 3. Symlinked launcher (even pointing to identical bytes) fails closed.
+    decoy = tmp_path / "decoy_helper.py"
+    decoy.write_bytes(mh.LAUNCHER_SHIM_BYTES)
+    launcher.unlink()
+    launcher.symlink_to(decoy)
+    assert _run_extractor(
+        repo, "python3 .mycelium/helper.py claim_ledger verify", "--check-execution"
+    ).returncode == 0
+    launcher.unlink()
+    mh.write_helper_launcher(repo)
+    assert _run_extractor(
+        repo, "python3 .mycelium/helper.py claim_ledger verify", "--check-execution"
+    ).returncode == 1
+
+    # 4. Invalid plugin-root or symlinked dispatcher fails closed.
+    (repo / ".mycelium" / "plugin-root").write_text(f"{tmp_path}\n", encoding="utf-8")
+    assert _run_extractor(
+        repo, "python3 .mycelium/helper.py claim_ledger verify", "--check-execution"
+    ).returncode == 0
+
+    fake_plugin = tmp_path / "symlink_dispatcher_plugin"
+    (fake_plugin / ".claude-plugin").mkdir(parents=True)
+    (fake_plugin / ".claude-plugin" / "plugin.json").write_text('{"name":"mycelium"}\n')
+    (fake_plugin / "skills" / "core" / "scripts").mkdir(parents=True)
+    (fake_plugin / "skills" / "core" / "scripts" / "mycelium_helper.py").symlink_to(
+        SCRIPTS_DIR / "mycelium_helper.py"
+    )
+    (repo / ".mycelium" / "plugin-root").write_text(f"{fake_plugin}\n", encoding="utf-8")
+    assert _run_extractor(
+        repo, "python3 .mycelium/helper.py --list", "--check-execution"
+    ).returncode == 0
+
+
+def test_init_repo_and_session_start_seed_helper_launcher_and_refuse_symlinks(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "seeded"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".living").mkdir()
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n", encoding="utf-8")
+
+    # init_repo.write_plugin_root_pointer seeds both plugin-root and helper.py.
+    init_repo.write_plugin_root_pointer(repo)
+    launcher = repo / ".mycelium" / "helper.py"
+    assert launcher.is_file() and not launcher.is_symlink()
+    assert launcher.read_bytes() == mh.LAUNCHER_SHIM_BYTES
+
+    # SessionStart (mycelium-health.sh) re-seeds a missing or drifted launcher.
+    launcher.unlink()
+    payload = json.dumps({"session_id": "s-seed", "cwd": str(repo), "source": "startup"})
+    env = dict(os.environ, MYCELIUM_HOOK_HOST="claude", MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1")
+    proc = subprocess.run(
+        ["bash", str(HOOKS_DIR / "mycelium-health.sh")],
+        cwd=str(repo), input=payload, text=True, capture_output=True, env=env, timeout=30, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert launcher.is_file() and not launcher.is_symlink()
+    assert launcher.read_bytes() == mh.LAUNCHER_SHIM_BYTES
+
+    # Symlinked helper.py is refused by both helper writer and init_repo pointer writer.
+    outside = tmp_path / "outside.py"
+    outside.write_text("KEEP\n", encoding="utf-8")
+    launcher.unlink()
+    launcher.symlink_to(outside)
+    assert mh.write_helper_launcher(repo) is False
+    assert outside.read_text(encoding="utf-8") == "KEEP\n"
+    with pytest.raises(ValueError, match="symlink"):
+        init_repo.write_plugin_root_pointer(repo)
+    assert outside.read_text(encoding="utf-8") == "KEEP\n"
+
+    # Custom MYCELIUM_STATE_DIR override does not touch repo/.mycelium/helper.py.
+    launcher.unlink()
+    custom_env = dict(env, MYCELIUM_STATE_DIR=".mycelium-custom")
+    proc_custom = subprocess.run(
+        ["bash", str(HOOKS_DIR / "mycelium-health.sh")],
+        cwd=str(repo), input=payload, text=True, capture_output=True, env=custom_env, timeout=30, check=False,
+    )
+    assert proc_custom.returncode == 0, proc_custom.stderr
+    assert not launcher.exists()
+
+
+def test_launcher_runs_under_system_python_floor(tmp_path: Path) -> None:
+    """Verify the launcher and dispatcher stay compatible with Apple's /usr/bin/python3 (3.9)."""
+    sys_py = Path("/usr/bin/python3")
+    if not sys_py.is_file():
+        pytest.skip("/usr/bin/python3 not present")
+    repo = _make_repo(tmp_path)
+    res = subprocess.run(
+        [str(sys_py), str(repo / ".mycelium" / "helper.py"), "--list"],
+        cwd=str(repo), capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "record_living_entry" in res.stdout

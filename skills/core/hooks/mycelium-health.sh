@@ -132,6 +132,25 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" \
   fi
 fi
 
+# Seed/refresh the deterministic repo-local helper launcher (.mycelium/helper.py)
+# whenever .living/ exists and the shared state directory is `.mycelium`.
+# Steady-state check uses pure bash builtins (0 subprocesses when already current).
+if [[ "${MYCELIUM_SHARED_STATE_DIR:-}" == "$REPO_ROOT/.mycelium" ]] \
+  && [[ -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]] \
+  && [[ -d "$REPO_ROOT/.mycelium" && ! -L "$REPO_ROOT/.mycelium" ]]; then
+  _HELPER_SHIM="$REPO_ROOT/.mycelium/helper.py"
+  _HELPER_DISP="$HERE/../scripts/mycelium_helper.py"
+  if [[ -f "$_HELPER_DISP" && ! -L "$_HELPER_SHIM" ]]; then
+    _SHIM_VER=""
+    if [[ -f "$_HELPER_SHIM" ]]; then
+      { IFS= read -r _ && IFS= read -r _SHIM_VER; } < "$_HELPER_SHIM" 2>/dev/null || _SHIM_VER=""
+    fi
+    if [[ "$_SHIM_VER" != "# mycelium-helper-shim:v1" ]]; then
+      python3 "$_HELPER_DISP" --install-launcher "$REPO_ROOT" >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 if [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true ]]; then
   _ADVISORY_AT=${#MESSAGES}
   MESSAGES="${MESSAGES}SESSION HANDOFF PATH: Write the complete five-section handoff for this root task to ${STATE_DIR}/last-session.md, using exactly these headings in this order, each with content: \`## What was worked on\`, \`## Key decisions made\`, \`## Blockers & surprises\`, \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. The \`### Locked decisions\` subsection (under \`## Key decisions made\`) and the \`### Dead ends — do not redo\` subsection (under \`## Blockers & surprises\`) are optional; Stop accepts a handoff without them. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Accepted Stop will publish it to the shared resume pointer.${MYCELIUM_NL}${MYCELIUM_NL}"

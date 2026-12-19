@@ -309,6 +309,7 @@ _STATIC_MANAGED_SCRIPT_RELPATHS = frozenset(
         "init_repo.py",
         "install_convention.py",
         "migrate_existing_repos.py",
+        "mycelium_helper.py",
         "mycelium_locks.py",
         "recall_lessons.py",
         "register_value.py",
@@ -521,6 +522,43 @@ def _is_managed_utility_path(resolved: Path) -> bool:
         if _is_mycelium_plugin_root(root):
             return True
     return False
+
+
+_HELPER_LAUNCHER_FIRST_ARG_RX = re.compile(
+    r"""[ \t]+(?:(?P<bare>[A-Za-z0-9_.-]+)|"(?P<dq>[A-Za-z0-9_.-]+)"|'(?P<sq>[A-Za-z0-9_.-]+)')(?=$|[ \t;&|()\n#<>])"""
+)
+
+
+def _is_verified_helper_launcher_call(
+    unresolved: Path,
+    bash_cmd: str,
+    arg_start: int,
+    *,
+    cwd_modeled: bool,
+) -> bool:
+    """True when a Python invocation calls a SHA-256-verified `.mycelium/helper.py`
+    launcher with a literal allowlisted Mycelium helper name (or `--list`/`--help`).
+
+    Fails closed on unknown cwd, symlinks, any byte mismatch in `.mycelium/helper.py`,
+    invalid `.mycelium/plugin-root`, redirections before the first operand, dynamic
+    arguments, or unlisted helper names.
+    """
+    if not cwd_modeled or unresolved.name != "helper.py" or unresolved.parent.name != ".mycelium":
+        return False
+    arg_match = _HELPER_LAUNCHER_FIRST_ARG_RX.match(bash_cmd, arg_start)
+    if not arg_match:
+        return False
+    token = arg_match.group("bare") or arg_match.group("dq") or arg_match.group("sq") or ""
+    if not token:
+        return False
+    import mycelium_helper as _mh
+
+    if token not in _mh.LAUNCHER_META_FLAGS and _mh.normalize_helper_name(token) is None:
+        return False
+    ok, plugin_root = _mh.verify_helper_launcher(unresolved, helper_token=token)
+    if not ok or plugin_root is None:
+        return False
+    return _is_mycelium_plugin_root(plugin_root)
 
 
 # Same-command variable assignments used to resolve Mycelium's own helpers
@@ -7873,6 +7911,7 @@ def _detect_scripts_with_cwd(
     require_execution_evidence: bool = False,
     include_inline: bool = True,
     invocations: list[dict[str, Any]] | None = None,
+    allow_helper_launcher: bool = True,
 ) -> list[tuple[Path | UnresolvedScript | None, str | None, Path | None]]:
     """Return (script_path, inline_source, effective_cwd) detections.
 
@@ -8112,6 +8151,23 @@ def _detect_scripts_with_cwd(
             except ValueError:
                 continue
             if _is_managed_utility_path(canonical):
+                continue
+            if (
+                allow_helper_launcher
+                and pattern is RX_PYTHON_SCRIPT_PATH
+                and not _has_unquoted_glob_or_tilde(m.group("path"))
+                and not _expansion(m.group("path"))[0]
+                and (
+                    require_execution_evidence
+                    or _match_is_proven_executed(bash_cmd, m.start(), 0, cwd)
+                )
+                and _is_verified_helper_launcher_call(
+                    unresolved,
+                    shell_cmd,
+                    m.end("path"),
+                    cwd_modeled=prefix_cwd_modeled and not cwd_unknown,
+                )
+            ):
                 continue
             stage_key = (path, _stage_key(shell_cmd, m.start()))
             if stage_key not in seen_paths:
@@ -11056,7 +11112,9 @@ _SEGMENT_TEXT_LIMIT = 16 * 1024
 _SEGMENT_DETECTION_LIMIT = 256
 
 
-def _segment_run_labels(run_words: list[str], cwd: Path) -> list[str]:
+def _segment_run_labels(
+    run_words: list[str], cwd: Path, *, allow_helper_launcher: bool = True
+) -> list[str]:
     """What the detector's own grammar says one simple command runs, without
     requiring proof that it ran. Shared grammar, not an imitation of it
     (pattern 36): terminal and non-executing modes, payload boundaries,
@@ -11068,7 +11126,10 @@ def _segment_run_labels(run_words: list[str], cwd: Path) -> list[str]:
         return []
     try:
         detections = _detect_scripts_with_cwd(
-            text, cwd, require_execution_evidence=False
+            text,
+            cwd,
+            require_execution_evidence=False,
+            allow_helper_launcher=allow_helper_launcher,
         )
     except Exception:  # noqa: BLE001 - a label only; never fail the record
         return []
@@ -11250,6 +11311,7 @@ def _interpreter_runs_named(command: str, cwd: Path) -> list[str]:
 
     start = 0
     for boundary in _SEGMENT_SPLIT_RX.finditer(masked + "\n"):
+        seg_start = start
         segment = masked[start : boundary.start()]
         raw_segment = command[start : boundary.start()]
         start = boundary.end()
@@ -11266,13 +11328,31 @@ def _interpreter_runs_named(command: str, cwd: Path) -> list[str]:
         if index >= len(words):
             continue
         run_words = words[index : index + _SEGMENT_WORD_LIMIT]
-        key = "\0".join(run_words)
+        seg_cwd = cwd
+        allow_helper = True
+        if any("helper.py" in w for w in run_words):
+            cmd_offset = seg_start + (len(raw_segment) - len(raw_segment.lstrip()))
+            if len(command) > UNPROVEN_DETECTION_LIMIT_CHARS or not _match_is_proven_executed(
+                command, cmd_offset, 0, cwd
+            ):
+                allow_helper = False
+            else:
+                eff_cwd, prefix_modeled = _effective_cwd_state(command, cmd_offset, cwd)
+                if prefix_modeled and not _effective_cwd_unknown(command, cmd_offset, cwd):
+                    seg_cwd = eff_cwd
+                else:
+                    allow_helper = False
+            key = f"{seg_cwd}\0{int(allow_helper)}\0" + "\0".join(run_words)
+        else:
+            key = "\0".join(run_words)
         if key in examined:
             continue
         examined.add(key)
         if detector_budget > 0:
             detector_budget -= 1
-            labels = _segment_run_labels(run_words, cwd)
+            labels = _segment_run_labels(
+                run_words, seg_cwd, allow_helper_launcher=allow_helper
+            )
         else:
             labels = []
         if not labels:

@@ -956,6 +956,13 @@ probes ran and what they showed. Each recipe below was checked live on
   overlaps). Note that Pre/Post snapshots prove only that a note changed during
   the call, not intra-command order; run the bundled note writer in its own
   step when strict ordering is required.
+- **Invoking bundled Mycelium helpers without fragile shell preambles.** Use
+  `python3 .mycelium/helper.py <helper> [args...]` (seeded by `init_repo.py`
+  and `SessionStart`). `extract_data_lineage_event.py` recognizes it by exact
+  SHA-256 of `.mycelium/helper.py`, verified `.mycelium/plugin-root`, non-symlink
+  dispatcher/target files, and a literal allowlisted `<helper>` name — even
+  after arbitrary `export PATH=...` / `set -eu` / `printf` preambles. Any
+  tampered, symlinked, dynamic, or unlisted call fails closed.
 - **Silent lineage gaps.** Replay real tool calls from a transcript
   (`~/.claude/projects/<proj>/**/*.jsonl`, or `zstd -dc` Codex rollouts) against
   the historical commit's hooks in a throwaway clone; `tools/lineage_replay.py`
