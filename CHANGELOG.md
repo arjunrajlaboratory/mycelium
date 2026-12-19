@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now closes completed calls across prior turns, aged same-turn intervals, and
   untracked (`task is None`) background/detached calls while preserving host
   `task` identifiers across duplicate `PreToolUse` hooks.
+- **Claim-verification architecture overview (`docs/claim-verification.md`,
+  `README.md`).** Documents Mycelium's three-zone verification model (mechanical
+  kernel, 7-specialist adversarial review oracle, and human governance /
+  crystallization gate), staleness propagation across `.living/claims.json`,
+  inline `val`/`param`/`spec`/`cite` bindings, and multi-repo field metrics.
 
 ### Changed
 
