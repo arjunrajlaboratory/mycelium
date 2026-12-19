@@ -348,13 +348,23 @@ def test_oversized_choice_file_is_read_no_further(
     stub_bin = repo.parent / "_stub_py_bin"
     stub_bin.mkdir(exist_ok=True)
     py_stub = stub_bin / "python3"
-    py_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    py_stub.write_text("#!/bin/sh\necho STUB_PY_RAN\nexit 0\n", encoding="utf-8")
     py_stub.chmod(0o755)
     shell_env = dict(os.environ, PATH=f"{stub_bin}:{os.environ.get('PATH', '')}")
+    # Omit `cwd` from the payload so the hook inspects `$PWD` directly (even if
+    # tmp_path contains non-ASCII characters that json.dumps escapes as \uXXXX).
     payload_str = json.dumps({
         "hook_event_name": "UserPromptSubmit", "session_id": "s-nonnul",
-        "cwd": str(repo), "prompt": PROMPT,
+        "prompt": PROMPT,
     })
+
+    # Positive control: exact opt-out short-circuits in shell without invoking python3.
+    choice_path.write_bytes(b'{"active_recall": false}\n')
+    ctrl = subprocess.run(
+        ["bash", str(RECALL_HOOK)], input=payload_str, text=True,
+        capture_output=True, cwd=repo, env=shell_env, timeout=15, check=False,
+    )
+    assert ctrl.returncode == 0 and "STUB_PY_RAN" not in ctrl.stdout, ctrl.stdout
 
     def _measure_shell_non_nul(size_bytes: int) -> tuple[float, float]:
         choice_path.write_bytes(b" " * size_bytes + b'{"active_recall": true}\n')
@@ -368,7 +378,7 @@ def test_oversized_choice_file_is_read_no_further(
         wall = time.monotonic() - t0
         r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
         child_cpu = (r1.ru_utime + r1.ru_stime) - c0
-        assert proc.returncode == 0 and "L-1" not in proc.stdout
+        assert proc.returncode == 0 and "STUB_PY_RAN" in proc.stdout and "L-1" not in proc.stdout
         return child_cpu, wall
 
     try:

@@ -2243,20 +2243,32 @@ def test_codex_r4_p1_p2_invariants(project: Path, tmp_path: Path, monkeypatch: p
         f"got {where_item_yields}"
     )
 
-    sparse_json = tables / "sparse_where.json"
-    sparse_bytes = ("[" + ",".join("{}" for _ in range(25_000)) + "]").encode("utf-8")
-    sparse_json.write_bytes(sparse_bytes)
-    t0 = time.process_time()
-    (sp_f,) = crv.check_numbers([
-        _entry(
-            "analysis/qc/outputs/tables/sparse_where.json",
-            sparse_bytes,
-            1,
-            {"where": {f"k{i}": i for i in range(2000)}, "column": "v"},
-        )
-    ], project)
-    assert sp_f["code"] == "locator-missing"
-    assert (time.process_time() - t0) < 60.0
+    import gc
+
+    def _measure_sparse_json(n_rows: int, n_preds: int) -> float:
+        rel = f"analysis/qc/outputs/tables/sparse_where_{n_rows}_{n_preds}.json"
+        raw = ("[" + ",".join("{}" for _ in range(n_rows)) + "]").encode("utf-8")
+        (project / rel).write_bytes(raw)
+        entry = _entry(rel, raw, 1, {"where": {f"k{i}": i for i in range(n_preds)}, "column": "v"})
+        gc.collect()
+        t0 = time.process_time()
+        (sp_f,) = crv.check_numbers([entry], project)
+        elapsed = time.process_time() - t0
+        assert sp_f["code"] == "locator-missing"
+        return elapsed
+
+    # Growing rows 8x AND predicates 8x (64x product): short-circuited hoisted
+    # evaluation scales ~8x with rows, while O(rows * preds) regressions scale ~64x.
+    sp_pairs = [
+        (_measure_sparse_json(3_125, 250), _measure_sparse_json(25_000, 2_000))
+        for _ in range(3)
+    ]
+    t_small_sp = min(s for s, _ in sp_pairs)
+    t_large_sp = min(lg for _, lg in sp_pairs)
+    assert t_large_sp < 60.0, (t_small_sp, t_large_sp)
+    assert t_large_sp < max(t_small_sp * 20.0, 0.25), (
+        f"sparse JSON where scan scaled superlinearly: small={t_small_sp:.4f}s, large={t_large_sp:.4f}s CPU"
+    )
 
     # [R5 P1-2] Root retargeting AFTER hashing (immediately after acquiring flock) must NOT
     # redirect registration into checkout B or write into A!
