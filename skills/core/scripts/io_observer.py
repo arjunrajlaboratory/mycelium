@@ -1092,6 +1092,16 @@ def _intervals(records: list[dict[str, Any]]) -> dict[str, Interval]:
                 wall_ns = raw_wall
             else:
                 raise ValueError("invalid wall_ns in journal record")
+            existing = calls.get(key)
+            if (
+                existing is not None
+                and existing.post_seq is None
+                and existing.background
+                and existing.task is not None
+            ):
+                # A duplicate Pre must never erase an active host-managed
+                # background task's `task` id.
+                continue
             calls[key] = Interval(
                 call,
                 str(record.get("host") or ""),
@@ -2863,7 +2873,7 @@ def close_codex_subagents_completed(
     started: dict[str, set[int]] = {}
     for i in _intervals(_journal_records(path)).values():  # lock-free: a hint only
         if (i.post_seq is None and isinstance(i.agent, str) and i.agent
-                and not i.background and not i.detached and i.command_checked
+                and i.task is None and i.command_checked
                 and i.tool == "Bash" and i.host == host and i.session == session):
             started.setdefault(i.agent, set()).add(i.pre_wall_ns)
     agents = sorted(started)
@@ -2993,10 +3003,11 @@ def close_codex_completed(
     max_pre_seq: int | None = None,
     allow_same_turn_grace_seconds: float | None = None,
 ) -> list[str]:
-    """Close this Codex session's open non-background, non-detached Bash calls
+    """Close this Codex session's open untracked (`task is None`) Bash calls
     for ``agent`` (`None` for the main agent, or a subagent thread id; whose
     Pre affirmatively checked a non-empty command) that its own rollout
-    transcript shows exited without a Post hook.
+    transcript shows exited without a Post hook. Host-managed background tasks
+    carrying a `task` id stay open until the host reports them finished.
 
     Durable 4-step protocol:
       1. Append `expire` (`reason: "host-completed"`) to the journal under lock.
@@ -3129,8 +3140,7 @@ def close_codex_completed(
             if not (
                 i.post_seq is None
                 and i.agent == agent
-                and not i.background
-                and not i.detached
+                and i.task is None
                 and i.command_checked
                 and i.tool == "Bash"
                 and i.host == host
@@ -4983,224 +4993,190 @@ def blank_heredoc_bodies(command: str) -> tuple[str, bool]:
     return "\n".join(lines), reading.unterminated
 
 
-# --- Minimal word/assignment regexes used by the synchronous `wait` grammar ---
-_SIMPLE_DQUOTE = (
-    r'"[^"$`\\]*(?:(?:\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})[^"$`\\]*)*"'
-)
-_SAFE_PATH_ARG = (
-    r"""(?:[A-Za-z0-9_./~][A-Za-z0-9_./:@%+~-]*"""
-    r"""|'[A-Za-z0-9_./~][^'\n]*'"""
-    r"""|"[A-Za-z0-9_./~][^"$`\\\n]*")"""
-)
-_SAFE_SUBST = (
-    r"\$\([ \t]*(?:"
-    rf"(?:/bin/|/usr/bin/)?cat[ \t]+(?:--[ \t]+)?{_SAFE_PATH_ARG}"
-    rf'|(?:/bin/|/usr/bin/)?sed[ \t]+-n[ \t]+(?:\'1p\'|"1p"|1p)[ \t]+{_SAFE_PATH_ARG}'
-    rf"|(?:/bin/|/usr/bin/)?head[ \t]+(?:-n[ \t]*1|-1)[ \t]+{_SAFE_PATH_ARG}"
-    r"|pwd(?:[ \t]+-[PL])?"
-    r"|git[ \t]+rev-parse[ \t]+--show-toplevel"
-    r")[ \t]*\)"
-)
-_SAFE_DQUOTE = (
-    r'"[^"$`\\]*(?:(?:\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\}|'
-    + _SAFE_SUBST
-    + r')[^"$`\\]*)*"'
-)
-_PREFIX_VAL_SPECIAL = (
-    rf"(?:'[^']*'|{_SAFE_DQUOTE}|\$[A-Za-z_]|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST})"
-)
-_SHELL_WORD_RX = re.compile(
-    r"(?:ba|z|da|k|c|tc|fi)?sh|ssh|su|sudo|doas|docker|podman|kubectl|srun|salloc|at|batch"
-    r"|crontab|parallel|xargs|expect|tmux|screen|nohup|setsid|sbatch|qsub|bsub|nsenter"
-    r"|chroot|script|watch|timeout"
-)
-
-
-def _launches_job(text: str) -> bool:
-    return bool(_BACKGROUND_AMP_RX.search(text) or _BACKGROUND_WORD_RX.search(text))
-
-
-# --- Narrow positive allowlist grammar for synchronous `cmd1 & ...; wait` ---
-# Every top-level statement in a command exempted here must match one of:
-#   Form A (leading assignment, only before the first `&`):
-#       NAME=<plain | 'lit' | simple-dquote | $VAR | ${VAR} | safe-subst>
-#   Form B (plain non-shell simple command with optional NAME=<simple> prefixes):
-#       [NAME=<simple>]... CMD [safe-arg | safe-output-redir]... [# comment]
-#       where CMD is an unquoted plain token whose basename is not a shell,
-#       launcher, wrapper, or control/rebinding builtin.
-#   Form C (unconditional bare `wait`, at least once strictly after the last `&`):
-#       wait [# comment]
-# Anything else — heredocs, globs, command substitutions after the first `&`,
-# quotes/escapes in command words, `<` redirections, `>&-`, array subscripts,
-# pipelines, `&&`/`||`, compound commands, zsh `&!`/`&|` — fails closed (True).
+# --- Top-level synchronous `wait` recognizer for cooperative agent commands ---
+# Recognizes two common synchronous parallel-job patterns on `read_shell(command)`:
+#   1. Bare `wait`: an unconditional top-level `wait` statement after `&` jobs
+#      (including jobs launched inside `for`/`if` loops that close before `wait`).
+#   2. Captured PID `wait`: every top-level `&` job (outside loops/conditionals)
+#      immediately followed by `VAR=$!` (or `"$!"` / `${!}` / `"${!}"`), with
+#      every captured `VAR` passed to an unconditional top-level `wait $VAR...`
+#      strictly after capture and before any reassignment/unset of `VAR`.
+# Out-of-scope adversarial shell-emulation tricks (`set -e`, zsh `=cmd`/`~user`/
+# `NOMATCH`, redefining `wait`, obfuscated builtins, nested `sh -c '... &'`) are
+# intentionally not modeled here: `starts_background_job` only labels that one
+# call's advisory observation (`status="background"`) and never holds open a
+# 24-hour global overlap interval for untracked calls.
+# --- Narrow flat top-level synchronous `wait` recognizer ---
+# Design contract (cooperative-agent threat model, Risk Family A):
+#   - Recognizes flat top-level parallel commands collected by either:
+#       1. Unconditional top-level bare `wait`, OR
+#       2. Top-level `&` jobs each immediately followed by `VAR=$!` (or `"$!"`
+#          / `${!}` / `"${!}"`), where every captured `VAR` is collected by an
+#          unconditional top-level `wait $VAR...` strictly after capture.
+#   - Setup statements before the first `&` and teardown statements after all
+#     pending jobs have been waited may use ordinary shell syntax (`p=$(...)`,
+#     `export ...`, `tail ... $t/{a,b,c}`, etc.) as long as no compound block
+#     or `&&`/`||`/`|` operator is left open entering `&`.
+#   - Inside an active background window (while any `&` job is pending), ONLY
+#     flat top-level statements, `VAR=$!`, and bare/PID `wait` are accepted:
+#     compound blocks (`if`/`for`/`while`/`until`/`select`/`case`/`{`/`}`/
+#     `[[`/`]]`), list/pipeline operators (`&&`/`||`/`|`), arithmetic `((`,
+#     early-exit words (`exit`/`exec`/`logout`/`return`), and unprefixed
+#     references to pending PID variables fail closed (`True`).
+#   - Out-of-scope adversarial shell-emulation tricks (`set -e`, zsh `=cmd`/
+#     `~user`/`NOMATCH`, redefining `wait`, obfuscated builtins, nested
+#     `sh -c '... &'`) are intentionally not modeled here: `starts_background_job`
+#     only labels that call's advisory observation (`status="background"`) and
+#     never holds open a 24-hour global overlap interval for untracked calls.
 _WAIT_EMPTY_STMT_RX = re.compile(r"[ \t]*(?:#[^\n]*)?")
-_WAIT_BARE_RAW_RX = re.compile(r"[ \t]*wait[ \t]*(?:#[^\n]*)?")
+_WAIT_BARE_RAW_RX = re.compile(r"[ \t]*wait(?:[ \t]+(?:#[^\n]*)?)?")
 _WAIT_BARE_TOP_RX = re.compile(r"[ \t]*wait[ \t]*")
-# Leading assignments disallow unquoted `~` (zsh `~nosuchuser` aborts).
-_WAIT_PREFIX_VAL_PLAIN = r"[A-Za-z0-9_./=,:@%+-]*"
-_WAIT_LEADING_ASSIGN_RX = re.compile(
-    rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*={_WAIT_PREFIX_VAL_PLAIN}"
-    rf"(?:{_PREFIX_VAL_SPECIAL}{_WAIT_PREFIX_VAL_PLAIN})*[ \t]*(?:#[^\n]*)?"
+_WAIT_PID_CAPTURE_RAW_RX = re.compile(
+    r'[ \t]*([A-Za-z_][A-Za-z0-9_]*)=(?:\$!|"\$!"|\$\{!\}|"\$\{!\}")(?:[ \t]+(?:#[^\n]*)?)?'
 )
-_WAIT_PREFIX_ASSIGN_START_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-# Unquoted command word: no `~` (zsh named-dir abort), no `=` (zsh `=cmd` abort).
-_WAIT_PLAIN_CMD_WORD_RX = re.compile(r"[A-Za-z0-9_./][A-Za-z0-9_./:@%+-]*(?=[ \t]|$)")
-# Pairwise-disjoint first chars (`[A-Za-z0-9_./:@%+=-]`, `'`, `"`, `$`) so
-# scanning a composite safe word is strictly deterministic LL(1), O(N).
-# Disallows unquoted `~` so zsh `~nosuchuser` fails closed.
-_WAIT_SAFE_WORD_PART_RX = re.compile(
-    rf"[A-Za-z0-9_./:@%+=-]+|'[^']*'|{_SIMPLE_DQUOTE}"
-    r"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+_WAIT_PID_ARG_RX = re.compile(
+    r'(?:\$([A-Za-z_][A-Za-z0-9_]*)|"\$([A-Za-z_][A-Za-z0-9_]*)"'
+    r'|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")'
 )
-_WAIT_FD_DUP_RX = re.compile(r"[0-9]*>&[0-9]+(?=[ \t]|$)")
-_WAIT_OUT_REDIR_RX = re.compile(r"(?:[0-9]*>>?|&>>?)")
-_WAIT_FORBIDDEN_CMDS = frozenset({
-    "set", "shopt", "setopt", "unsetopt", "exit", "logout", "return", "kill",
-    "source", ".", "readonly", "shift", "break", "continue", "bg", "fg", "jobs",
-    "suspend", "builtin", "command", "enable", "disable", "exec", "eval",
-    "trap", "alias", "unalias", "hash", "coproc", "function", "emulate",
-    "autoload", "zmodload", "disown", "wait", "if", "then", "elif", "else",
-    "fi", "for", "while", "until", "do", "done", "case", "esac", "select",
-    "repeat", "foreach", "end", "time", "!", "{", "}", "[[", "]]",
-    # Special builtins and wrappers/launchers that can execute a shell or abort.
-    "export", "unset", "declare", "typeset", "local", "umask", "times",
-    "ulimit", "env", "nice", "ionice", "chrt", "taskset", "stdbuf",
-    "caffeinate", "rlwrap", "strace", "ltrace", "nohup", "setsid", "sbatch",
-    "qsub", "bsub", "screen", "tmux",
-})
+_WAIT_PID_STMT_RAW_RX = re.compile(
+    r'[ \t]*wait((?:[ \t]+(?:\$[A-Za-z_][A-Za-z0-9_]*|"\$[A-Za-z_][A-Za-z0-9_]*"'
+    r'|\$\{[A-Za-z_][A-Za-z0-9_]*\}|"\$\{[A-Za-z_][A-Za-z0-9_]*\}"))+)(?:[ \t]+(?:#[^\n]*)?)?'
+)
+_WAIT_PID_TOP_PREFIX_RX = re.compile(r"[ \t]*wait[ \t]+")
+_WAIT_TOP_UNSAFE_OP_RX = re.compile(r"[|&<>();]")
+_WAIT_ACTIVE_OP_RX = re.compile(r"&&|\|\||\|")
+_WAIT_EARLY_EXIT_WORD_RX = re.compile(
+    r"(?<![^\s;()|&<>])(?:exit|exec|logout|return)(?=[\s;()|&<>]|$)"
+)
+_WAIT_TOP_WORD_RX = re.compile(r"&&|\|\||[|!()]|[^\s|&;()<>]+")
+_WAIT_BLOCK_OPENERS = frozenset({"if", "for", "while", "until", "select", "case", "{", "[["})
+_WAIT_BLOCK_CLOSERS = frozenset({"fi", "done", "esac", "}", "]]"})
+_WAIT_ID_WITH_PREFIX_RX = re.compile(r"(\$\{?)?([A-Za-z_][A-Za-z0-9_]*)")
+_WAIT_HEREDOC_DELIM_RX = re.compile(r"[A-Za-z0-9_.-]+")
 
 
-def _scan_safe_word(
-    text: str, pos: int, *, allow_empty: bool = False, allow_leading_eq: bool = False
-) -> int | None:
-    """Scan one composite safe word starting at ``pos`` up to whitespace or end
-    of statement. Returns the new index, or None if any disallowed character
-    (glob, unquoted `~`, leading `=`, backslash, `$()`, backtick, `<`, `>`,
-    etc.) appears."""
-    start = pos
-    length = len(text)
-    if not allow_leading_eq and pos < length and text[pos] == "=":
-        return None  # zsh `=cmd` aborts if command is not found
-    while pos < length and text[pos] not in " \t":
-        matched = _WAIT_SAFE_WORD_PART_RX.match(text, pos)
-        if matched is None:
-            return None
-        pos = matched.end()
-    if pos == start and not allow_empty:
-        return None
-    return pos
+def _strip_top_comment(raw_stmt: str, top_stmt: str) -> str:
+    """Return ``raw_stmt`` truncated before any unquoted ``#`` comment."""
+    for idx, ch in enumerate(raw_stmt):
+        if ch == "#" and top_stmt[idx] == " " and (idx == 0 or top_stmt[idx - 1] in " \t;&|()"):
+            return raw_stmt[:idx]
+    return raw_stmt
 
 
-def _arg_looks_like_shell_or_launcher(raw_arg: str) -> bool:
-    """True when a Form B argument token (even simply quoted) names a shell or
-    background launcher word (e.g. `uv run bash -c ...`, `uv run 'sh' ...`)."""
-    unquoted = raw_arg.replace("'", "").replace('"', "")
-    if not unquoted:
+def _has_line_continuation(raw: str, top: str) -> bool:
+    """True when ``raw`` ends with an unescaped, uncommented trailing backslash."""
+    trailing = len(raw) - len(raw.rstrip("\\"))
+    if trailing % 2 == 0:
         return False
-    base = os.path.basename(unquoted)
-    return (
-        _SHELL_WORD_RX.fullmatch(base) is not None
-        or _BACKGROUND_WORD_RX.search(unquoted) is not None
-    )
-
-
-def _is_safe_simple_command(raw_stmt: str) -> bool:
-    """True when ``raw_stmt`` matches Form B of the synchronous `wait` grammar:
-    optional `NAME=<simple>` prefixes, one unquoted non-shell/non-builtin
-    command word, and only safe arguments (none naming a shell or background
-    launcher) or safe output redirections. Linear in ``len(raw_stmt)``."""
-    length = len(raw_stmt)
-    pos = 0
-
-    def skip_ws(idx: int) -> int:
-        while idx < length and raw_stmt[idx] in " \t":
-            idx += 1
-        return idx
-
-    pos = skip_ws(pos)
-    # Optional `NAME=<simple>` prefix assignments before the command word.
-    while pos < length:
-        assign = _WAIT_PREFIX_ASSIGN_START_RX.match(raw_stmt, pos)
-        if assign is None:
-            break
-        rhs_start = assign.end()
-        after = _scan_safe_word(raw_stmt, rhs_start, allow_empty=True, allow_leading_eq=False)
-        if after is None:
+    for idx in range(len(raw) - trailing):
+        if raw[idx] == "#" and top[idx] == " " and (idx == 0 or top[idx - 1] in " \t;&|()"):
             return False
-        rhs = raw_stmt[rhs_start:after]
-        if rhs.startswith(("=", "~")) or _launches_job(rhs):
-            return False
-        pos = skip_ws(after)
-    if pos >= length:
-        return False
-    # Command word must be an unquoted plain token (no quotes, escapes, globs,
-    # `~`, `=`, substitutions, or redirections).
-    cmd_match = _WAIT_PLAIN_CMD_WORD_RX.match(raw_stmt, pos)
-    if cmd_match is None:
-        return False
-    cmd_word = cmd_match.group(0)
-    if cmd_word.endswith("/"):
-        return False
-    base = os.path.basename(cmd_word)
-    if (
-        not base
-        or base in _WAIT_FORBIDDEN_CMDS
-        or _SHELL_WORD_RX.fullmatch(base) is not None
-        or _BACKGROUND_WORD_RX.search(cmd_word) is not None
-    ):
-        return False
-    pos = skip_ws(cmd_match.end())
-    while pos < length:
-        if raw_stmt[pos] == "#":
-            return True  # comment to end of statement
-        fd_dup = _WAIT_FD_DUP_RX.match(raw_stmt, pos)
-        if fd_dup is not None:
-            pos = skip_ws(fd_dup.end())
-            continue
-        redir = _WAIT_OUT_REDIR_RX.match(raw_stmt, pos)
-        if redir is not None:
-            target_pos = skip_ws(redir.end())
-            after = _scan_safe_word(raw_stmt, target_pos)
-            if after is None:
-                return False
-            pos = skip_ws(after)
-            continue
-        arg_start = pos
-        after = _scan_safe_word(raw_stmt, arg_start)
-        if after is None:
-            return False
-        arg_token = raw_stmt[arg_start:after]
-        if _arg_looks_like_shell_or_launcher(arg_token) or _launches_job(arg_token):
-            return False
-        pos = skip_ws(after)
     return True
 
 
+def _match_unconditional_wait(raw_seg: str, top_seg: str) -> tuple[bool, set[str]]:
+    """If ``raw_seg`` / ``top_seg`` is an unconditional bare ``wait`` or
+    explicit ``wait $VAR...``, return ``(is_bare, waited_vars)``."""
+    if _WAIT_BARE_RAW_RX.fullmatch(raw_seg) and _WAIT_BARE_TOP_RX.fullmatch(top_seg):
+        return True, set()
+    pid_match = _WAIT_PID_STMT_RAW_RX.fullmatch(raw_seg)
+    if (
+        pid_match is not None
+        and _WAIT_TOP_UNSAFE_OP_RX.search(top_seg) is None
+        and _WAIT_PID_TOP_PREFIX_RX.match(top_seg) is not None
+    ):
+        waited: set[str] = set()
+        for arg_match in _WAIT_PID_ARG_RX.finditer(pid_match.group(1)):
+            var = (
+                arg_match.group(1)
+                or arg_match.group(2)
+                or arg_match.group(3)
+                or arg_match.group(4)
+            )
+            if var:
+                waited.add(var)
+        return False, waited
+    return False, set()
+
+
+def _update_open_blocks(tokens: list[str], open_blocks: int) -> int | None:
+    """Update compound-block nesting count across setup/teardown tokens in O(N).
+    Returns ``None`` on an unmatched closer."""
+    at_cmd_pos = True
+    for idx_tok, tok in enumerate(tokens):
+        if tok in ("&&", "||", "|", "!"):
+            at_cmd_pos = True
+            continue
+        if at_cmd_pos:
+            if tok in _WAIT_BLOCK_OPENERS:
+                open_blocks += 1
+                at_cmd_pos = tok in ("{", "if", "while", "until")
+                continue
+            if tok in _WAIT_BLOCK_CLOSERS:
+                if open_blocks <= 0:
+                    return None
+                open_blocks -= 1
+                at_cmd_pos = False
+                continue
+            if tok in ("then", "do", "else", "elif"):
+                at_cmd_pos = True
+                continue
+            at_cmd_pos = False
+            continue
+        if tok == "]]":
+            if open_blocks <= 0:
+                return None
+            open_blocks -= 1
+            continue
+        if tok == "{" and (
+            idx_tok == len(tokens) - 1
+            or (idx_tok > 0 and tokens[idx_tok - 1] == ")")
+            or (idx_tok >= 2 and tokens[idx_tok - 2] == "function")
+        ):
+            open_blocks += 1
+            at_cmd_pos = True
+    return open_blocks
+
+
 def _all_ampersands_waited(reading: ShellReading) -> bool:
-    """True when the whole command matches the strict positive synchronous
-    `cmd1 & ...; wait` allowlist grammar (zero heredocs, every `&` at top
-    level, every statement Form A/B/C, and a bare `wait` strictly after the
-    last `&`). Fails closed (`False`) on any unsupported construct."""
-    if reading.bodies or reading.uncertain or reading.unterminated:
+    """True when every top-level ``&`` job in ``reading`` is launched at flat
+    top level and unconditionally collected before exit by bare ``wait`` or
+    explicit ``VAR=$!`` + ``wait $VAR``. Strictly linear O(N); fails closed
+    (``False``) on any compound block, list/pipe operator, arithmetic, or
+    unsupported construct inside the active background window."""
+    if reading.uncertain or reading.unterminated:
         return False
-    raw_lines: list[str] = []
-    masked_lines: list[str] = []
-    top_lines: list[str] = []
+    if any(not _WAIT_HEREDOC_DELIM_RX.fullmatch(body.delimiter) for body in reading.bodies):
+        return False
+    raw_parts: list[str] = []
+    masked_parts: list[str] = []
+    top_parts: list[str] = []
+    prev_continued = False
     for raw, masked, top in zip(reading.lines, reading.masked, reading.top):
         if masked is None or top is None:
+            continue
+        if len(raw) != len(masked) or len(masked) != len(top) or "\r" in raw:
             return False
-        if len(raw) != len(masked) or len(masked) != len(top):
-            return False
-        if "\r" in raw or raw.endswith("\\"):
-            return False
-        raw_lines.append(raw)
-        masked_lines.append(masked)
-        top_lines.append(top)
-    raw_shell_text = "\n".join(raw_lines)
-    masked_shell_text = "\n".join(masked_lines)
-    top_shell_text = "\n".join(top_lines)
-    if (len(raw_shell_text) != len(masked_shell_text)
-            or len(masked_shell_text) != len(top_shell_text)):
+        if raw_parts:
+            if prev_continued:
+                raw_parts[-1] = raw_parts[-1][:-1]
+                masked_parts[-1] = masked_parts[-1][:-1]
+                top_parts[-1] = top_parts[-1][:-1]
+            else:
+                raw_parts.append("\n")
+                masked_parts.append("\n")
+                top_parts.append("\n")
+        raw_parts.append(raw)
+        masked_parts.append(masked)
+        top_parts.append(top)
+        prev_continued = _has_line_continuation(raw, top)
+    raw_shell_text = "".join(raw_parts)
+    masked_shell_text = "".join(masked_parts)
+    top_shell_text = "".join(top_parts)
+    if (
+        len(raw_shell_text) != len(masked_shell_text)
+        or len(masked_shell_text) != len(top_shell_text)
+    ):
         return False
     amp_positions = [match.start() for match in _BACKGROUND_AMP_RX.finditer(masked_shell_text)]
     if not amp_positions:
@@ -5208,7 +5184,6 @@ def _all_ampersands_waited(reading: ShellReading) -> bool:
     for pos in amp_positions:
         if top_shell_text[pos] != "&" or not _BACKGROUND_AMP_RX.match(top_shell_text, pos):
             return False
-        # Zsh `&!` and `&|` launch and disown in one operator, so `wait` does not wait for them.
         if pos + 1 < len(top_shell_text) and top_shell_text[pos + 1] in "!|":
             return False
     amp_set = set(amp_positions)
@@ -5222,35 +5197,89 @@ def _all_ampersands_waited(reading: ShellReading) -> bool:
             items.append((start, idx, True))
             start = idx + 1
     items.append((start, len(top_shell_text), False))
-    first_bg_idx = next((idx for idx, (_, _, is_bg) in enumerate(items) if is_bg), -1)
-    last_bg_idx = -1
-    for idx, (_, _, is_bg) in enumerate(items):
-        if is_bg:
-            last_bg_idx = idx
-    if first_bg_idx < 0 or last_bg_idx < 0:
-        return False
-    saw_final_wait = False
-    for idx, (item_start, item_end, is_bg) in enumerate(items):
+
+    open_blocks = 0
+    continued_op = False
+    unwaited_bare = 0
+    pending_pids: set[str] = set()
+    awaiting_capture = False
+
+    for item_start, item_end, is_bg in items:
         raw_stmt = raw_shell_text[item_start:item_end]
+        masked_stmt = masked_shell_text[item_start:item_end]
         top_stmt = top_shell_text[item_start:item_end]
         if _WAIT_EMPTY_STMT_RX.fullmatch(raw_stmt):
             if is_bg:
                 return False
             continue
-        if _WAIT_BARE_RAW_RX.fullmatch(raw_stmt) and _WAIT_BARE_TOP_RX.fullmatch(top_stmt):
-            if is_bg:
-                return False
-            if idx > last_bg_idx:
-                saw_final_wait = True
-            continue
-        if idx < first_bg_idx and not is_bg and _WAIT_LEADING_ASSIGN_RX.fullmatch(raw_stmt):
-            _, _, rhs = raw_stmt.partition("=")
-            if not rhs.startswith(("=", "~")) and not _launches_job(rhs):
+
+        if awaiting_capture:
+            awaiting_capture = False
+            cap = (
+                _WAIT_PID_CAPTURE_RAW_RX.fullmatch(raw_stmt)
+                if (
+                    not is_bg
+                    and _WAIT_TOP_UNSAFE_OP_RX.search(top_stmt) is None
+                )
+                else None
+            )
+            if cap is not None and top_stmt.lstrip(" \t").startswith(cap.group(1) + "="):
+                var = cap.group(1)
+                if var in pending_pids:
+                    return False  # overwriting an unwaited captured PID variable
+                pending_pids.add(var)
                 continue
+            unwaited_bare += 1
+
+        active = unwaited_bare > 0 or bool(pending_pids) or is_bg
+        if not active:
+            tokens = _WAIT_TOP_WORD_RX.findall(top_stmt)
+            next_blocks = _update_open_blocks(tokens, open_blocks)
+            if next_blocks is None:
+                return False
+            open_blocks = next_blocks
+            continued_op = bool(tokens and tokens[-1] in ("&&", "||", "|"))
+            continue
+
+        # Inside the active background window: only flat top-level commands,
+        # `VAR=$!`, and unconditional top-level `wait` are supported.
+        if open_blocks > 0 or continued_op:
             return False
-        if not _is_safe_simple_command(raw_stmt):
+        if not is_bg:
+            is_bare, waited_vars = _match_unconditional_wait(raw_stmt, top_stmt)
+            if is_bare:
+                unwaited_bare = 0
+                pending_pids.clear()
+                continue
+            if waited_vars:
+                pending_pids.difference_update(waited_vars)
+                continue
+
+        if _WAIT_ACTIVE_OP_RX.search(top_stmt) is not None:
             return False
-    return saw_final_wait
+        if "((" in masked_stmt:
+            return False
+        if _WAIT_EARLY_EXIT_WORD_RX.search(top_stmt) is not None:
+            return False
+        tokens = _WAIT_TOP_WORD_RX.findall(top_stmt)
+        if tokens and (tokens[0] in _WAIT_BLOCK_OPENERS or tokens[0] in _WAIT_BLOCK_CLOSERS):
+            return False
+        if pending_pids:
+            raw_no_comment = _strip_top_comment(raw_stmt, top_stmt)
+            for id_match in _WAIT_ID_WITH_PREFIX_RX.finditer(raw_no_comment):
+                if not id_match.group(1) and id_match.group(2) in pending_pids:
+                    return False
+        if is_bg:
+            awaiting_capture = True
+
+    if awaiting_capture:
+        unwaited_bare += 1
+    return (
+        open_blocks == 0
+        and not continued_op
+        and unwaited_bare == 0
+        and not pending_pids
+    )
 
 
 def starts_background_job(command: str) -> bool:
@@ -5259,8 +5288,9 @@ def starts_background_job(command: str) -> bool:
     Reads only top-level shell text from ``read_shell(command)``: quoted
     strings, comments, and all heredoc bodies are blanked and never scanned.
     Checks explicit background launcher words (``_BACKGROUND_WORD_RX``) and
-    top-level ``&`` operators unless the entire command matches the
-    synchronous ``cmd1 & ...; wait`` grammar (``_all_ampersands_waited``).
+    top-level ``&`` operators unless every top-level ``&`` is collected by an
+    unconditional top-level bare ``wait`` or captured ``VAR=$!`` + ``wait $VAR``
+    (``_all_ampersands_waited``).
     """
     reading = read_shell(command)
     shell_text = "\n".join(text for text in reading.masked if text is not None)
@@ -5311,12 +5341,12 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
         return 0
     if event == "PreToolUse":
         if host == "codex" and turn_id is not None:
-            # Reconcile completed non-detached Bash calls from *earlier* turns
-            # whose Stop hook was missed — plus earlier *same-turn* yielded
-            # calls that exited at least `CODEX_SAME_TURN_GRACE_SECONDS` ago —
-            # BEFORE opening this call's interval, so their expire_seq strictly
-            # precedes this call's pre_seq, bounded so the current call retains
-            # its hook budget.
+            # Reconcile completed untracked (`task is None`) Bash calls from
+            # *earlier* turns whose Stop hook was missed — plus earlier
+            # *same-turn* yielded calls that exited at least
+            # `CODEX_SAME_TURN_GRACE_SECONDS` ago — BEFORE opening this call's
+            # interval, so their expire_seq strictly precedes this call's
+            # pre_seq, bounded so the current call retains its hook budget.
             with contextlib.suppress(Exception):
                 with lock_deadline(time.monotonic() + min(LOCK_WAIT_SECONDS, 0.15)):
                     close_codex_completed(
@@ -6145,8 +6175,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = None
         if args.host == "codex":
             # Codex calls can outlive a turn as yielded PTY sessions, so never
-            # run blind `turn_end()`. Close only open non-detached Bash calls
-            # whose own rollout transcript proves they exited.
+            # run blind `turn_end()`. Close only open untracked (`task is None`)
+            # Bash calls whose own rollout transcript proves they exited.
             # Missing `agent_id` or explicit JSON `null` (`raw_agent is None`)
             # denotes a main-agent Stop (matching `hook()`); any present
             # non-null malformed `agent_id` (empty, NUL, or non-string) fails

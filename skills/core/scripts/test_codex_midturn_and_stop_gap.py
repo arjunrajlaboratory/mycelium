@@ -294,8 +294,8 @@ def test_same_turn_fail_closed_guards(repo: Path, codex_home: Path) -> None:
         _item_completed("c-dup-ts", turn_id="turn-1", completed_at_s=old_comp_s - 10.0),
         # 8. Backdated transcript timestamp on a call whose Pre just happened (< grace)
         _item_completed("c-fresh-pre", turn_id="turn-1", completed_at_s=old_comp_s),
-        # 9. Detached command
-        _item_completed("c-detached", turn_id="turn-1", completed_at_s=old_comp_s),
+        # 9. Host-managed background task (`task_id` present via `"launch"`)
+        _item_completed("c-host-task", turn_id="turn-1", completed_at_s=old_comp_s),
         # 10. Non-int bool exit_code
         _item_completed("c-bool-exit", turn_id="turn-1", exit_code=True, completed_at_s=old_comp_s),
     )
@@ -329,7 +329,7 @@ def test_same_turn_fail_closed_guards(repo: Path, codex_home: Path) -> None:
         state,
         host="codex",
         session=SID,
-        call_id="c-detached",
+        call_id="c-host-task",
         tool="Bash",
         repo_root=repo,
         snapshot=True,
@@ -338,7 +338,18 @@ def test_same_turn_fail_closed_guards(repo: Path, codex_home: Path) -> None:
         command_checked=True,
         turn_id="turn-1",
     )
-    _backdate_pre_wall_ns(state, "c-detached", old_pre_ns)
+    io.post(
+        state,
+        host="codex",
+        session=SID,
+        call_id="c-host-task",
+        tool="Bash",
+        repo_root=repo,
+        background=True,
+        task_id="t-host-1",
+        bash_cmd="python worker.py &",
+    )
+    _backdate_pre_wall_ns(state, "c-host-task", old_pre_ns)
 
     closed = io.close_codex_completed(
         state,

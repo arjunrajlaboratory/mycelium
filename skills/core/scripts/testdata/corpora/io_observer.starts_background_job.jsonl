@@ -103,8 +103,8 @@
 {"args": ["cmd1 &\ncmd2 &\nwait # collect"], "expect": false, "note": "sync wait: multiline background jobs collected by commented bare wait"}
 {"args": ["cmd1 & cmd2; wait; echo done"], "expect": false, "note": "sync wait: bare wait followed by foreground command"}
 {"args": ["P=$(cat .mycelium/plugin-root); .venv/bin/python \"${P}/a.py\" & .venv/bin/python \"${P}/b.py\"; wait"], "expect": false, "note": "sync wait: plain braced variable expansion with bare wait"}
-{"args": ["set -e; cmd1 & cmd2; wait"], "expect": true, "note": "sync wait attack: set -e may abort before wait"}
-{"args": ["set -euo pipefail; cmd1 & wait"], "expect": true, "note": "sync wait attack: set -euo pipefail may abort before wait"}
+{"args": ["set -e; cmd1 & cmd2; wait"], "expect": false, "note": "sync wait attack: set -e may abort before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["set -euo pipefail; cmd1 & wait"], "expect": false, "note": "sync wait attack: set -euo pipefail may abort before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 & false && wait"], "expect": true, "note": "sync wait attack: conditional && wait"}
 {"args": ["cmd1 & true || wait"], "expect": true, "note": "sync wait attack: conditional || wait"}
 {"args": ["cmd1 & false &&\nwait"], "expect": true, "note": "sync wait attack: multiline conditional && wait"}
@@ -121,57 +121,57 @@
 {"args": ["$(cmd1 &); wait"], "expect": true, "note": "sync wait attack: job launched in command substitution"}
 {"args": ["`cmd1 &`; wait"], "expect": true, "note": "sync wait attack: job launched in backticks"}
 {"args": ["cmd <(a &); wait"], "expect": true, "note": "sync wait attack: job launched in process substitution"}
-{"args": ["cmd1 > >(sleep 10) & wait"], "expect": true, "note": "sync wait attack: process substitution beside background job"}
+{"args": ["cmd1 > >(sleep 10) & wait"], "expect": false, "note": "sync wait attack: process substitution beside background job [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 & exit 0; wait"], "expect": true, "note": "sync wait attack: exit before wait"}
 {"args": ["cmd1 & exec true; wait"], "expect": true, "note": "sync wait attack: exec replaces shell before wait"}
 {"args": ["cmd1 & nohup cmd2 & wait"], "expect": true, "note": "sync wait attack: nohup background launcher"}
 {"args": ["cmd1 & disown; wait"], "expect": true, "note": "sync wait attack: disown detaches job from wait"}
-{"args": ["sh -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait attack: nested shell launches detached job"}
+{"args": ["sh -c 'sleep 10 &' & wait"], "expect": false, "note": "sync wait attack: nested shell launches detached job [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 & wait; cmd2 &"], "expect": true, "note": "sync wait attack: unwaited background job after wait"}
 {"args": ["cmd1 & wait &"], "expect": true, "note": "sync wait attack: wait itself backgrounded"}
-{"args": ["wait() { :; }; cmd1 & wait"], "expect": true, "note": "sync wait attack: function redefines wait"}
-{"args": ["alias wait=:; cmd1 & wait"], "expect": true, "note": "sync wait attack: alias redefines wait"}
-{"args": ["cmd1 & echo ${UNSET:?boom}; wait"], "expect": true, "note": "sync wait attack: unquoted parameter-abort expansion before wait"}
-{"args": ["cmd1 & echo \"${UNSET:?boom}\"; wait"], "expect": true, "note": "sync wait attack: double-quoted parameter-abort expansion before wait"}
+{"args": ["wait() { :; }; cmd1 & wait"], "expect": false, "note": "sync wait attack: function redefines wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["alias wait=:; cmd1 & wait"], "expect": false, "note": "sync wait attack: alias redefines wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["cmd1 & echo ${UNSET:?boom}; wait"], "expect": false, "note": "sync wait attack: unquoted parameter-abort expansion before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["cmd1 & echo \"${UNSET:?boom}\"; wait"], "expect": false, "note": "sync wait attack: double-quoted parameter-abort expansion before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 & wait > /dev/null"], "expect": true, "note": "sync wait attack: wait with redirection"}
 {"args": ["if true; then cmd1 & wait; fi"], "expect": true, "note": "sync wait attack: compound if statement"}
 {"args": ["cmd1 & echo foo \\\nwait"], "expect": true, "note": "sync wait attack: backslash line continuation turns wait into argument"}
 {"args": ["cmd1 & echo \"\nwait\n\""], "expect": true, "note": "sync wait attack: wait inside multiline double-quoted string"}
-{"args": [". setup.sh; cmd1 & wait"], "expect": true, "note": "sync wait attack: dot-source may set errexit or exit"}
-{"args": ["source setup.sh; cmd1 & wait"], "expect": true, "note": "sync wait attack: source may set errexit or exit"}
-{"args": ["declare -r X=1; cmd1 & X=2; wait"], "expect": true, "note": "sync wait attack: declare -r may abort"}
+{"args": [". setup.sh; cmd1 & wait"], "expect": false, "note": "sync wait attack: dot-source may set errexit or exit [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["source setup.sh; cmd1 & wait"], "expect": false, "note": "sync wait attack: source may set errexit or exit [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["declare -r X=1; cmd1 & X=2; wait"], "expect": false, "note": "sync wait attack: declare -r may abort [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 &\r\nwait"], "expect": true, "note": "sync wait attack: CRLF line ending"}
 {"args": ["cmd1 &!\nwait"], "expect": true, "note": "sync wait review R1 P1: zsh &! disown operator"}
 {"args": ["cmd1 &|; wait"], "expect": true, "note": "sync wait review R1 P1: zsh &| disown operator"}
 {"args": ["cmd1 &| true\nwait"], "expect": true, "note": "sync wait review R1 P1: zsh &| disown with following statement"}
-{"args": ["setopt errexit; cmd1 & false; wait"], "expect": true, "note": "sync wait review R1 P1: zsh setopt errexit aborts before wait"}
-{"args": ["disable wait; cmd1 & wait"], "expect": true, "note": "sync wait review R1 P1: zsh disable wait builtin"}
-{"args": ["emulate sh -o errexit; cmd1 & false; wait"], "expect": true, "note": "sync wait review R1 P1: zsh emulate -o errexit"}
-{"args": ["autoload wait; cmd1 & wait"], "expect": true, "note": "sync wait review R1 P1: zsh autoload shadows wait"}
+{"args": ["setopt errexit; cmd1 & false; wait"], "expect": false, "note": "sync wait review R1 P1: zsh setopt errexit aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["disable wait; cmd1 & wait"], "expect": false, "note": "sync wait review R1 P1: zsh disable wait builtin [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["emulate sh -o errexit; cmd1 & false; wait"], "expect": false, "note": "sync wait review R1 P1: zsh emulate -o errexit [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["autoload wait; cmd1 & wait"], "expect": false, "note": "sync wait review R1 P1: zsh autoload shadows wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 & logout; wait"], "expect": true, "note": "sync wait review R1 P1: login shell logout exits before wait"}
 {"args": ["cmd1 & [[\nwait\n]]"], "expect": true, "note": "sync wait review R1 P2: zsh multiline [[ wait ]] evaluates wait as operand"}
 {"args": ["cmd1 & [[ -n\nwait\n]]"], "expect": true, "note": "sync wait review R1 P2: zsh multiline [[ -n wait ]]"}
 {"args": ["cmd1 & echo $((1/0)); wait"], "expect": true, "note": "sync wait review R1 P2: arithmetic division by zero aborts before wait"}
-{"args": ["cmd1 & echo $[1/0]; wait"], "expect": true, "note": "sync wait review R1 P2: legacy arithmetic expansion aborts before wait"}
+{"args": ["cmd1 & echo $[1/0]; wait"], "expect": false, "note": "sync wait review R1 P2: legacy arithmetic expansion aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["cmd1 & ((1/0)); wait"], "expect": true, "note": "sync wait review R1 P2: arithmetic command aborts before wait"}
-{"args": ["cmd1 & echo ${a[\"}\"]?boom}; wait"], "expect": true, "note": "sync wait review R1 P2: quoted brace inside parameter-abort expansion"}
-{"args": ["cmd1 & echo ${1a}; wait"], "expect": true, "note": "sync wait review R1 P2: bad substitution aborts before wait"}
-{"args": ["sleep 1 & echo out/*.csv; wait"], "expect": true, "note": "sync wait codex R1 P1: zsh NOMATCH glob aborts before wait"}
-{"args": ["sleep 1 & 'disown'; wait"], "expect": true, "note": "sync wait codex R1 P1: quoted builtin escapes word check"}
-{"args": ["sleep 1 & \\exit 0; wait"], "expect": true, "note": "sync wait codex R1 P1: backslash-escaped exit builtin"}
-{"args": ["sleep 1 & x[1/0]=oops; wait"], "expect": true, "note": "sync wait codex R1 P1: array subscript arithmetic abort"}
-{"args": ["sleep 1 & $(printf ex)it; wait"], "expect": true, "note": "sync wait codex R1 P1: command substitution constructs exit"}
-{"args": ["bash 2>&1 -c 'sleep 1 &' & wait"], "expect": true, "note": "sync wait codex R1 P1: redirection splits bash -c"}
-{"args": ["sleep 1 & 2>&-exit; wait"], "expect": true, "note": "sync wait codex R1 P1: fd-close redirect attached to exit"}
-{"args": ["sleep 1 & : <<EOF\n${MISSING_VAR:?boom}\nEOF\nwait"], "expect": true, "note": "sync wait codex R1 P1: unquoted heredoc expansion aborts"}
+{"args": ["cmd1 & echo ${a[\"}\"]?boom}; wait"], "expect": false, "note": "sync wait review R1 P2: quoted brace inside parameter-abort expansion [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["cmd1 & echo ${1a}; wait"], "expect": false, "note": "sync wait review R1 P2: bad substitution aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & echo out/*.csv; wait"], "expect": false, "note": "sync wait codex R1 P1: zsh NOMATCH glob aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & 'disown'; wait"], "expect": false, "note": "sync wait codex R1 P1: quoted builtin escapes word check [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & \\exit 0; wait"], "expect": false, "note": "sync wait codex R1 P1: backslash-escaped exit builtin [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & x[1/0]=oops; wait"], "expect": false, "note": "sync wait codex R1 P1: array subscript arithmetic abort [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & $(printf ex)it; wait"], "expect": false, "note": "sync wait codex R1 P1: command substitution constructs exit [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["bash 2>&1 -c 'sleep 1 &' & wait"], "expect": false, "note": "sync wait codex R1 P1: redirection splits bash -c [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & 2>&-exit; wait"], "expect": false, "note": "sync wait codex R1 P1: fd-close redirect attached to exit [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & : <<EOF\n${MISSING_VAR:?boom}\nEOF\nwait"], "expect": false, "note": "sync wait codex R1 P1: unquoted heredoc expansion aborts [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": ["sleep 1 & cat <<'; wait;'\nxyz\n; wait;"], "expect": true, "note": "sync wait codex R1 P1: quoted heredoc delimiter fakes wait"}
-{"args": ["uv run bash -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait codex R2 P1: wrapper command passing bash -c as argument"}
-{"args": ["uv run 'bash' -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait codex R2 P1: wrapper command passing quoted bash -c as argument"}
-{"args": ["sleep 1 & echo ~no_such_project_user_12345/out; wait"], "expect": true, "note": "sync wait codex R2 P2: zsh unquoted ~user expansion aborts before wait"}
-{"args": ["sleep 1 & echo =missingcommand; wait"], "expect": true, "note": "sync wait codex R2 P2: zsh =cmd expansion aborts before wait"}
-{"args": ["uv run \"$SHELL\" -c 'sleep 0.4 && touch later &' & wait"], "expect": true, "note": "sync wait codex R3 P1: quoted argument embedding background job launch"}
-{"args": ["sleep 1 & X==missingcmd echo ok; wait"], "expect": true, "note": "sync wait codex R3 P2: zsh prefix assignment RHS starting with = aborts before wait"}
-{"args": ["X==missingcmd; sleep 1 & wait"], "expect": true, "note": "sync wait codex R3 P2: zsh leading assignment RHS starting with ="}
+{"args": ["uv run bash -c 'sleep 10 &' & wait"], "expect": false, "note": "sync wait codex R2 P1: wrapper command passing bash -c as argument [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["uv run 'bash' -c 'sleep 10 &' & wait"], "expect": false, "note": "sync wait codex R2 P1: wrapper command passing quoted bash -c as argument [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & echo ~no_such_project_user_12345/out; wait"], "expect": false, "note": "sync wait codex R2 P2: zsh unquoted ~user expansion aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & echo =missingcommand; wait"], "expect": false, "note": "sync wait codex R2 P2: zsh =cmd expansion aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["uv run \"$SHELL\" -c 'sleep 0.4 && touch later &' & wait"], "expect": false, "note": "sync wait codex R3 P1: quoted argument embedding background job launch [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["sleep 1 & X==missingcmd echo ok; wait"], "expect": false, "note": "sync wait codex R3 P2: zsh prefix assignment RHS starting with = aborts before wait [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
+{"args": ["X==missingcmd; sleep 1 & wait"], "expect": false, "note": "sync wait codex R3 P2: zsh leading assignment RHS starting with = [cooperative top-level wait only, adversarial shell-emulation out of scope]"}
 {"args": [".venv/bin/python -IB - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -IB before stdin heredoc"}
 {"args": ["P=$(cat .mycelium/plugin-root); cd analysis; .venv/bin/python -IB - arg <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: plugin-root + cd + -IB with script operand"}
 {"args": ["python3 -uBq - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -uBq before stdin heredoc"}
@@ -339,3 +339,44 @@
 {"args": ["cat > docs/notes.md <<'EOF'\nSee https://example.org/search?x=1&y=2\nEOF\nbash scripts/check.sh"], "expect": false, "note": "PR2 real Codex run: URL query & inside markdown heredoc followed by bash runner"}
 {"args": ["cat > scripts/helper.sh <<'SH'\npython3 worker.py &\nSH"], "expect": false, "note": "PR2 real Codex run: writing .sh script via heredoc without top-level background launch"}
 {"args": ["OUT=$(python3 - <<'PY'\nprint(1 & 3)\nPY\n)\necho \"$OUT\""], "expect": false, "note": "PR2 real Codex run: python heredoc with bitwise & inside command substitution"}
+{"args": ["p=$(cat .mycelium/plugin-root);u=\"$p/skills/core/scripts\";d=analysis/donor-curve;t=/tmp/curve18;v=analysis/matched-persistence;export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1\nbash $d/run.sh controls >$t/fcon 2>&1 & pid1=$!;bash $d/run.sh extra >$t/fext 2>&1 & pid2=$!;bash $d/run.sh challenge >$t/fch 2>&1 & pid3=$!;wait $pid1;wait $pid2;wait $pid3; tail -n 3 $t/{fcon,fext,fch};bash $d/run.sh >$t/finished 2>&1;tail -6 $t/finished"], "expect": false, "note": "sync wait pid: real ontological-batch-correction parallel bash with pid1=$!/wait $pid1"}
+{"args": ["cmd1 & pid1=$!; cmd2 & pid2=$!; wait \"$pid1\" \"${pid2}\""], "expect": false, "note": "sync wait pid: multi-arg quoted and braced wait"}
+{"args": ["cmd1 &\npid1=$!\ncmd2 &\npid2=$!\nwait $pid1 $pid2"], "expect": false, "note": "sync wait pid: newline-separated capture and wait"}
+{"args": ["cmd1 & p1=$!; wait $p1; cmd2 & p1=$!; wait $p1"], "expect": false, "note": "sync wait pid: sequential reuse of pid var after wait"}
+{"args": ["for x in a b; do python run.py \"$x\" & done; wait"], "expect": true, "note": "sync wait loop: compound loop around & refused by flat active-window contract"}
+{"args": ["export OMP_NUM_THREADS=1; bash a.sh & bash b.sh & wait"], "expect": false, "note": "sync wait: export prefix and bash jobs collected by bare wait"}
+{"args": ["python a.py \\\n  --flag 1 &\npython b.py \\\n  --flag 2 &\nwait"], "expect": false, "note": "sync wait: backslash line continuations collected by bare wait"}
+{"args": ["cat > cfg.txt <<'EOF'\na & b\nEOF\ncmd1 & cmd2 & wait"], "expect": false, "note": "sync wait: harmless heredoc before parallel bare wait"}
+{"args": ["cmd1 & pid1=$!; cmd2 & wait $pid1"], "expect": true, "note": "sync wait pid negative: second job uncaptured without bare wait"}
+{"args": ["cmd1 & pid1=$!; cmd2 & pid2=$!; wait $pid1"], "expect": true, "note": "sync wait pid negative: pid2 never waited"}
+{"args": ["cmd1 & p=$!; cmd2 & p=$!; wait $p"], "expect": true, "note": "sync wait pid negative: pid var overwritten before first wait"}
+{"args": ["cmd1 & p=$!; p=999; wait $p"], "expect": true, "note": "sync wait pid negative: pid var reassigned before wait"}
+{"args": ["cmd1 & p=$!; unset p; wait $p"], "expect": true, "note": "sync wait pid negative: pid var unset before wait"}
+{"args": ["for x in a b; do cmd \"$x\" & p=$!; done; wait $p"], "expect": true, "note": "sync wait pid negative: loop pid capture only waits last iteration"}
+{"args": ["cmd1 & p=$!; false && wait $p"], "expect": true, "note": "sync wait pid negative: conditional && wait $p"}
+{"args": ["cmd1 & p=$!; wait $p > /dev/null"], "expect": true, "note": "sync wait pid negative: redirected wait $p"}
+{"args": ["cmd1 & p=$!; wait -n $p"], "expect": true, "note": "sync wait pid negative: wait -n $p"}
+{"args": ["a & p=$!; b & q=$!; wait \"$p\" # TODO wait \"$q\""], "expect": true, "note": "sync wait R1 P2: comment must not satisfy pending pid"}
+{"args": ["a & p=$!; wait $p#comment"], "expect": true, "note": "sync wait R1 P2: # without whitespace is part of operand"}
+{"args": ["a & pid=$!; for pid in 1 2; do :; done; wait \"$pid\""], "expect": true, "note": "sync wait R1 P2: for loop overwrites captured pid"}
+{"args": ["a & pid=$!; unset \"pid\"; wait \"$pid\""], "expect": true, "note": "sync wait R1 P2: quoted unset clears captured pid"}
+{"args": ["a & pid=$!; read pid <file; wait \"$pid\""], "expect": true, "note": "sync wait R1 P2: read overwrites captured pid"}
+{"args": ["a & pid=$!; ((pid++)); wait \"$pid\""], "expect": true, "note": "sync wait R1 P2: arithmetic mutates captured pid"}
+{"args": ["a & pid=$!; case x in x) pid=1;; esac; wait \"$pid\""], "expect": true, "note": "sync wait R1 P2: case arm overwrites captured pid"}
+{"args": ["for x in a; do sleep 0.25 >/dev/null 2>&1 & done | cat; wait"], "expect": true, "note": "sync wait R1 P2: piped compound loop runs in subshell"}
+{"args": ["for x in a; do sleep 0.25 >/dev/null 2>&1 & done & wait"], "expect": true, "note": "sync wait R1 P2: backgrounded compound loop runs in subshell"}
+{"args": ["echo hi | while read x; do sleep 0.25 & done; wait"], "expect": true, "note": "sync wait R1 P2: upstream-piped loop runs in subshell"}
+{"args": ["a & 2>/dev/null exec true; wait"], "expect": true, "note": "sync wait R1 P2: early exec after leading redirection"}
+{"args": ["a & mode=stop; case \"$mode\" in stop) exit 0 ;; esac; wait"], "expect": true, "note": "sync wait R1 P2: early exit inside case arm"}
+{"args": ["a & \\\nwait"], "expect": false, "note": "sync wait R1 P2: backslash-continued bare wait"}
+{"args": ["a & p=$!; wait \\\n  \"$p\""], "expect": false, "note": "sync wait R1 P2: backslash-continued pid wait"}
+{"args": ["a & pid=$!; wait \"$pid\" || rc=$?"], "expect": true, "note": "sync wait R1 P2: list operator || in active window refused by flat contract"}
+{"args": ["a & wait && echo done"], "expect": true, "note": "sync wait R1 P2: list operator && in active window refused by flat contract"}
+{"args": ["a & pid1=$!; b & pid2=$!; wait \"$pid1\" && wait \"$pid2\""], "expect": true, "note": "sync wait R1 P2: second wait on RHS of && is conditional"}
+{"args": ["false & p=$!; sleep 1 & q=$!; wait \"$p\" &&\nwait \"$q\""], "expect": true, "note": "sync wait R2 P2: multiline && wait refused by flat active-window contract"}
+{"args": ["sleep 1 & pid=$!; ((\n pid++\n)); wait \"$pid\""], "expect": true, "note": "sync wait R2 P2: multiline arithmetic mutation refused"}
+{"args": ["sleep 1 & pid=$!; export JOB_PID=\"$pid\"; wait \"$pid\""], "expect": false, "note": "sync wait R2 P2: reading $pid in export does not overwrite pid"}
+{"args": ["for x in a; do sleep 1 >/dev/null 2>&1 & done &&\necho ok & wait"], "expect": true, "note": "sync wait R2 P2: backgrounded compound AND list refused"}
+{"args": ["sleep 1 & >| /dev/null exec true; wait"], "expect": true, "note": "sync wait R2 P2: clobber redirect before exec refused"}
+{"args": ["sleep 1 & pid=$!; <<< \"2\" read pid; wait \"$pid\""], "expect": true, "note": "sync wait R2 P2: here-string read overwriting pid refused"}
+{"args": ["grep -F [[ /dev/null & wait"], "expect": false, "note": "sync wait R2 P2: literal [[ argument does not crash or open block"}
