@@ -1,0 +1,226 @@
+# Claim Verification in Mycelium
+
+Mycelium's claim-verification system is a **hybrid verification compiler for scientific reasoning** — a practical analogue of a build system, test harness, and audit ledger (closer to Bazel + CI + an auditable peer-review state machine than a formal theorem prover).
+
+Instead of asking scientists to encode biological or empirical arguments in formal logic, Mycelium keeps claims in **plain scientific prose** and wraps them in three cooperating layers:
+
+1. **A deterministic, fail-closed mechanical kernel** (`.living/claims.json` + workflow provenance + value/prose/citation/cohort verifiers + executable test receipts) that prevents silent drift and enforces computable invariants.
+2. **An independent adversarial review oracle** (`/mycelium:review`) that uses specialist checklists and read-only raw-data recomputation to interrogate open-ended methodological and domain confounders.
+3. **Explicit human governance** (`accept-assumption --by`, `--waive-hygiene-by`, and `gate-crystallize`) so judgement calls are signed and surfaced rather than quietly hand-waved.
+
+---
+
+## Why a Hybrid System? The Three Zones of Scientific Warrant
+
+In mathematical proof assistants like Lean, virtually all of mathematics compiles down to one tiny closed-world kernel (dependent type theory): once objects are defined, no hidden physical variables exist outside the axioms.
+
+Empirical science is **open-world** and **defeasible**. Almost every serious error in a computational or experimental study comes not from an invalid syllogism, but from unmodeled physical or pipeline reality outside any fixed ontology — contamination in a control arm, mismatched preprocessing across comparisons, upstream metadata mislabeling, or subtle data leakage.
+
+In practice, whether a dataset licenses a scientific claim spans **three zones**:
+
+| Zone | Character | Examples | Handled by |
+| --- | --- | --- | --- |
+| **Zone 1 · Prescribed & computable** | Universal, unambiguous rules verifiable from bytes and execution records | Train/test disjointness; identical cohort alignment across arms; exact match between CSV/JSON outputs and prose numbers; unit-level test invariants; declared pipeline provenance | **Layer 1: Mechanical kernel** (hard fail-closed errors) |
+| **Zone 2 · Prescribed in principle, open-ended in practice** | Ruling out alternative hypotheses and dataset-specific confounders | Shared microenvironment, ambient contamination, batch/cohort confounding, truncation artifacts, leakage in bespoke preprocessing, subtle estimand mismatches | **Layer 2: Adversarial review oracle** (independent cold-read sub-agents + raw-data recomputation) |
+| **Zone 3 · Scientific judgement** | Weighing strength of evidence, claim scope, and tolerable caveats | Whether a surviving effect after controls warrants a broad mechanistic claim or a narrower conditional statement; whether an upstream limitation is acceptable | **Layer 3: Human sign-off & scope narrowing** (signed, digest-bound assumptions) |
+
+Attempting to force Zones 2 and 3 into a rigid formal rulebook either produces false blocks (rejecting valid science that does not fit a fixed template) or checkbox theater (passing flawed work whose real confounder was never anticipated by the schema). Separating the three layers puts deterministic enforcement where machines are infallible, flexible interrogation where domain reasoning is needed, and explicit accountability where scientists must decide.
+
+Crucially, there is a **one-way ratchet from Zone 2 down to Zone 1**: whenever an adversarial review uncovers a recurring failure mode, Mycelium records it in `.living/learnings.md`, and [`/mycelium:harden`](../skills/harden/SKILL.md) promotes concrete mitigation candidates into permanent `pytest`/R invariants checked by the mechanical kernel on every future snapshot.
+
+---
+
+## Three-Layer Architecture
+
+```mermaid
+flowchart LR
+    subgraph L1["Layer 1 · Deterministic Mechanical Kernel"]
+        direction LR
+        subgraph IN["Input Artifacts"]
+            DATA["Data & Metadata<br/>Hashed assets · source.json<br/>metadata_overrides"]
+            CODE["Code & Workflow<br/>Python / R · params.yaml<br/>DVC / Snakemake DAG"]
+            PROSE["Analysis Reports<br/>NOTE.md · .tex · HTML<br/>val / spec / param / cite"]
+        end
+
+        subgraph VER["Mechanical Verifiers"]
+            PROV["Provenance & Step DAG<br/>Tier-1 declared runs · SHA-256<br/>Transitive staleness"]
+            BIND["Value, Prose & Citations<br/>CSV/JSON locators · val/spec<br/>Offline accession & cite check"]
+            COH["Cohort & Split Identity<br/>record_ids · record_disjoint<br/>same_set · same_order · counts"]
+            CHK["Executable Invariants<br/>run-checks (pytest / R)<br/>0-mutation & 0-skip guards"]
+        end
+
+        LEDGER["Claim Ledger Kernel<br/>.living/claims.json (DAG)<br/>Content-hashed snapshots<br/>Auto-reopens downstream drift<br/>Fail-closed on contradictions"]
+    end
+
+    subgraph L2["Layer 2 · Adversarial Review Oracle"]
+        ORACLE["7-Specialist /mycelium:review<br/>Cold-read independent sub-agents<br/>Raw-data recomputation<br/>Sealed review.meta.json sidecar"]
+    end
+
+    subgraph L3["Layer 3 · Human Governance & Gate"]
+        HUMAN["Human Sign-off<br/>accept-assumption --by<br/>--waive-hygiene-by<br/>Bound to wording & digest"]
+        GATE["Crystallization Gate<br/>gate-crystallize<br/>Blocks open / drifted /<br/>contradicted claims"]
+        OUT["Standing Output<br/>.living/findings/<br/>Audited Manuscript"]
+    end
+
+    DATA --> PROV
+    DATA --> BIND
+    CODE --> PROV
+    CODE --> COH
+    CODE --> CHK
+    PROSE --> BIND
+
+    PROV --> LEDGER
+    BIND --> LEDGER
+    COH --> LEDGER
+    CHK --> LEDGER
+
+    LEDGER -->|"plan-review<br/>(cleared bounds + overrides)"| ORACLE
+    ORACLE -->|"ingest-review<br/>(.meta.json findings)"| LEDGER
+
+    LEDGER <-->|"open caveats /<br/>signed waivers"| HUMAN
+    LEDGER -->|"standing / contingent only"| GATE
+    GATE --> OUT
+```
+
+### Layer 1: Deterministic Mechanical Kernel
+
+- **Claim DAG & staleness (`claim_ledger.py`, `claim_model.py`, `claim_dag_eval.py`, `claim_prose_anchors.py`):** Content-hashes anchored prose sections, embedded tables, scripts, output tables, value manifests, executable check suites, dataset metadata, and upstream claim states. Any byte-level change automatically flips affected claims back to `open` (`! hash_changed_since_review`) and propagates `! upstream_open` downstream.
+- **Tier-1 workflow provenance (`claim_provenance_verifier.py`, `claim_declared_dag.py`, `lineage_index.py`):** Matches claim tables against DVC or Snakemake declared-step runs exported to `.living/log/declared-steps/` (or observed write lineage as fallback) at exact disk SHA-256, checking multi-hop transitive staleness, blast radius, hand-edits, and unregistered producers.
+- **Structured value, Markdown, and citation binding (`check_report_values.py`, `check_md_report.py`, `dataset_source_check.py`):**
+  - Evaluates structured dict locators directly against `.csv`, `.tsv`, `.tab`, and `.json` files (catching missing, ambiguous, or mismatched cell values even when file hashes match).
+  - Verifies inline Markdown `<!-- val: -->`, `<!-- spec: -->`, and `<!-- param: -->` spans against `outputs/numbers.json` and parameter files (complementing `scitexlintr` for LaTeX and HTML reports).
+  - Validates `data/metadata/<dataset>/source.json` sidecars (`mycelium.dataset_source.v1`) with opt-in online ingest lookup (GEO SOFT, PubMed, Crossref) and 100% offline claim-scoped checking of `<!-- cite: -->` spans, accession-paired citations, and `data_assets`, while automatically forwarding `metadata_overrides` to reviewers.
+- **Privacy-preserving cohort & split identity (`register_value.py`, `record_access.R`, `claim_access_binding.py`):** Computes NFC-normalized SHA-256 ID-set digests and in-process `overlap_count` (`record_ids`, `record_disjoint`) in Python and R without ever writing raw identifiers to disk. Claims declare opt-in `access_checks` (`same_set`, `same_order`, `count_equals_value`, `disjoint_certified`) verified under enforcing provenance modes.
+- **Executable proof obligations (`claim_check_runner.py`):** Executes project-native `pytest`, Python, or R test suites without `shell=True`, verifies zero artifact mutation and non-zero executed tests (0-test and all-skipped guards), and binds pass receipts to the claim's exact `evidence_hash`.
+
+### Layer 2: Independent Adversarial Review Oracle
+
+[`/mycelium:review`](../skills/review/SKILL.md) dispatches seven specialist checklists (empirical claims & results, statistics & causal inference, data pipeline & leakage, bioinformatics, LLM coding antipatterns, documentation & schema fidelity, and code quality):
+
+- **Cold-read independence:** Substantive scoped and full reviews must dispatch independent sub-agents (`dispatched_subagents: true`) rather than self-reviewing inline in the authoring context.
+- **Raw-data recomputation:** Reviewers check calculations directly against saved tables, inputs, and code instead of taking report prose at face value.
+- **Boundary-aware scoping:** `plan-review` freezes a cryptographic `review_snapshot` and feeds cleared upstream claims plus active dataset `metadata_overrides` into the review pack so cross-claim methodological breaks and known upstream traps are immediately visible.
+- **Sealed structured ingestion (`review_report_meta.py`, `claim_review_ingest.py`):** Reviews emit an exact-schema companion `<review>.meta.json` sidecar bound by SHA-256 to the readable Markdown report, preventing silent finding drops or stale-snapshot clearance.
+
+### Layer 3: Human Governance & Crystallization Gate
+
+- **Signed scientific assumptions:** Caveats that cannot be eliminated mechanically or experimentally are recorded as named assumptions requiring explicit human sign-off (`accept-assumption --by "<Name>"`), bound to the exact assumption wording; editing the wording automatically voids the sign-off.
+- **Epistemic blocker waivers:** Major findings in epistemic categories cannot be downgraded to non-blocking hygiene without an explicit human waiver (`--waive-hygiene-by`) bound to `finding_hash`.
+- **Crystallization gate (`gate-crystallize`):** Physically blocks promoting conclusions into `.living/findings/` (or circulating them as cleared results) while any claim is `open`, drifted, contradicted, or missing required check receipts.
+
+---
+
+## What a Claim Actually Is — and What Lives Inside the DAG
+
+`.living/claims.json` does **not** duplicate the full text of a paper or translate prose into formal symbols. Each claim's `title` is a concise label; the **actual claim is plain scientific prose inside the report**, anchored by an invisible HTML comment (`<!-- claim:C1 -->`).
+
+In practice, claims sit at the **Results-subsection / major-figure level** (typically ~3 claims per analysis, or 10–15 across a multi-study synthesis): coarse enough to keep overhead low, yet fine enough that modifying one dataset or helper script reopens only the affected subsections while leaving untouched branches cryptographically frozen.
+
+### Anchored prose in a report (`NOTE.md`)
+
+```markdown
+<!-- claim:C1 -->
+## What changes under the intervention?
+
+Across <!-- val:n_eval -->4,096<!-- /val --> held-out evaluation units at
+noise scale <!-- param:config.json:noise -->0.2<!-- /param -->, the treatment
+contrast is <!-- val:primary_effect fmt=.4f -->0.1014<!-- /val --> using
+<!-- spec:estimator -->paired split-unit evaluation<!-- /spec -->.
+Empirical context follows <!-- cite:D01 -->Author et al. (2026), GSE000000<!-- /cite -->.
+```
+
+### Corresponding node in `.living/claims.json`
+
+```json
+{
+  "id": "C1",
+  "title": "Treatment improves primary outcome on held-out units",
+  "declared_state": "asserted",
+  "report": "analysis/study/NOTE.md",
+  "section": "1",
+  "depends_on": {
+    "claims": [],
+    "scripts": ["analysis/study/scripts/model.py", "analysis/study/dvc.yaml"],
+    "tables": ["analysis/study/outputs/summary.csv"],
+    "checks": ["analysis/study/scripts/test_invariants.py"],
+    "value_files": ["analysis/study/outputs/numbers.json"],
+    "data_assets": ["D01"]
+  },
+  "access_checks": [
+    {
+      "kind": "disjoint_certified",
+      "left": "analysis/study/outputs/access.json#training",
+      "right": "analysis/study/outputs/access.json#evaluation"
+    },
+    {
+      "kind": "count_equals_value",
+      "record": "analysis/study/outputs/access.json#evaluation",
+      "value_key": "n_eval",
+      "value_file": "analysis/study/outputs/numbers.json"
+    }
+  ],
+  "cleared_hash": "sha256:8529982e...",
+  "cleared_at": "2026-12-15T01:34:11Z",
+  "cleared_by_review": ".living/outputs/reviews/2026-12-14-verification.md"
+}
+```
+
+### Six top-level blocks in `.living/claims.json`
+
+1. **`verification`** — Enforcement policy (`provenance: "strict"`, `check_receipts: "required"`), configurable globally or per claim.
+2. **`data_assets`** — Named datasets with `ok`/`flagged` status, local paths, and optional `source_file` (`data/metadata/<dataset>/source.json`).
+3. **`claims[]`** — Claim nodes linking anchored prose sections to `depends_on` (upstream claims, scripts, tables, value files, checks, data assets), opt-in `access_checks`, bound `findings[]`, human-signed `assumptions[]`, and clearance hashes.
+4. **`check_receipts`** — Per-claim execution receipts (`passed_count`, `skipped_count: 0`, `mutated_artifacts: []`, `stdout_sha256`) pinned to `evidence_hash == evidence_hash_after`.
+5. **`review_snapshots`** — Frozen per-claim `evidence_hashes` and `non_prose_hashes` captured by `plan-review` before review begins.
+6. **`ingested_reviews` & `hygiene_todos`** — Audit trail linking each review report's SHA-256 and `.meta.json` dispatch proof to the snapshot it verified.
+
+### How staleness propagates across the DAG
+
+```mermaid
+flowchart LR
+    C1["C1 · Baseline A<br/>(stays standing)"] --> C4["C4 · Extension A<br/>(stays standing)"]
+    C2["C2 · Baseline B<br/>(! script edited -> open)"] --> C3["C3 · Primary Model<br/>(! upstream_open:C2)"]
+    C3 --> C5["C5 · Cross-Dataset Synthesis<br/>(! upstream_open:C3)"]
+    C4 --> C5
+```
+
+When a shared script behind `C2` changes (or a new Major finding opens on `C2`), `claim_ledger.py check` flips `C2` to `open` and automatically propagates `! upstream_open` into `C3` and `C5` while leaving `C1` and `C4` cryptographically `standing` — focusing re-execution and re-review strictly on the affected subgraph.
+
+---
+
+## Real-World Field Performance
+
+Across **four active research repositories** spanning distinct domains — **bioinformatic analysis**, **theory development**, **multi-organ benchmark analysis**, and **genetics and proteomics analysis**, run across both Antigravity and Codex — the system has governed:
+
+| Metric | Observed Across 4 Live Repositories |
+| --- | ---: |
+| Claim ledgers maintained | **61** |
+| Claims cleared through verified snapshots | **195 / 195** |
+| Snapshot-bound executable test receipts | **85** |
+| Declared-step workflow exports (DVC) | **90** |
+| Independent multi-specialist subagent reviews (`.meta.json`) | **71** |
+| Distinct Major findings caught & resolved in ledgers | **43 / 43** *(277 distinct findings total)* |
+
+### Representative catches in live work
+
+Rather than acting as passive logging, the combined harness repeatedly caught substantive defects and blocked premature crystallization until remediated and re-verified on fresh snapshots:
+
+- **Cross-claim methodological break caught via boundary context (bioinformatic analysis):** `plan-review` fed cleared upstream claims into a scoped downstream review, exposing asymmetric preprocessing across two comparative arms that had reversed a headline readout contrast.
+- **Signal-suppressing feature truncation & biological confounders (bioinformatic analysis):** Independent specialist passes with raw-data recomputation caught feature-space truncation suppressing measured signal **1.9×–3.4×** relative to full-scale feature sets, ambient-contamination artifacts breaking negative controls, progenitor admixture driving most of a primary readout, and global pre-split preprocessing leakage — while `gate-crystallize` kept pre-remediation numbers out of `.living/findings/` until fixed and cleared.
+- **Silent pipeline and leakage bugs under high-cadence iteration (benchmark & genetics/proteomics analyses):** Sustained multi-day runs (59 ledgers and 62 independent subagent reviews across two projects in six days) caught indirect class leakage during centering (altering 28 of 541 calls), a silent pandas `.empty` property bug returning booleans instead of summary fractions, an omitted adverse sensitivity result, and a downloader silently swallowing verification failures.
+- **Full end-to-end strict stack + hybrid check catch (theory development):** Exercising all four mechanical binding layers together under `provenance: "strict"` and `check_receipts: "required"` — **9 `access_checks`** (`disjoint_certified`, `same_set`, `same_order` over 41 arms, `count_equals_value`), **51 Markdown `val/spec/cite` spans**, **130 registered values**, and **2 live GEO/PubMed/Crossref `source.json` sidecars** (with **3 documented `metadata_overrides`** surfaced in `plan-review`) — the independent review oracle caught that an initial `same_order` check certified a fixed ID list without binding row order to archived outcome arrays, holding affected claims open until all 70 owner+outcome digests were bound with a permutation-rejection regression test.
+
+### Honest boundaries & current frontier
+
+- **Division of credit:** The independent adversarial review oracle discovered the deep domain confounders; the mechanical kernel proved its value as the enforcement, boundary-scoping, provenance, invalidation, and crystallization harness that made those flaws impossible to silently bypass, drift past, or publish prematurely.
+- **Stack coverage:** Live multi-phase field mileage so far is concentrated on Python + DVC; expanding real-world field testing on R + Snakemake workflows and rolling strict cohort-identity and citation-grounding checks across additional repositories remain active priorities.
+
+---
+
+## Further Reference
+
+- **Complete ledger specification & CLI reference:** [`skills/core/references/claim-ledger.md`](../skills/core/references/claim-ledger.md)
+- **Declared workflow setup (DVC & Snakemake):** [`skills/core/references/workflow-guide.md`](../skills/core/references/workflow-guide.md)
+- **Registered values, locators, and `access.json`:** [`skills/core/references/report-values-guide.md`](../skills/core/references/report-values-guide.md)
+- **Independent multi-specialist review protocol:** [`skills/review/SKILL.md`](../skills/review/SKILL.md)
+- **Promoting learnings into structural tests:** [`skills/harden/SKILL.md`](../skills/harden/SKILL.md)

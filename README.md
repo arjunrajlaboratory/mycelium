@@ -30,6 +30,18 @@ Mycelium is named after the underground fungal networks that connect trees in a 
 
 <em>Mycelium ingests research output, crystallizes it into structured learnings, decisions, and findings, and re-surfaces it to inform downstream work via the mycelial network. Knowledge that would otherwise evaporate between sessions compounds across them.</em>
 
+## Claim Verification & Provenance
+
+Beyond project memory, Mycelium includes a **hybrid verification compiler for scientific claims** — closer to a build system, test harness, and auditable review state machine than formal theorem proving. Claims remain in plain scientific prose anchored inside reports (`<!-- claim:C1 -->`) and are wrapped by three cooperating layers:
+
+- **Deterministic mechanical kernel (`.living/claims.json`):** Content-hashes scripts, parameters, DVC/Snakemake workflow stages, data tables, CSV/JSON value locators, inline Markdown bindings (`val`/`spec`/`param`/`cite`), privacy-preserving cohort/split checks (`record_ids`, `record_disjoint`), and snapshot-bound `pytest`/R check receipts — automatically reopening downstream claims whenever anything upstream changes.
+- **Independent adversarial review oracle (`/mycelium:review`):** Dispatches seven specialist checklists in cold-read sub-agents with raw-data recomputation to catch open-ended scientific and pipeline confounders, emitting sealed `<review>.meta.json` sidecars that block clearance on unresolved Major findings.
+- **Human governance & crystallization gate:** Scientific judgement calls and open caveats stay explicitly human-owned (`accept-assumption --by`, `--waive-hygiene-by`), while `gate-crystallize` blocks unreviewed, drifted, or contradicted claims from entering `.living/findings/`.
+
+Across four live research repositories (bioinformatic analysis, theory development, benchmarking, and genetics/proteomics), this workflow has governed 61 claim ledgers, 195 cleared claims, 85 snapshot-bound test receipts, 90 DVC exports, and 71 independent subagent reviews, catching and resolving 43 distinct Major findings before crystallization.
+
+Read the full architecture, DAG anatomy, and field summary in **[`docs/claim-verification.md`](docs/claim-verification.md)** (and the CLI specification in [`skills/core/references/claim-ledger.md`](skills/core/references/claim-ledger.md)).
+
 ## Quickstart
 
 ### 1. Install the plugin
@@ -230,8 +242,9 @@ analysis code, `scitexlintr` for reports), recommends yes, and installs them on
 yes. The answer is recorded in `.living/linters.json`; projects set up earlier
 are asked the first time an analysis or report runs.
 
-Setup also strongly recommends enabling the **Claim Ledger** (`.living/claims.json`,
-see [`skills/core/references/claim-ledger.md`](skills/core/references/claim-ledger.md)),
+Setup also strongly recommends enabling the **Claim Ledger** (`.living/claims.json`;
+overview in [`docs/claim-verification.md`](docs/claim-verification.md), CLI reference in
+[`skills/core/references/claim-ledger.md`](skills/core/references/claim-ledger.md)),
 which tracks reviewed scientific conclusions, upstream script/table/data-asset
 staleness, human-accepted `contingent` caveats, and crystallization gates so
 unreviewed or invalidated conclusions are not silently promoted into
@@ -563,6 +576,7 @@ This is how the ecosystem improves: individual projects learn, patterns are extr
 
 ## Repository Structure
 
+- **[`docs/`](docs/)** — Architecture guides and maintainer documentation, including [`claim-verification.md`](docs/claim-verification.md).
 - **[`skills/`](skills/)** — Shared Claude/Codex skills. `core/` is the orchestrator; the other folders provide dedicated workflows.
 - **[`skills/core/`](skills/core/)** — Shared resources used by the skills:
   - `hooks/` — provider-aware lifecycle hooks and compatibility helpers
