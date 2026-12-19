@@ -951,7 +951,7 @@ probes ran and what they showed. Each recipe below was checked live on
 - **Stop asks twice after recording notes in a wrapper.** Reproduce with a real
   Bash Pre, a wrapper that performs work and updates `.living/`, and both Post
   hooks (in either order). Pre records bounded reflection hashes in a disposable
-  per-call sidecar under `.mycelium/io/pre/` (never inline in `calls.ndjson`),
+  per-call sidecar under `.mycelium/io/notes/` (never inline in `calls.ndjson`),
   and `notes-during-bash` rejects all overlapping calls (including same-session
   overlaps). Note that Pre/Post snapshots prove only that a note changed during
   the call, not intra-command order; run the bundled note writer in its own

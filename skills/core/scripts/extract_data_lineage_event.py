@@ -11330,20 +11330,34 @@ def _interpreter_runs_named(command: str, cwd: Path) -> list[str]:
         run_words = words[index : index + _SEGMENT_WORD_LIMIT]
         seg_cwd = cwd
         allow_helper = True
-        if any("helper.py" in w for w in run_words):
+        if (
+            len(run_words) >= 2
+            and any("helper.py" in w for w in run_words[1:])
+            and _PATTERN_EXECUTABLES[RX_PYTHON_SCRIPT_PATH][1].fullmatch(
+                os.path.basename(run_words[0])
+            )
+        ):
             if len(command) > UNPROVEN_DETECTION_LIMIT_CHARS or via_xargs:
                 allow_helper = False
             else:
-                m_py = RX_PYTHON_SCRIPT_PATH.search(command, seg_start, boundary.start())
-                if m_py is None or not _match_is_proven_executed(command, m_py.start(), 0, cwd):
+                seg_matches = list(
+                    _scan_word_pattern(
+                        RX_PYTHON_SCRIPT_PATH, command[seg_start : boundary.start()]
+                    )
+                )
+                m_py = seg_matches[0] if len(seg_matches) == 1 else None
+                interp_offset = seg_start + m_py.start() if m_py is not None else -1
+                if m_py is None or not _match_is_proven_executed(
+                    command, interp_offset, 0, cwd
+                ):
                     allow_helper = False
                 else:
-                    wrapper_cwd = _command_effective_cwd(command, m_py.start(), cwd)
-                    _, prefix_modeled = _effective_cwd_state(command, m_py.start(), cwd)
+                    wrapper_cwd = _command_effective_cwd(command, interp_offset, cwd)
+                    _, prefix_modeled = _effective_cwd_state(command, interp_offset, cwd)
                     if (
                         wrapper_cwd is not None
                         and prefix_modeled
-                        and not _effective_cwd_unknown(command, m_py.start(), cwd)
+                        and not _effective_cwd_unknown(command, interp_offset, cwd)
                     ):
                         seg_cwd = wrapper_cwd
                     else:
@@ -15354,16 +15368,74 @@ def _detection_passes_post_action(
     return bool(inline_source)
 
 
+def _is_dvc_export_argv(shell_cmd: str, arg_start: int) -> bool:
+    """True when the simple-command argv starting at ``arg_start`` selects
+    ``export_declared_steps`` DVC export mode (`[--root <dir>] dvc`)."""
+    tail = shell_cmd[arg_start:]
+    masked = _unquoted_shell_text(tail)
+    if masked is None:
+        return False
+    end = len(tail)
+    for idx, ch in enumerate(masked):
+        if ch in ";|&()\n":
+            end = idx
+            break
+        if ch == "#" and (idx == 0 or masked[idx - 1] in " \t"):
+            end = idx
+            break
+    segment = tail[:end]
+    decoded = _simple_command_words(segment)
+    if decoded is None:
+        return False
+    words, _redirs = decoded
+    if any(w in ("-h", "--help", "--version") for w in words):
+        return False
+    idx = 0
+    saw_root = False
+    positionals: list[str] = []
+    while idx < len(words):
+        w = words[idx]
+        if w == "--root":
+            if saw_root or idx + 1 >= len(words):
+                return False
+            saw_root = True
+            idx += 2
+            continue
+        if w.startswith("--root="):
+            if saw_root or len(w) <= len("--root="):
+                return False
+            saw_root = True
+            idx += 1
+            continue
+        if w.startswith("-"):
+            return False
+        positionals.append(w)
+        idx += 1
+    return positionals == ["dvc"]
+
+
 def _command_invokes_dvc_export(
     bash_cmd: str, cwd: Path, bash_exit: int | None
 ) -> bool:
     """True when ``bash_cmd`` contains a proven-executed Python invocation of
-    ``export_declared_steps.py`` or a verified helper-launcher call for
-    ``export_declared_steps``."""
+    ``export_declared_steps`` in DVC export mode (`[--root ...] dvc`) occurring
+    after any DVC run in the same command."""
     shell_cmd = _shell_text_for_execution_proof(bash_cmd)
     if shell_cmd is None:
         return False
+    last_dvc_end = -1
+    for rm in _scan_word_pattern(RX_RUNNER_COMMAND, shell_cmd):
+        decoded_runner = _decode_shell_word(rm.group("runner_exe"))
+        if (
+            decoded_runner
+            and Path(decoded_runner).name == "dvc"
+            and _command_effective_cwd(shell_cmd, rm.start(), cwd) is not None
+        ):
+            if rm.end() > last_dvc_end:
+                last_dvc_end = rm.end()
     for m in _scan_word_pattern(RX_PYTHON_SCRIPT_PATH, shell_cmd):
+        if last_dvc_end >= 0 and m.start() < last_dvc_end:
+            continue
         if not _match_has_expected_executable(m, RX_PYTHON_SCRIPT_PATH):
             continue
         effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
@@ -15385,7 +15457,9 @@ def _command_invokes_dvc_export(
             continue
         raw_path = path_words[0]
         if raw_path.endswith("/export_declared_steps.py") or raw_path == "export_declared_steps.py":
-            return True
+            if _is_dvc_export_argv(shell_cmd, m.end("path")):
+                return True
+            continue
         if "$" in raw_path:
             via_var = _variable_script_path(
                 bash_cmd,
@@ -15400,6 +15474,7 @@ def _command_invokes_dvc_export(
                 via_var is not None
                 and via_var.name == "export_declared_steps.py"
                 and _is_managed_utility_path(via_var)
+                and _is_dvc_export_argv(shell_cmd, m.end("path"))
             ):
                 return True
         _, prefix_cwd_modeled = _effective_cwd_state(shell_cmd, m.start(), cwd)
@@ -15408,7 +15483,9 @@ def _command_invokes_dvc_export(
         if prefix_cwd_modeled and not cwd_unknown:
             expanded = _accessor_expanded_script_path(path_word, raw_path, effective_cwd)
         if expanded is not None and expanded.name == "export_declared_steps.py":
-            return True
+            if _is_dvc_export_argv(shell_cmd, m.end("path")):
+                return True
+            continue
         unresolved = expanded if expanded is not None else Path(raw_path)
         if not unresolved.is_absolute():
             if cwd_unknown:
@@ -15421,6 +15498,8 @@ def _command_invokes_dvc_export(
         import mycelium_helper as _mh
 
         if _mh.normalize_helper_name(token) != "export_declared_steps":
+            continue
+        if not _is_dvc_export_argv(shell_cmd, arg_match.end()):
             continue
         if unresolved.name == "mycelium_helper.py":
             try:

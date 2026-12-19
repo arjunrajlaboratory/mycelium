@@ -802,10 +802,13 @@ _SAFE_SET_OPTIONS = frozenset({"pipefail", "errexit", "nounset", "errtrace"})
 _SAFE_DVC_FORWARDED_ARGS = frozenset({"-f", "--force", "-q", "--quiet", "-v", "--verbose"})
 _SAFE_SNAKEMAKE_FORWARDED_ARGS = frozenset({"-f", "--force", "-F", "--forceall"})
 _PLUGIN_ROOT_ARG_RX = re.compile(
-    r"""^"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?$"""
+    r"""^"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/|\./|(?:\.\./)+)?\.mycelium/(?:plugin-root|helper\.py)"?$"""
 )
 _EXPORT_SCRIPT_ARG_RX = re.compile(
     r"""^"?(?:\$\(\s*cat\s+"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?\s*\)|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)|[^\s"'`$();&|<>]+)/skills/core/scripts/export_declared_steps\.py"?$"""
+)
+_HELPER_DISPATCHER_ARG_RX = re.compile(
+    r"""^"?(?:\$\(\s*cat\s+"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?\s*\)|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)|[^\s"'`$();&|<>]+)/skills/core/scripts/mycelium_helper\.py"?$"""
 )
 _MAX_PAREN_DEPTH = 16
 _DVC_GLOBAL_LONG = {
@@ -981,22 +984,60 @@ def _is_safe_redir(op: str, target: tuple[str, str, str] | None) -> bool:
     return False
 
 
-def _is_export_declared_steps_cmd(words: list[tuple[str, str, str]], tool: str) -> bool:
-    """Whether ``words`` is strictly a `python[3] .../export_declared_steps.py [--root ...] <tool>` call."""
+def _is_export_declared_steps_cmd(
+    words: list[tuple[str, str, str]],
+    tool: str,
+    *,
+    repo_root: Path | None = None,
+    cwd: str | None = None,
+) -> bool:
+    """Whether ``words`` is strictly a `python[3] .../export_declared_steps.py [--root ...] <tool>`
+    call, or a verified `.mycelium/helper.py` / `mycelium_helper.py` invocation of
+    `export_declared_steps` with `[--root ...] <tool>`."""
     if not words or words[0][1] != "literal":
         return False
     prog = os.path.basename(words[0][0])
     if prog not in ("python", "python3") or len(words) < 3:
         return False
-    if not _EXPORT_SCRIPT_ARG_RX.match(words[1][2]):
-        return False
-    rest = words[2:]
+    if _EXPORT_SCRIPT_ARG_RX.match(words[1][2]):
+        rest = words[2:]
+    else:
+        if len(words) < 4 or words[2][1] != "literal":
+            return False
+        import extract_data_lineage_event as _ex
+        import mycelium_helper as _mh
+
+        if _mh.normalize_helper_name(words[2][0]) != "export_declared_steps":
+            return False
+        if _HELPER_DISPATCHER_ARG_RX.match(words[1][2]):
+            rest = words[3:]
+        else:
+            # Repo-local `.mycelium/helper.py` launcher must resolve cleanly
+            # inside `repo_root` and pass exact SHA-256 + plugin-root verification.
+            if words[1][1] != "literal" or repo_root is None or cwd is None:
+                return False
+            launcher_raw = words[1][0]
+            if not launcher_raw or "\0" in launcher_raw:
+                return False
+            base_dir = repo_root / cwd if cwd else repo_root
+            candidate = Path(launcher_raw) if os.path.isabs(launcher_raw) else (base_dir / launcher_raw)
+            ok, plugin_root = _mh.verify_helper_launcher(
+                candidate, helper_token=words[2][0]
+            )
+            if not ok or plugin_root is None or not _ex._is_mycelium_plugin_root(plugin_root):
+                return False
+            rest = words[3:]
     idx = 0
     if len(rest) >= 2 and rest[0] == ("--root", "literal", "--root"):
         root_tok = rest[1]
         if "$(" in root_tok[2] or "`" in root_tok[2] or "<(" in root_tok[2] or ">(" in root_tok[2]:
             return False
         idx = 2
+    elif len(rest) >= 1 and rest[0][1] == "literal" and rest[0][0].startswith("--root=") and len(rest[0][0]) > len("--root="):
+        root_tok = rest[0]
+        if "$(" in root_tok[2] or "`" in root_tok[2] or "<(" in root_tok[2] or ">(" in root_tok[2]:
+            return False
+        idx = 1
     if len(rest) != idx + 1:
         return False
     return rest[idx] == (tool, "literal", tool)
@@ -1018,21 +1059,27 @@ def _is_benign_fallback_cmd(words: list[tuple[str, str, str]]) -> bool:
 
 
 def _is_export_trailer_statements(
-    remaining: list[tuple[str, list[tuple[str, str, str]]]], tool: str
+    remaining: list[tuple[str, list[tuple[str, str, str]]]],
+    tool: str,
+    *,
+    repo_root: Path | None = None,
+    cwd: str | None = None,
 ) -> bool:
-    """Allow only an optional `export_declared_steps.py` trailer at the end of a wrapper."""
+    """Allow only an optional `export_declared_steps` trailer at the end of a wrapper."""
     if not remaining:
         return True
     p0, w0 = remaining[0]
-    # Direct or `&&`-chained `export_declared_steps.py` call (with optional `|| true` / `|| echo ...`).
-    if p0 in ("\n", ";", "&&") and _is_export_declared_steps_cmd(w0, tool):
+    # Direct or `&&`-chained `export_declared_steps` call (with optional `|| true` / `|| echo ...`).
+    if p0 in ("\n", ";", "&&") and _is_export_declared_steps_cmd(
+        w0, tool, repo_root=repo_root, cwd=cwd
+    ):
         if len(remaining) == 1:
             return True
         if len(remaining) == 2 and remaining[1][0] == "||" \
                 and _is_benign_fallback_cmd(remaining[1][1]):
             return True
         return False
-    # Standard `if [ -f .mycelium/plugin-root ]; then ... export_declared_steps.py ...; fi` trailer.
+    # Standard `if [ -f .mycelium/plugin-root ]; then ... export_declared_steps ...; fi` trailer.
     if p0 not in ("\n", ";") or not w0 or w0[0] != ("if", "literal", "if"):
         return False
     cond = w0[1:]
@@ -1062,7 +1109,9 @@ def _is_export_trailer_statements(
     body_stmts.extend(remaining[rest_start:-1])
     if not body_stmts:
         return False
-    if body_stmts[0][0] not in ("\n", ";") or not _is_export_declared_steps_cmd(body_stmts[0][1], tool):
+    if body_stmts[0][0] not in ("\n", ";") or not _is_export_declared_steps_cmd(
+        body_stmts[0][1], tool, repo_root=repo_root, cwd=cwd
+    ):
         return False
     if len(body_stmts) == 1:
         return True
@@ -1411,6 +1460,8 @@ def _wrapper_runs_tool(
     workflow_file: str | None,
     step_name: str | None = None,
     script_args: list[str] | None = None,
+    *,
+    repo_root: Path | None = None,
 ) -> bool:
     """Whether verified shell wrapper ``script_text`` is a strictly unconditional,
     single-purpose wrapper invoking ``tool`` for ``workflow_file`` (and ``step_name``).
@@ -1541,7 +1592,9 @@ def _wrapper_runs_tool(
             matched = _snakemake_command_matches(args, cwd, workflow_file, script_args)
         if not matched:
             return False
-        return _is_export_trailer_statements(statements[stmt_idx + 1:], tool)
+        return _is_export_trailer_statements(
+            statements[stmt_idx + 1:], tool, repo_root=repo_root, cwd=cwd
+        )
     return False
 
 
@@ -2142,7 +2195,15 @@ class Index:
             )
         text = self._wrapper_text_memo[text_key]
         result = (
-            _wrapper_runs_tool(text, script_rel, tool, workflow_file, step_name, script_args)
+            _wrapper_runs_tool(
+                text,
+                script_rel,
+                tool,
+                workflow_file,
+                step_name,
+                script_args,
+                repo_root=self.root_real,
+            )
             if text is not None
             else False
         )

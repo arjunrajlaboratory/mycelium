@@ -369,14 +369,14 @@ NOTE_HASHES_MAX_BYTES = 64 * 1024
 
 
 def note_hashes_path(state_dir: Path, host: str, session: str, call_id: str) -> Path:
-    """Disposable per-call Pre reflection-hash sidecar (never stored in calls.ndjson)."""
+    """Disposable per-call Pre reflection-hash sidecar (stored under `io/notes/`, never `io/pre/` or `calls.ndjson`)."""
     return (
         state_dir
         / "io"
-        / "pre"
+        / "notes"
         / _safe_component(host)
         / _safe_component(session)
-        / f"{_safe_component(call_id)}.notes.json"
+        / f"{_safe_component(call_id)}.json"
     )
 
 
@@ -441,20 +441,27 @@ def done_note_hashes_path(path: Path) -> Path:
     return path.with_name(path.name + ".done")
 
 
-def _note_hashes_for_snap(snap_file: Path) -> Path | None:
+def _note_hashes_for_snap(snap_file: Path, *, io_root: Path) -> Path | None:
     if not snap_file.name.endswith(".snap"):
         return None
-    return snap_file.with_name(snap_file.name[: -len(".snap")] + ".notes.json")
+    stem = snap_file.name[: -len(".snap")]
+    try:
+        rel_parent = snap_file.parent.relative_to(io_root / "pre")
+    except ValueError:
+        return None
+    if len(rel_parent.parts) != 2:
+        return None
+    return io_root / "notes" / rel_parent / f"{stem}.json"
 
 
 def _retire_note_hashes(snap_file: Path, *, io_root: Path) -> None:
-    """Retire a completed call's `.notes.json` sidecar to `.notes.json.done`.
+    """Retire a completed call's note-hash sidecar to `.json.done` under `io/notes/`.
 
     Updates mtime to Post completion time so `sweep_stale_snapshots()` retires it
     after `DONE_SNAPSHOT_MAX_AGE_SECONDS` even for long-running Bash calls, while
     parallel PostToolUse hooks can still read it via `read_note_hashes_for_call()`.
     """
-    nh_file = _note_hashes_for_snap(snap_file)
+    nh_file = _note_hashes_for_snap(snap_file, io_root=io_root)
     if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
         return
     with contextlib.suppress(OSError):
@@ -466,7 +473,7 @@ def _retire_note_hashes(snap_file: Path, *, io_root: Path) -> None:
 
 
 def _unlink_note_hashes(snap_file: Path, *, io_root: Path) -> None:
-    nh_file = _note_hashes_for_snap(snap_file)
+    nh_file = _note_hashes_for_snap(snap_file, io_root=io_root)
     if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
         return
     for candidate in (nh_file, done_note_hashes_path(nh_file)):
@@ -479,20 +486,71 @@ def _unlink_note_hashes(snap_file: Path, *, io_root: Path) -> None:
 def _cleanup_done_note_hashes(
     state_dir: Path, host: str, session: str, *, io_root: Path
 ) -> None:
-    """Remove completed `.notes.json.done` sidecars for a session at turn end."""
-    session_dir = io_root / "pre" / _safe_component(host) / _safe_component(session)
+    """Remove completed `.json.done` sidecars for a session under `io/notes/` at turn end."""
+    session_dir = io_root / "notes" / _safe_component(host) / _safe_component(session)
     if not _io_dir_chain_safe(io_root, session_dir):
         return
     try:
         for entry in os.scandir(session_dir):
-            if not entry.name.endswith(".notes.json.done"):
+            if not entry.name.endswith(".json.done"):
                 continue
             with contextlib.suppress(OSError):
                 info = entry.stat(follow_symlinks=False)
                 if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
                     os.unlink(entry.path)
+        with contextlib.suppress(OSError):
+            os.rmdir(session_dir)
     except OSError:
         pass
+
+
+def _sweep_stale_note_hashes(
+    state_dir: Path, *, keep: Path | None = None, now: float | None = None
+) -> None:
+    """Retire aged note-hash sidecars and temp files under `io/notes/`."""
+    io_root = state_dir / "io"
+    base = io_root / "notes"
+    if not _io_dir_chain_safe(io_root, base):
+        return
+    now = time.time() if now is None else now
+    try:
+        hosts = list(os.scandir(base))
+    except OSError:
+        return
+    for host_entry in hosts:
+        if not host_entry.is_dir(follow_symlinks=False):
+            continue
+        try:
+            sessions = list(os.scandir(host_entry.path))
+        except OSError:
+            continue
+        for session_entry in sessions:
+            if not session_entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                entries = list(os.scandir(session_entry.path))
+            except OSError:
+                continue
+            for item in entries:
+                path = Path(item.path)
+                if keep is not None and path == keep:
+                    continue
+                try:
+                    info = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if item.name.startswith(".notes.") or item.name.endswith(".done"):
+                    if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                elif item.name.endswith(".json"):
+                    if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+            with contextlib.suppress(OSError):
+                os.rmdir(session_entry.path)
 
 
 def read_note_hashes_for_call(
@@ -1599,7 +1657,24 @@ def journal_event(
             # be gone, so the index proves nothing it cannot see past it.
             floor = max([horizon] + [r.get("floor", 0) for r in records
                                      if r.get("ev") == "floor"])
-            kept.insert(0, {"seq": 0, "ev": "floor", "call": "", "floor": floor, "jid": jid})
+            # Preserve the newest non-denied detached writer timestamp across
+            # compaction so a detached background child that closed its shell
+            # interval before compaction cannot be credited to a later call.
+            detached_walls = [
+                iv.pre_wall_ns
+                for iv in intervals.values()
+                if iv.detached and iv.end_reason != "denied" and type(iv.pre_wall_ns) is int
+            ] + [
+                r["detached_wall_ns"]
+                for r in records
+                if r.get("ev") == "floor" and type(r.get("detached_wall_ns")) is int
+            ]
+            floor_rec: dict[str, Any] = {
+                "seq": 0, "ev": "floor", "call": "", "floor": floor, "jid": jid,
+            }
+            if detached_walls:
+                floor_rec["detached_wall_ns"] = max(detached_walls)
+            kept.insert(0, floor_rec)
             if not kept or kept[-1]["seq"] != seq:
                 # The counter lives in the file: keep the newest line so
                 # sequence numbers never restart after compaction.
@@ -5964,10 +6039,12 @@ def sweep_stale_snapshots(
     base = state_dir / "io" / "pre"
     now = time.time() if now is None else now
     swept = 0
-    keep_notes = _note_hashes_for_snap(keep) if keep is not None else None
+    io_root = state_dir / "io"
+    keep_notes = _note_hashes_for_snap(keep, io_root=io_root) if keep is not None else None
     try:
         hosts = list(os.scandir(base))
     except OSError:
+        _sweep_stale_note_hashes(state_dir, keep=keep_notes, now=now)
         return 0
     for host_entry in hosts:
         if not host_entry.is_dir(follow_symlinks=False):
@@ -5977,9 +6054,7 @@ def sweep_stale_snapshots(
                 continue
             for snap_entry in os.scandir(session_entry.path):
                 path = Path(snap_entry.path)
-                if (keep is not None and path == keep) or (
-                    keep_notes is not None and path == keep_notes
-                ):
+                if keep is not None and path == keep:
                     continue
                 try:
                     info = snap_entry.stat(follow_symlinks=False)
@@ -5987,7 +6062,7 @@ def sweep_stale_snapshots(
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
-                if snap_entry.name.startswith((".snap.", ".unresolved.", ".notes.")):
+                if snap_entry.name.startswith((".snap.", ".unresolved.")):
                     # A temp file from a writer killed mid-write.
                     if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
                         with contextlib.suppress(OSError):
@@ -5995,14 +6070,8 @@ def sweep_stale_snapshots(
                     continue
                 if snap_entry.name.endswith(".done"):
                     # Its observation is already published; only the
-                    # extractor's input proof (or parallel post-action) still uses it.
+                    # extractor's input proof was still to use it.
                     if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
-                        with contextlib.suppress(OSError):
-                            os.unlink(path)
-                    continue
-                if snap_entry.name.endswith(".notes.json"):
-                    # Orphaned Pre note-hash sidecar whose Post never ran.
-                    if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
                         with contextlib.suppress(OSError):
                             os.unlink(path)
                     continue
@@ -6124,6 +6193,7 @@ def sweep_stale_snapshots(
                     continue
             with contextlib.suppress(OSError):
                 os.rmdir(session_entry.path)  # only succeeds when empty
+    _sweep_stale_note_hashes(state_dir, keep=keep_notes, now=now)
     _sweep_temp_files(state_dir / "io", now)
     with contextlib.suppress(OSError):
         _retry_pending_owner_dead(state_dir)

@@ -367,3 +367,90 @@ def test_launcher_runs_under_system_python_floor(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert "record_living_entry" in res.stdout
+
+
+def test_helper_fallback_scan_stays_linear_on_repeated_quoted_args(tmp_path: Path) -> None:
+    """Non-Python segments mentioning `helper.py` must not trigger quadratic regex retries."""
+    import time
+
+    repo = _make_repo(tmp_path)
+    times: dict[int, float] = {}
+    for n in (400, 1600):
+        cmd = "echo helper.py " + '"$x" ' * n
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.process_time()
+            assert ev._unproven_analysis_candidates(cmd, repo) == []
+            best = min(best, time.process_time() - t0)
+        times[n] = best
+    # 4x input should stay well below quadratic (16x) and well under 0.5s CPU.
+    assert times[1600] < 0.5, times
+    if times[400] > 0.002:
+        assert times[1600] / times[400] < 8.0, times
+
+
+def test_lineage_index_wrapper_proof_accepts_verified_launcher_and_rejects_tampered(
+    tmp_path: Path,
+) -> None:
+    """Shared contract: DVC wrappers exporting via verified `.mycelium/helper.py` remain joinable."""
+    import lineage_index as li
+
+    repo = _make_repo(tmp_path)
+    wrapper_text = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "dvc repro dvc.yaml\n"
+        "python3 .mycelium/helper.py export_declared_steps dvc\n"
+    )
+    assert li._wrapper_runs_tool(
+        wrapper_text, "run.sh", "dvc", "dvc.yaml", repo_root=repo
+    ) is True
+    # Tampered launcher must fail closed.
+    launcher = repo / ".mycelium" / "helper.py"
+    launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES + b"# tampered\n")
+    assert li._wrapper_runs_tool(
+        wrapper_text, "run.sh", "dvc", "dvc.yaml", repo_root=repo
+    ) is False
+    # Wrong tool (snakemake) or --help must fail closed even with a verified launcher.
+    launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES)
+    assert li._wrapper_runs_tool(
+        wrapper_text.replace(" dvc\n", " --help\n"),
+        "run.sh", "dvc", "dvc.yaml", repo_root=repo,
+    ) is False
+    assert li._wrapper_runs_tool(
+        wrapper_text.replace(" dvc\n", " snakemake\n"),
+        "run.sh", "dvc", "dvc.yaml", repo_root=repo,
+    ) is False
+
+
+def test_session_start_succeeds_even_if_helper_module_is_missing(tmp_path: Path) -> None:
+    """A partial installation missing mycelium_helper.py must not abort SessionStart."""
+    import shutil
+
+    repo = tmp_path / "partial-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".living").mkdir()
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n", encoding="utf-8")
+
+    # Copy hooks/ into an isolated directory whose sibling scripts/ lacks mycelium_helper.py.
+    fake_core = tmp_path / "partial_core"
+    shutil.copytree(HOOKS_DIR, fake_core / "hooks")
+    (fake_core / "scripts").mkdir()
+    state_script = fake_core / "hooks" / "mycelium_hook_state.py"
+    res = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(state_script),
+            "1234", "claude", "ok", "sid-partial",
+            str(repo), "", "", "", str(tmp_path),
+            "prepare:bootstrap", "prepare:write", "select:create", "marker", "owner", "seed:helper",
+        ],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    # All 6 ops including seed:helper emitted ok (never aborted on ModuleNotFoundError).
+    records = res.stdout.split("\x00")
+    assert "fail" not in records, records
+    assert "end" in records, records

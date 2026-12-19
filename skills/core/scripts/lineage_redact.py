@@ -1036,8 +1036,10 @@ _EXTRACTOR_DIAG_ALLOWED_MODULES = frozenset({
     "lineage_redact.py",
     "markdown_fences.py",
     "mycelium_guards.py",
+    "mycelium_helper.py",
     "mycelium_locks.py",
     "path_class.py",
+    "session_file_changes.py",
     "shell_ast.py",
 })
 

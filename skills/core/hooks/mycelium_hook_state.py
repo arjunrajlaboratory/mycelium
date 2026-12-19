@@ -1038,7 +1038,7 @@ class State:
             import mycelium_helper as _mh
 
             _mh.write_helper_launcher(Path(self.repo_root))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, ImportError) as exc:
             sys.stderr.write(f"Mycelium: helper launcher not updated: {exc}\n")
 
     # -- driver -------------------------------------------------------------

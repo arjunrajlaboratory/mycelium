@@ -725,14 +725,18 @@ def test_note_evidence_rejects_unjournaled_open_compaction_and_hash_race(
     # 2. Concurrent call starting DURING post-call note hashing is caught because
     #    markers/journal are validated AFTER hashing (matching io_observer.post()).
     real_hashes = changes.bash_note_hashes
+    injected: list[bool] = []
 
-    def _race_during_hash(repo_root: Path):
-        out = real_hashes(repo_root)
+    def _race_during_hash(repo_root: Path, *args, **kwargs):
+        out = real_hashes(repo_root, *args, **kwargs)
         io.write_open_marker(state1, "codex", "s-race", "c-race", tool="Bash", background=False)
+        injected.append(True)
         return out
 
     monkeypatch.setattr(changes, "bash_note_hashes", _race_during_hash)
     assert not changes.notes_during_bash(root1, "codex", "s1", "c1")
+    assert injected == [True]
+    assert io._open_marker_path(state1, "codex", "s-race", "c-race").is_file()
     monkeypatch.setattr(changes, "bash_note_hashes", real_hashes)
     io.clear_open_marker(state1, "codex", "s-race", "c-race")
 
@@ -860,17 +864,19 @@ def test_antigravity_pre_tool_use_sets_command_checked_for_note_recovery(
 
 
 def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_notes(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import session_file_changes as changes
 
     # 1. Potentially active detached background writer (`bash notes.sh &`) fails closed
-    #    even after its shell Post closed its journal interval before the foreground call.
+    #    even after its shell Post closed its journal interval — AND even after journal
+    #    compaction drops that closed interval and raises floor to the foreground Pre!
     root_bg = tmp_path / "repo-detached"
     state_bg = root_bg / ".mycelium"
     (root_bg / ".living").mkdir(parents=True)
     state_bg.mkdir(parents=True)
     (root_bg / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 2)
     io.pre(
         state_bg, host="codex", session="s1", call_id="c-bg", tool="Bash",
         snapshot=True, repo_root=root_bg, background=True, detached=True, command_checked=True,
@@ -879,10 +885,14 @@ def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_n
         state_bg, host="codex", session="s1", call_id="c-bg", tool="Bash",
         repo_root=root_bg, background=True, bash_cmd="bash notes.sh &",
     )
+    # This Pre triggers compaction (len > 2), dropping c-bg while preserving detached_wall_ns on floor.
     io.pre(
         state_bg, host="codex", session="s1", call_id="c-fg", tool="Bash",
         snapshot=True, repo_root=root_bg, command_checked=True,
     )
+    records, _ = io._read_journal_strict(io.journal_path(state_bg))
+    assert not any(r.get("call") == "c-bg" for r in records)
+    assert any(r.get("ev") == "floor" and isinstance(r.get("detached_wall_ns"), int) for r in records)
     (root_bg / ".living" / "learnings.md").write_text("from detached job\n", encoding="utf-8")
     assert not changes.notes_during_bash(root_bg, "codex", "s1", "c-fg")
 

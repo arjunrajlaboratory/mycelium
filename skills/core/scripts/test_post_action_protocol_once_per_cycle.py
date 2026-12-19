@@ -386,8 +386,11 @@ def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch)
     for cmd, expect_directive in [
         ("dvc repro", True),
         ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc", False),
-        ("dvc repro && python3 .mycelium/helper.py export-declared-steps dvc", False),
+        ("dvc repro && python3 .mycelium/helper.py export-declared-steps --root . dvc", False),
         ('dvc repro && python3 ".mycelium/helper.py" "export-declared-steps" dvc', False),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps --help", True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps snakemake", True),
+        ("python3 .mycelium/helper.py export_declared_steps dvc && dvc repro", True),
         ('dvc repro && echo "next: python3 .mycelium/helper.py export_declared_steps dvc"', True),
         ("dvc repro && echo export_declared_steps", True),
     ]:

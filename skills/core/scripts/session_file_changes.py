@@ -2211,7 +2211,11 @@ def notes_during_bash(
             return False
         # Reject histories spanning journal compaction: a call that overlapped
         # `own` and ended before the compaction horizon may have been dropped.
+        # Also carry forward any compacted detached-writer timestamp so a
+        # detached child whose shell interval was compacted away still blocks
+        # automatic note credit for OPEN_INTERVAL_MAX_SECONDS.
         journal_floor = 0
+        floor_detached_ns: int | None = None
         for rec in records:
             if rec.get("ev") == "floor":
                 fl = rec.get("floor")
@@ -2220,6 +2224,12 @@ def notes_during_bash(
                     return False
                 if fl > journal_floor:
                     journal_floor = fl
+                if "detached_wall_ns" in rec and rec["detached_wall_ns"] is not None:
+                    d_ns = rec["detached_wall_ns"]
+                    if type(d_ns) is not int or d_ns < 0:
+                        return False
+                    if floor_detached_ns is None or d_ns > floor_detached_ns:
+                        floor_detached_ns = d_ns
         if own.pre_seq < journal_floor:
             return False
         # Reject ALL overlapping writers — journaled (same-session, foreign,
@@ -2228,10 +2238,16 @@ def notes_during_bash(
             return False
         # A detached background writer (e.g. `bash notes.sh &`) closes its
         # journal interval at shell Post with no host completion event, so its
-        # background child may still be writing `.living/` during this call.
+        # background child may still be writing `.living/` during this call
+        # (even after compaction drops the closed interval from `records`).
         if any(
             iv.detached and iv.end_reason != "denied"
             for iv in intervals.values()
+        ):
+            return False
+        if floor_detached_ns is not None and (
+            own.pre_wall_ns < floor_detached_ns
+            or own.pre_wall_ns - floor_detached_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
         ):
             return False
         # If io_observer.post() already closed this interval (parallel PostToolUse),
