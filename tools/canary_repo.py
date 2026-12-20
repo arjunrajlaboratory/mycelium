@@ -957,6 +957,19 @@ def _resolve_stage_order(
     return ordered
 
 
+def _stage_param_files(stage: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    specs: list[tuple[str, list[str]]] = []
+    for p_entry in stage.get("params") or []:
+        if isinstance(p_entry, dict):
+            for p_file, keys in p_entry.items():
+                specs.append((str(p_file), [str(k) for k in keys]))
+        elif isinstance(p_entry, str):
+            specs.append(("params.yaml", [p_entry]))
+        else:
+            raise ValueError(f"Unsupported dvc.yaml params entry: {p_entry!r}")
+    return specs
+
+
 def _run_dvc_yaml(
     repo_root: Path, dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: bool, single_item: bool
 ) -> int:
@@ -981,17 +994,36 @@ def _run_dvc_yaml(
 
     run_order = _resolve_stage_order(wf_dir, stages, requested, single_item=single_item)
 
-    # Preflight dvc.lock and EVERY stage's wdir and outputs before any unlinking or execution.
+    # Preflight dvc.lock and EVERY stage's wdir, deps, params, and outputs before ANY unlink or execution.
     lock_path = _check_repo_path(repo_root, wf_dir, "dvc.lock", "dvc.lock")
     if os.path.lexists(lock_path) and (os.path.islink(lock_path) or not lock_path.is_file()):
         sys.stderr.write(f"dvc shim: refusing non-regular or symlinked dvc.lock: {lock_path}\\n")
         return 2
 
-    preflight_specs: dict[str, tuple[str, list[tuple[str, bool]]]] = {}
+    produced_so_far: set[Path] = set()
+    preflight_specs: dict[str, tuple[str, list[str], list[tuple[str, list[str]]], list[tuple[str, bool]]]] = {}
     for stage_name in run_order:
         stage = stages[stage_name]
         wdir_raw = str(stage.get("wdir", "."))
         wdir = _check_repo_path(repo_root, wf_dir, wdir_raw, f"stage {stage_name!r} wdir")
+        deps_raw = [str(d) for d in (stage.get("deps") or [])]
+        for dep in deps_raw:
+            dep_abs = _check_repo_path(repo_root, wdir, dep, f"stage {stage_name!r} dep")
+            if os.path.lexists(dep_abs) and not dep_abs.is_file():
+                sys.stderr.write(f"dvc shim: non-regular dep {dep!r} in stage {stage_name!r}\\n")
+                return 2
+        param_specs = _stage_param_files(stage)
+        for p_file, keys in param_specs:
+            p_abs = _check_repo_path(repo_root, wdir, p_file, f"stage {stage_name!r} params")
+            if p_abs not in produced_so_far:
+                p_data = _load_yaml(_read_regular_no_follow(p_abs, f"stage {stage_name!r} params").decode("utf-8")) or {}
+                for k in keys:
+                    try:
+                        _lookup_key(p_data, k)
+                    except (KeyError, TypeError) as exc:
+                        raise ValueError(
+                            f"dvc shim: missing param key {k!r} in {p_file!r} for stage {stage_name!r}"
+                        ) from exc
         parsed_outs: list[tuple[str, bool]] = []
         for out in stage.get("outs") or []:
             out_rel, persist = _out_spec(out)
@@ -1002,7 +1034,8 @@ def _run_dvc_yaml(
                 )
                 return 2
             parsed_outs.append((out_rel, persist))
-        preflight_specs[stage_name] = (wdir_raw, parsed_outs)
+            produced_so_far.add(out_abs)
+        preflight_specs[stage_name] = (wdir_raw, deps_raw, param_specs, parsed_outs)
 
     if dry_run:
         return 0
@@ -1016,20 +1049,29 @@ def _run_dvc_yaml(
 
     for stage_name in run_order:
         stage = stages[stage_name]
-        wdir_raw, parsed_outs = preflight_specs[stage_name]
-        # Re-validate wdir immediately before execution (an earlier stage may have created symlinks).
+        wdir_raw, deps_raw, param_specs, parsed_outs = preflight_specs[stage_name]
+        # Re-validate wdir, deps, params, and ALL outputs (including persistent) BEFORE any unlink/execution.
         wdir = _check_repo_path(repo_root, wf_dir, wdir_raw, f"stage {stage_name!r} wdir")
+        for dep in deps_raw:
+            _check_repo_path(repo_root, wdir, dep, f"stage {stage_name!r} dep")
+        for p_file, _keys in param_specs:
+            p_abs = _check_repo_path(repo_root, wdir, p_file, f"stage {stage_name!r} params")
+            _read_regular_no_follow(p_abs, f"stage {stage_name!r} params")
+        checked_outs: list[tuple[str, bool, Path]] = []
+        for out_rel, persist in parsed_outs:
+            out_abs = _check_repo_path(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
+            if os.path.lexists(out_abs) and (os.path.islink(out_abs) or not out_abs.is_file()):
+                sys.stderr.write(f"dvc shim: refusing non-regular output {out_rel!r}\\n")
+                return 2
+            checked_outs.append((out_rel, persist, out_abs))
+
         cmd = str(stage["cmd"])
 
-        # Re-validate EVERY non-persistent output immediately before unlinking.
-        for out_rel, persist in parsed_outs:
+        # Remove pre-existing non-persistent regular-file outputs only after all stage paths validated.
+        for out_rel, persist, out_abs in checked_outs:
             if persist:
                 continue
-            out_abs = _check_repo_path(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
             if os.path.lexists(out_abs):
-                if os.path.islink(out_abs) or not out_abs.is_file():
-                    sys.stderr.write(f"dvc shim: refusing to unlink non-regular output {out_rel!r}\\n")
-                    return 2
                 out_abs.unlink()
 
         proc = subprocess.run(cmd, shell=True, cwd=str(wdir), env=os.environ.copy())
@@ -1037,28 +1079,21 @@ def _run_dvc_yaml(
             return proc.returncode
 
         deps_locked = []
-        for dep in stage.get("deps") or []:
-            dep_path = _check_repo_path(repo_root, wdir, str(dep), f"stage {stage_name!r} dep")
+        for dep in deps_raw:
+            dep_path = _check_repo_path(repo_root, wdir, dep, f"stage {stage_name!r} dep")
             if not dep_path.is_file():
                 sys.stderr.write(f"dvc shim: missing dep {dep_path}\\n")
                 return 1
             md5, size = _md5_file(dep_path, f"stage {stage_name!r} dep")
-            deps_locked.append({"path": str(dep), "hash": "md5", "md5": md5, "size": size})
+            deps_locked.append({"path": dep, "hash": "md5", "md5": md5, "size": size})
 
         params_locked: dict[str, Any] = {}
-        for p_entry in stage.get("params") or []:
-            if isinstance(p_entry, dict):
-                for p_file, keys in p_entry.items():
-                    p_path = _check_repo_path(repo_root, wdir, str(p_file), f"stage {stage_name!r} params")
-                    p_data = _load_yaml(_read_regular_no_follow(p_path, "params").decode("utf-8")) or {}
-                    tracked = params_locked.setdefault(str(p_file), {})
-                    for k in keys:
-                        tracked[str(k)] = _lookup_key(p_data, str(k))
-            elif isinstance(p_entry, str):
-                p_path = _check_repo_path(repo_root, wdir, "params.yaml", f"stage {stage_name!r} params")
-                p_data = _load_yaml(_read_regular_no_follow(p_path, "params").decode("utf-8")) or {}
-                tracked = params_locked.setdefault("params.yaml", {})
-                tracked[p_entry] = _lookup_key(p_data, p_entry)
+        for p_file, keys in param_specs:
+            p_path = _check_repo_path(repo_root, wdir, p_file, f"stage {stage_name!r} params")
+            p_data = _load_yaml(_read_regular_no_follow(p_path, "params").decode("utf-8")) or {}
+            tracked = params_locked.setdefault(p_file, {})
+            for k in keys:
+                tracked[k] = _lookup_key(p_data, k)
 
         outs_locked = []
         for out_rel, _persist in parsed_outs:

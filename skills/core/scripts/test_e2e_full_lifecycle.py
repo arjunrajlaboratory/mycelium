@@ -330,28 +330,37 @@ def _assert_flushed_invariants(
         assert key not in obs_by_key, f"Duplicate observation key {key!r}"
         obs_by_key[key] = o
 
-    # Every action and data_command must carry expected host/session identity AND link to
-    # a real, non-unavailable observation owned by the same expected host/session.
+    # Every action and data_command must carry expected host/session identity, must not report
+    # event-level observation_status='unavailable' or contradict its joined observation, and
+    # must link to a real, non-unavailable observation owned by the same expected host/session.
     for action in actions:
         assert action.get("bash_exit") == 0, action
         assert action.get("host") == expected_host, action
         assert action.get("host_session_id") == expected_session, action
+        ev_obs_status = action.get("observation_status")
+        assert ev_obs_status != "unavailable", action
         oid = str(action.get("observation_id") or "")
         if action.get("observation_session") is not None:
             assert action.get("observation_session") == expected_session, action
         assert (expected_session, oid) in obs_by_key, (action.get("script"), oid, list(obs_by_key))
         obs = obs_by_key[(expected_session, oid)]
         assert obs.get("status") != "unavailable", (action.get("script"), obs)
+        if ev_obs_status is not None:
+            assert ev_obs_status == obs.get("status"), (action.get("script"), ev_obs_status, obs)
 
     for dc in manifest.get("data_commands") or []:
         assert dc.get("host") == expected_host, dc
         assert dc.get("host_session_id") == expected_session, dc
+        ev_obs_status = dc.get("observation_status")
+        assert ev_obs_status != "unavailable", dc
         oid = str(dc.get("observation_id") or "")
         if dc.get("observation_session") is not None:
             assert dc.get("observation_session") == expected_session, dc
         assert (expected_session, oid) in obs_by_key, (dc, list(obs_by_key))
         obs = obs_by_key[(expected_session, oid)]
         assert obs.get("status") != "unavailable", (dc, obs)
+        if ev_obs_status is not None:
+            assert ev_obs_status == obs.get("status"), (dc, ev_obs_status, obs)
 
     # Verify postcheck.json output hash recorded on 03_postcheck.py matches disk.
     postcheck_file = repo / "analysis" / "canary" / "outputs" / "postcheck.json"
@@ -1517,6 +1526,12 @@ def test_assert_flushed_invariants_rejects_unavailable_and_corrupted_manifests(t
     def mut_dc_wrong_host(m: dict[str, Any], _r: Path) -> None:
         m["data_commands"][0]["host"] = "claude"
 
+    def mut_action_obs_status_unavailable(m: dict[str, Any], _r: Path) -> None:
+        m["actions"][0]["observation_status"] = "unavailable"
+
+    def mut_dc_obs_status_unavailable(m: dict[str, Any], _r: Path) -> None:
+        m["data_commands"][0]["observation_status"] = "unavailable"
+
     def mut_wrong_session_id(m: dict[str, Any], _r: Path) -> None:
         m["session_id"] = "2026-12-20-999"
 
@@ -1543,6 +1558,8 @@ def test_assert_flushed_invariants_rejects_unavailable_and_corrupted_manifests(t
         ("dc_wrong_host_session_id", mut_dc_wrong_host_session_id),
         ("action_wrong_host", mut_action_wrong_host),
         ("dc_wrong_host", mut_dc_wrong_host),
+        ("action_obs_status_unavailable", mut_action_obs_status_unavailable),
+        ("dc_obs_status_unavailable", mut_dc_obs_status_unavailable),
         ("wrong_session_id", mut_wrong_session_id),
         ("fallback_handoff", mut_fallback_handoff),
         ("missing_child_expire", mut_missing_child_expire),

@@ -504,10 +504,33 @@ def test_dvc_shim_dependency_order_stale_output_rejection_and_containment_safety
     assert "external-marker" in ext_lock.read_text(encoding="utf-8")
     assert not (wf_dir / "ok.txt").exists()
 
+    # Round-4 P2-1 regression: invalid/escaping params file must be rejected BEFORE unlinking
+    # an existing valid output file.
+    (wf_dir / "dvc.lock").unlink()
+    (wf_dir / "dvc.yaml").unlink()
+    valid_existing_out = wf_dir / "keep_valid.txt"
+    valid_existing_out.write_text("still-valid\n", encoding="utf-8")
+    (wf_dir / "dvc.yaml").write_text(
+        "stages:\n"
+        "  bad_params:\n"
+        "    cmd: python3 -c \"from pathlib import Path; Path('keep_valid.txt').write_text('clobbered')\"\n"
+        "    params:\n"
+        "      - ../../../outside.txt:\n"
+        "          - foo\n"
+        "    outs:\n"
+        "      - keep_valid.txt\n",
+        encoding="utf-8",
+    )
+    bad_param_res = subprocess.run(
+        ["dvc", "repro", "analysis/dotted/dvc.yaml"], cwd=str(repo), env=env, capture_output=True, text=True
+    )
+    assert bad_param_res.returncode == 2, bad_param_res.stderr
+    assert "params" in bad_param_res.stderr, bad_param_res.stderr
+    assert valid_existing_out.read_text(encoding="utf-8") == "still-valid\n"
+
     # Symlinked dvc.yaml target itself must also be refused before reading.
     ext_wf = tmp_path / "external-dvc.yaml"
     ext_wf.write_text("stages:\n  ext:\n    cmd: true\n", encoding="utf-8")
-    (wf_dir / "dvc.lock").unlink()
     (wf_dir / "dvc.yaml").unlink()
     (wf_dir / "dvc.yaml").symlink_to(ext_wf)
     wf_sym_res = subprocess.run(

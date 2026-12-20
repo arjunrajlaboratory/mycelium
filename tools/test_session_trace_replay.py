@@ -386,6 +386,7 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
                 "outputs": [],
                 "observation_id": "codex:c1",
                 "observation_session": "s1",
+                "observation_status": "unavailable",
             }
         ],
         "data_commands": [
@@ -397,6 +398,7 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
                 "signals": ["observed-change"],
                 "observation_id": "codex:dc1",
                 "observation_session": "s1",
+                "observation_status": "unavailable",
             }
         ],
         "observations": [
@@ -495,8 +497,10 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
     assert "missing explicit 'skipped' list" in joined, joined
     assert "summary.observations_missing invalid or non-empty" in joined, joined
     assert "action[0] ('run.py') host_session_id='s2' != expected 's1'" in joined, joined
+    assert "action[0] ('run.py') has event-level observation_status='unavailable'" in joined, joined
     assert "data_command[0] host='claude' != expected 'codex'" in joined, joined
     assert "data_command[0] host_session_id='s2' != expected 's1'" in joined, joined
+    assert "data_command[0] has event-level observation_status='unavailable'" in joined, joined
     assert "unavailable observation" in joined, joined
     assert "host_session_id='other-session' != expected 's1'" in joined, joined
     assert "data_command[0] missing linked observation for session 's1'" in joined, joined
@@ -583,6 +587,53 @@ def test_replay_accepts_two_completed_sessions_in_registry(tmp_path: Path) -> No
     }
     res = replay.replay_trace_dict(doc, work_dir=tmp_path / "two-sessions")
     assert res.passed, res.failures
+
+
+def test_replay_tracks_two_completed_edit_only_turns_sharing_one_host_session_id(tmp_path: Path) -> None:
+    """Round-4 P2-2 regression: two accepted edit-only turns sharing one host session_id
+    finalize two distinct session logs and must both be tracked in require_completed_registry."""
+    doc = {
+        "schema_version": replay.SCHEMA_VERSION,
+        "name": "two-turns-same-host-sid",
+        "host": "codex",
+        "repo_files": {"analysis/demo/mod.py": "X = 1\n"},
+        "events": [
+            {"type": "session_start", "session_id": "shared-1", "source": "startup"},
+            {"type": "edit", "session_id": "shared-1", "path": "analysis/demo/mod.py", "content": "X = 2\n"},
+            {
+                "type": "edit",
+                "session_id": "shared-1",
+                "path": ".living/learnings.md",
+                "append": "\n### [2026-12-20] Turn 1 note\n- **Rule**: turn 1\n",
+            },
+            {"type": "write_handoff", "session_id": "shared-1"},
+            {"type": "stop", "session_id": "shared-1", "retry": False},
+            {"type": "edit", "session_id": "shared-1", "path": "analysis/demo/mod.py", "content": "X = 3\n"},
+            {
+                "type": "edit",
+                "session_id": "shared-1",
+                "path": ".living/learnings.md",
+                "append": "\n### [2026-12-20] Turn 2 note\n- **Rule**: turn 2\n",
+            },
+            {"type": "write_handoff", "session_id": "shared-1"},
+            {"type": "stop", "session_id": "shared-1", "retry": False},
+        ],
+        "expectations": {
+            "stop_decisions": [
+                {"session_id": "shared-1", "index": 0, "decision": "accept"},
+                {"session_id": "shared-1", "index": 1, "decision": "accept"},
+            ],
+            "expected_manifest_count": 0,
+            "require_completed_registry": True,
+            "require_io_notes_empty": True,
+            "require_io_open_empty": True,
+        },
+    }
+    work = tmp_path / "same-sid-two-turns"
+    res = replay.replay_trace_dict(doc, work_dir=work)
+    assert res.passed, res.failures
+    reg_text = (work / "repo" / ".living" / "log" / "LOG_REGISTRY.md").read_text(encoding="utf-8")
+    assert reg_text.count("| complete |") == 2, reg_text
 
 
 def test_cli_sanitizes_timeout_and_schema_diagnostics(

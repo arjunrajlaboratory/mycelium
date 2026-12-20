@@ -617,7 +617,7 @@ class _TraceDriver:
         self.stop_results: dict[str, list[dict[str, Any]]] = {}
         self.started_sessions: list[str] = []
         self.session_log_ids: dict[str, str] = {}
-        self.session_log_paths: dict[str, tuple[str, Path]] = {}
+        self.session_log_paths: dict[str, list[tuple[str, Path]]] = {}
         self.log_id_to_host_session: dict[str, str] = {}
         self.vars: dict[str, str] = {}
         self._transcripts: dict[tuple[str, str | None], Path] = {}
@@ -686,7 +686,10 @@ class _TraceDriver:
                 if m_sid:
                     log_id = m_sid.group(1)
                     self.session_log_ids[sid] = log_id
-                    self.session_log_paths[sid] = (log_id, log_path)
+                    bucket = self.session_log_paths.setdefault(sid, [])
+                    entry = (log_id, log_path)
+                    if entry not in bucket:
+                        bucket.append(entry)
                     self.log_id_to_host_session[log_id] = sid
 
     def _turn_id(self, sid: str) -> str:
@@ -1429,6 +1432,11 @@ def _evaluate_expectations(
                         continue
                     effective_sid = expected_host_sid or str(rec_host_sid or rec_obs_sid or "")
                     obs = obs_by_key.get((effective_sid, oid))
+                    ev_obs_status = rec.get("observation_status")
+                    if ev_obs_status == "unavailable":
+                        failures.append(
+                            f"manifest {m_name} {rec_label} has event-level observation_status='unavailable'"
+                        )
                     if obs is None:
                         failures.append(
                             f"manifest {m_name} {rec_label} missing linked observation for session {effective_sid!r} ({oid!r})"
@@ -1436,6 +1444,11 @@ def _evaluate_expectations(
                     elif obs.get("status") == "unavailable":
                         failures.append(
                             f"manifest {m_name} {rec_label} has unavailable observation (reason={obs.get('reason')!r})"
+                        )
+                    elif ev_obs_status is not None and ev_obs_status != obs.get("status"):
+                        failures.append(
+                            f"manifest {m_name} {rec_label} observation_status={ev_obs_status!r} != "
+                            f"observation.status={obs.get('status')!r}"
                         )
 
     if "max_skips" in expectations and len(skips) > int(expectations["max_skips"]):
@@ -1695,12 +1708,15 @@ def _evaluate_expectations(
                     if msid and msid not in seen_expected:
                         seen_expected.add(msid)
                         expected_finalized.append(msid)
-            session_log_paths: dict[str, tuple[str, Path]] = getattr(driver, "session_log_paths", {}) or {}
-            for sid, (log_sid, log_path) in session_log_paths.items():
+            session_log_paths: dict[str, list[tuple[str, Path]]] = getattr(driver, "session_log_paths", {}) or {}
+            for sid, entries in session_log_paths.items():
                 accepted = any(_classify_stop_decision(r) == "accept" for r in driver.stop_results.get(sid, []))
-                if accepted and log_path.is_file() and log_sid not in seen_expected:
-                    seen_expected.add(log_sid)
-                    expected_finalized.append(log_sid)
+                if not accepted:
+                    continue
+                for log_sid, log_path in entries:
+                    if log_path.is_file() and log_sid not in seen_expected:
+                        seen_expected.add(log_sid)
+                        expected_finalized.append(log_sid)
             if not expected_finalized and not session_log_paths:
                 for log_sid in (getattr(driver, "session_log_ids", {}) or {}).values():
                     if log_sid not in seen_expected:
