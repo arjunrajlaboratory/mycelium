@@ -64,15 +64,26 @@ DETECT_ARGS=(
   --bash-cmd "$COMMAND"
   --check-post-action
   --log-command
+  --dvc-export-status
 )
 if [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]]; then
   DETECT_ARGS+=(--bash-exit "$BASH_EXIT")
 fi
-# On a pass the detector prints the run's label for the session log: the
-# repo-relative paths of the scripts it verified, never arguments (the log is
-# committed). The label is ASCII; its formatting never changes the verdict.
-if ! LOG_COMMAND=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
+# On a pass the detector prints `dvc_needs_export=0|1` on line 1 (derived from
+# parsed shell statements) and the run's ASCII session-log label on line 2.
+DVC_NEEDS_EXPORT=0
+if ! _DETECT_OUT=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
   exit 0
+fi
+if [[ "$_DETECT_OUT" == dvc_needs_export=1$'\n'* || "$_DETECT_OUT" == dvc_needs_export=1 ]]; then
+  DVC_NEEDS_EXPORT=1
+  LOG_COMMAND="${_DETECT_OUT#dvc_needs_export=1}"
+  LOG_COMMAND="${LOG_COMMAND#$'\n'}"
+elif [[ "$_DETECT_OUT" == dvc_needs_export=0$'\n'* || "$_DETECT_OUT" == dvc_needs_export=0 ]]; then
+  LOG_COMMAND="${_DETECT_OUT#dvc_needs_export=0}"
+  LOG_COMMAND="${LOG_COMMAND#$'\n'}"
+else
+  LOG_COMMAND="$_DETECT_OUT"
 fi
 LOG_COMMAND="${LOG_COMMAND//$'\n'/ }"
 # Bash 3.2 and 5 differ on a quoted quote in a replacement; a variable is portable.
@@ -90,8 +101,9 @@ if [[ -z "$REPO_ROOT" ]]; then
   exit 0
 fi
 # The detector above already proved this command is analysis, so a live host
-# session whose earlier turn's Stop closed its transaction reopens it.
-mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" reopen || exit 0
+# session whose earlier turn's Stop closed its transaction reopens it. Also
+# verify .mycelium/helper.py in the same state batch (zero extra Python starts).
+mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" reopen check-helper || exit 0
 trap mycelium_release_session_lock EXIT
 
 LIVING_DIR="$REPO_ROOT/.living"
@@ -129,9 +141,6 @@ if [[ -n "$LOG_PATH" && -f "$LOG_PATH" && ! -L "$LOG_PATH" ]]; then
     >> "$LOG_PATH" 2>/dev/null || true
 fi
 
-# Render a value as one shell word for a command the agent will run: paths and
-# front-matter text are data, never syntax (quotes, backticks, $(...)).
-mycelium_shell_word() { printf '%q' "$1"; }
 # Single-quote a template whose <placeholders> the agent fills in place.
 mycelium_single_quoted() { local quote="'" escaped="'\\''"; printf "'%s'" "${1//$quote/$escaped}"; }
 
@@ -147,7 +156,7 @@ if [[ -n "${LOG_PATH:-}" && -f "$LOG_PATH" ]]; then
     _REGISTRY_DATE=$(date +%Y-%m-%d)
     _REGISTRY_FILE="$(dirname "$LOG_PATH")/LOG_REGISTRY.md"
     _REGISTRY_ROW=$(mycelium_single_quoted "| ${_REGISTRY_DATE} | ${_REGISTRY_SESSION_ID} | ${_REGISTRY_PROJECT} |  |  |  | <summary> | <key outputs> | active | <tags> | [log](${_REGISTRY_LOG}) |")
-    _REGISTRY_COMMAND="python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py") $(mycelium_shell_word "$_REGISTRY_FILE") ${_REGISTRY_SESSION_ID} ${_REGISTRY_ROW}"
+    _REGISTRY_COMMAND="python3 $(mycelium_helper_cmd upsert_registry_row "${HERE}/../scripts/upsert_registry_row.py") $(mycelium_shell_word "$_REGISTRY_FILE") ${_REGISTRY_SESSION_ID} ${_REGISTRY_ROW}"
     REGISTRY_FACT="Registry: this session's LOG_REGISTRY.md row is Session ID \`${_REGISTRY_SESSION_ID}\`, Log [log](${_REGISTRY_LOG}); never use another ID. Record a 1-sentence past-tense Summary, semicolon-separated Key Outputs, and Tags with exactly: ${_REGISTRY_COMMAND}. Stop fills the factual columns. Cells are single-quoted: write no | and no apostrophe in them (rephrase, e.g. did not)."
   fi
 fi
@@ -188,7 +197,7 @@ if [[ "$SHOULD_REMIND" == true ]]; then
   KNOWLEDGE_TARGET=$(mycelium_shell_word "$(mycelium_knowledge_dir)")
   # The checked writer: it validates fields and refuses paths, private URLs and
   # project names before anything reaches the shared global store.
-  RECORD_HELPER=$(mycelium_shell_word "${HERE}/../scripts/record_living_entry.py")
+  RECORD_HELPER=$(mycelium_helper_cmd record_living_entry "${HERE}/../scripts/record_living_entry.py")
   # When this session began, which the agent cannot know: the owned log's
   # started: field, as Stop reads it (session-start-ts.tmp can be stale or
   # garbled). Without a valid, non-future start there is no cutoff to give.
@@ -224,7 +233,7 @@ _SHARED_HANDOFF=".mycelium/last-session.md"
 _PRIVATE_HANDOFF="${STATE_DIR}/last-session.md"
 LIVING_DIRECTIVE="${LIVING_DIRECTIVE//$_SHARED_HANDOFF/$_PRIVATE_HANDOFF}"
 if [[ -n "$LIVING_DIRECTIVE" ]]; then
-  LIVING_DIRECTIVE="${LIVING_DIRECTIVE}${MYCELIUM_NL}${MYCELIUM_NL}CONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
+  LIVING_DIRECTIVE="${LIVING_DIRECTIVE}${MYCELIUM_NL}${MYCELIUM_NL}CONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_helper_cmd upsert_registry_row "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_helper_cmd upsert_table_row "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
 fi
 
 # Part 3: workflow-tool choice (debounced once per unresolved state per root
@@ -263,7 +272,7 @@ fi
 if [[ "$WORKFLOW_RC" == 0 ]]; then
   mycelium_clear_workflow_prompted
 elif [[ -f "$WORKFLOW_HELPER" ]] && ! mycelium_workflow_prompted_for "$WORKFLOW_RC"; then
-  WORKFLOW_STATUS_CMD="python3 $(mycelium_shell_word "$WORKFLOW_HELPER") --target-dir $(mycelium_shell_word "$REPO_ROOT") status"
+  WORKFLOW_STATUS_CMD="python3 $(mycelium_helper_cmd setup_workflow "$WORKFLOW_HELPER") --target-dir $(mycelium_shell_word "$REPO_ROOT") status"
   if [[ "$WORKFLOW_RC" == 2 ]]; then
     WORKFLOW_DIRECTIVE="WORKFLOW TOOL (read before the protocol below): This repository has not chosen how to track analysis steps. Run ${WORKFLOW_STATUS_CMD} and ask the user what it says to ask (Snakemake, DVC, or neither) before keeping any result. Until they answer, treat what this command wrote as provisional: do not cite it in findings, registered values, or reports. If they choose Snakemake or DVC, rerun the analysis through a declared step before keeping its outputs. A quick look that keeps nothing needs no choice. A subagent does not ask the user: it reports this to the agent that started it."
     SHOULD_MARK_WORKFLOW=true
@@ -275,24 +284,14 @@ fi
 
 # Part 4: a DVC run in a repository that chose a tool goes into the
 # declared-step record. Snakemake exports from its own onsuccess handler; DVC
-# has none, so a run whose command did not export is followed by this line.
-# DVC may be called by path (a venv's bin/dvc), quoted or not.
-# It is advice, matched on the command text: the detector above proved some
-# analysis ran, not which. Experiments run outside the workspace (`--temp`,
-# `--run-all`, `--queue`) get no export line: the workspace lock still
-# describes the previous run until one is applied.
+# has none, so a workspace DVC run whose parsed shell statements did not follow
+# it with `export_declared_steps ... dvc` receives this advice. Experiments run
+# outside the workspace (`--temp`, `--run-all`, `--queue`) and dry runs are
+# excluded by the detector's `--dvc-export-status` flag above.
 EXPORT_DIRECTIVE=""
 EXPORT_HELPER="$HERE/../scripts/export_declared_steps.py"
-DVC_Q="[\"']"
-DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
-DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:];&|()]|$)'
-DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
-EXPORT_LAUNCHER_RE='(^|[;&|][[:space:]]*)([^[:space:];&|()]*[/])?python3?[[:space:]]+["'\'']?[^[:space:];&|()"'\'']*(helper|mycelium_helper)\.py["'\'']?[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+[^[:space:];&|()]+|=[^[:space:];&|()]+)[[:space:]]+)?dvc([[:space:]]+[0-9]*[<>][^[:space:];&|()]*)*([[:space:]]*([;&|]|$))'
-if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
-  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE \
-  && "$COMMAND" != *export_declared_steps.py* \
-  && ! "$COMMAND" =~ $EXPORT_LAUNCHER_RE ]]; then
-  EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_shell_word "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
+if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$DVC_NEEDS_EXPORT" == 1 ]]; then
+  EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_helper_cmd export_declared_steps "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
 fi
 
 # Assemble and emit single JSON

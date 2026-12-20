@@ -79,9 +79,10 @@ if str(HERE) not in sys.path:
 import io_observer  # noqa: E402
 import shell_ast  # noqa: E402
 
-BUILDER_VERSION = 8  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
+BUILDER_VERSION = 9  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
 #                     6: declared-step records; 7: dir members & verified wrapper join;
-#                     8: wrapper argv & partial-step verification
+#                     8: wrapper argv & partial-step verification;
+#                     9: _frame drops redacted <v>/<redacted> placeholders.
 DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 INDEX_SCHEMA = "mycelium.lineage_index.v1"
 QUERY_SCHEMA = "mycelium.lineage_query.v1"
@@ -243,8 +244,11 @@ def _frame(raw: Any, rel: Any, record_root: Any, root_real: str,
     `unresolved`, and is never joined to a repository path.
     """
     if isinstance(rel, str) and rel:
-        return rel, "repo"
-    if not isinstance(raw, str) or not raw:
+        if rel not in ("<v>", "<redacted>"):
+            return rel, "repo"
+        if not isinstance(raw, str) or not raw or raw in ("<v>", "<redacted>"):
+            return None, "none"
+    if not isinstance(raw, str) or not raw or raw in ("<v>", "<redacted>"):
         return None, "none"
     if framed_at_hook or ".." in Path(raw).parts or not os.path.isabs(raw):
         return raw, "unresolved"

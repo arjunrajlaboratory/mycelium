@@ -108,15 +108,20 @@ STATE_OPS=(
 # command that triggered the reopen ran a modified launcher, repairing it
 # before `--append-to` extraction would suppress the event.
 if [[ "$REOPEN" != true ]]; then
-  STATE_OPS+=(seed:helper)
+  STATE_OPS+=(seed:helper check:helper)
 fi
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
   # The marker (op 6) and owner (op 7) reads never fail, so a failure there
   # means the process died with both locks held. An unread owner is treated
   # as invalid, which never supersedes another root. An unread marker is
   # harmless only when there is no marker file to read; otherwise leave the
-  # existing transaction exactly as it is.
-  if (( MYCELIUM__STATE_FAILED == 7 )) \
+  # existing transaction exactly as it is. Ops 8+ (seed:helper, check:helper)
+  # are advisory: fall closed to direct bundled script paths if they die.
+  if (( MYCELIUM__STATE_FAILED >= 8 )); then
+    MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
+    _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
+  elif (( MYCELIUM__STATE_FAILED == 7 )) \
     || { (( MYCELIUM__STATE_FAILED == 6 )) \
       && [[ ! -f "$STATE_DIR/active-session-log.tmp" ]]; }; then
     if (( MYCELIUM__STATE_FAILED == 6 )); then
@@ -124,6 +129,9 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
     fi
     MYCELIUM_OWNER_STATE=invalid
     MYCELIUM_OWNER_ID=""
+    MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
+    _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
   else
     mycelium__state_release_held
     # A refusal with a known cause (a symlink in .living/ or the state tree)
@@ -875,7 +883,7 @@ _science_keep_recorded() {
 }
 if [[ "$(mycelium_hook_host)" == "claude" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" \
   && -f "$_SCIENCE_HELPER" ]] && _science_plugin_on_in_settings && ! _science_keep_recorded; then
-  _SCIENCE_CMD="python3 $(printf '%q' "$_SCIENCE_HELPER") --target-dir $(printf '%q' "$REPO_ROOT") status"
+  _SCIENCE_CMD="python3 $(mycelium_helper_cmd setup_claude_science "$_SCIENCE_HELPER") --target-dir $(mycelium_shell_word "$REPO_ROOT") status"
   _ADVISORY_AT=${#MESSAGES}
   MESSAGES="${MESSAGES}CLAUDE SCIENCE: If this session lists anything named \`claude-science\`, or you cannot tell, run Mycelium's \`setup_claude_science.py status\` check once before any analysis. The full command is \`${_SCIENCE_CMD}\`; do what it prints. The name can be on a skill, an agent type, a tool or an MCP server. Exit 2 means the Claude Science core plugin is enabled in this repository with no recorded answer: ask the user its question first, and never turn the plugin off without their yes. Until they answer, and whatever they answer, run analysis as scripts through the shell or the repository's workflow tool, not in that plugin's cells: Mycelium does not record what runs there. If nothing in this session has that name, skip this.${MYCELIUM_NL}${MYCELIUM_NL}"
   note_advisory "$_ADVISORY_AT"
@@ -1061,14 +1069,30 @@ PY
   MESSAGES="${MESSAGES}${SUMMARY_LINE}${MYCELIUM_NL}${MYCELIUM_NL}"
 
   # --- Inject INDEX.md knowledge cluster summaries ---
+  _mycelium_neutralize_index_footers() {
+    local text="$1"
+    local neutral='_Heuristic clustering: tags with ≥2 entries, top 6 by count. Fetch matching entries with Mycelium'"'"'s `recall_lessons` helper (`--living-dir <path> --tag <tag>` or `--id L-N`)._'
+    local old1='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir <path> --tag <tag>` or `--id L-N`._'
+    local old2='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 skills/core/scripts/recall_lessons.py --living-dir <path> --tag <tag>` or `--id L-N`._'
+    local old3='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 .mycelium/helper.py recall_lessons --living-dir <path> --tag <tag>` or `--id L-N`._'
+    text="${text//"$old1"/$neutral}"
+    text="${text//"$old2"/$neutral}"
+    text="${text//"$old3"/$neutral}"
+    printf '%s' "$text"
+  }
   INDEX_FILE="$LIVING_DIR/INDEX.md"
   if [ -f "$INDEX_FILE" ]; then
     # Only inject if sentinel markers are present (structured format — not legacy)
     if grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        KNOWLEDGE_SUMMARY=$(_mycelium_neutralize_index_footers "$KNOWLEDGE_SUMMARY")
         _MAP_PIECE="$KNOWLEDGE_SUMMARY"
-        MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}Review relevant clusters before making decisions in those areas.${MYCELIUM_NL}${MYCELIUM_NL}"
+        _RECALL_HINT=""
+        if [ -f "$HERE/../scripts/recall_lessons.py" ]; then
+          _RECALL_HINT=" To fetch matching entries: \`python3 $(mycelium_helper_cmd recall_lessons "$HERE/../scripts/recall_lessons.py") --living-dir $(mycelium_shell_word "$LIVING_DIR") --tag <tag>\` (or \`--id L-N\`)."
+        fi
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}Review relevant clusters before making decisions in those areas.${_RECALL_HINT}${MYCELIUM_NL}${MYCELIUM_NL}"
       fi
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
@@ -1155,8 +1179,19 @@ elif [ "$SOURCE" = "compact" ]; then
     if [ -f "$INDEX_FILE" ] && [ ! -L "$INDEX_FILE" ] && grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _KS_NEUTRAL='_Heuristic clustering: tags with ≥2 entries, top 6 by count. Fetch matching entries with Mycelium'"'"'s `recall_lessons` helper (`--living-dir <path> --tag <tag>` or `--id L-N`)._'
+        _KS_OLD1='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir <path> --tag <tag>` or `--id L-N`._'
+        _KS_OLD2='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 skills/core/scripts/recall_lessons.py --living-dir <path> --tag <tag>` or `--id L-N`._'
+        _KS_OLD3='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 .mycelium/helper.py recall_lessons --living-dir <path> --tag <tag>` or `--id L-N`._'
+        KNOWLEDGE_SUMMARY="${KNOWLEDGE_SUMMARY//"$_KS_OLD1"/$_KS_NEUTRAL}"
+        KNOWLEDGE_SUMMARY="${KNOWLEDGE_SUMMARY//"$_KS_OLD2"/$_KS_NEUTRAL}"
+        KNOWLEDGE_SUMMARY="${KNOWLEDGE_SUMMARY//"$_KS_OLD3"/$_KS_NEUTRAL}"
         _MAP_PIECE="$KNOWLEDGE_SUMMARY"
-        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}"
+        _RECALL_HINT=""
+        if [ -f "$HERE/../scripts/recall_lessons.py" ]; then
+          _RECALL_HINT="${MYCELIUM_NL}${MYCELIUM_NL}To fetch matching entries: \`python3 $(mycelium_helper_cmd recall_lessons "$HERE/../scripts/recall_lessons.py") --living-dir $(mycelium_shell_word "$LIVING_DIR") --tag <tag>\` (or \`--id L-N\`)."
+        fi
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${_RECALL_HINT}${MYCELIUM_NL}${MYCELIUM_NL}"
       fi
     fi
   fi

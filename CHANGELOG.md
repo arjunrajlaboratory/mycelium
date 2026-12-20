@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Runtime hooks and generated guidance prefer verified `.mycelium/helper.py`
+  (`mycelium_helper.py`, `mycelium_hook_state.py`, `mycelium-hook-lib.sh`,
+  `mycelium-health.sh`, `mycelium-stop-check.sh`, `mycelium-post-action.sh`,
+  `extract_data_lineage_event.py`, `generate_index.py`,
+  `migrate_existing_repos.py`).** `SessionStart`, `Stop`, and `PostToolUse`
+  directives now batch `.mycelium/helper.py` and per-helper target verification
+  (`check:helper`: exact SHA-256, non-symlink state/launcher/pointer/bundle
+  dirs and helper scripts, inherited state-override checks across reopen and
+  self-`exec` paths, and device/inode match against the active plugin bundle
+  with zero extra Python launches) before emitting
+  `python3 <repo>/.mycelium/helper.py <helper>` commands instead of raw plugin
+  cache paths, failing closed to bundled script paths when unverified.
+  `PostToolUse` DVC export suppression now derives export status from parsed
+  shell statements inside the existing `extract_data_lineage_event.py` pass
+  (`--dvc-export-status`, replacing raw bash regexes so comments, heredocs,
+  earlier exports, and `||`/`&` branches never suppress reminders while
+  newline-separated exports work cleanly). `.living/INDEX.md` heuristic footers
+  remain command-neutral while `SessionStart` startup and compaction render the
+  verified `recall_lessons` command dynamically, and `migrate_existing_repos.py`
+  upgrades both legacy bare and previous `$(cat .mycelium/plugin-root)` managed
+  recall callouts to `python3 .mycelium/helper.py recall_lessons`.
+
+### Fixed
+
+- **Exclude redacted `<v>` / `<redacted>` placeholders from lineage manifest
+  summaries and index frames (`extract_data_lineage.py`, `lineage_index.py`).**
+  Un-evidenced/missing inputs and outputs that `commit_event()` redacts to `<v>`
+  remain redacted on per-action records but are no longer aggregated as bogus
+  `{"path": "<v>", "sha256": null}` entries under `summary.unique_inputs`,
+  `summary.unique_outputs`, or `lineage_index` read/candidate frames.
+
 ## [0.13.0] - 2026-12-19
 
 ### Added

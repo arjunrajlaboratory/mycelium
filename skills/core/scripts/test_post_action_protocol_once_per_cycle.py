@@ -101,7 +101,15 @@ def test_edit_then_run_shows_the_protocol_once(tmp_path, host):
     _edit(host, repo, sid, "print('mito ok v2')\n")
     first = _run(host, repo, sid, 1)
     assert PROTOCOL in first, first
-    assert "record_living_entry.py" in first
+    import re
+    import shlex
+
+    m_writer = re.search(r"Writer:\s*(python3 [^\n]+?) learning,", first)
+    assert m_writer, first
+    writer_argv = shlex.split(m_writer.group(1))
+    assert writer_argv[0] == "python3"
+    assert Path(writer_argv[1]).resolve() == (repo / ".mycelium" / "helper.py").resolve()
+    assert writer_argv[2] == "record_living_entry"
 
     # Not on every command, and not again in the same cycle.
     assert PROTOCOL not in _run(host, repo, sid, 2)

@@ -338,6 +338,174 @@ def test_empty_manifest_reports_no_fabricated_telemetry() -> None:
     assert m["summary"]["total_action_count"] == 0
 
 
+def test_build_manifest_excludes_redacted_placeholder_from_unique_io(
+    tmp_path: Path,
+) -> None:
+    """Missing/un-evidenced inputs and outputs are redacted to `<v>` on the
+    action record by commit_event(), but must not leak into summary
+    unique_inputs / unique_outputs as a bogus `<v>` path."""
+    real_in = "a" * 64
+    real_out = "b" * 64
+    events_file = tmp_path / "events.ndjson"
+    _write_events(
+        events_file,
+        [
+            {
+                "ts": "2026-12-20T14:00:00Z",
+                "bash_cmd": "python3 run.py",
+                "bash_exit": 0,
+                "script": str(tmp_path / "run.py"),
+                "script_sha256": "c" * 64,
+                "inputs": [
+                    {
+                        "path": str(tmp_path / "data" / "real.csv"),
+                        "rel_path": "data/real.csv",
+                        "sha256": real_in,
+                    },
+                    {
+                        "path": str(tmp_path / "data" / "missing_token.csv"),
+                        "rel_path": "data/missing_token.csv",
+                        "_missing": True,
+                        "source": "inferred-static",
+                    },
+                ],
+                "outputs": [
+                    {
+                        "path": str(tmp_path / "out" / "real.parquet"),
+                        "rel_path": "out/real.parquet",
+                        "sha256": real_out,
+                    },
+                    {
+                        "path": str(tmp_path / "out" / "missing.parquet"),
+                        "rel_path": "out/missing.parquet",
+                        "_missing": True,
+                        "source": "inferred-static",
+                    },
+                ],
+            }
+        ],
+    )
+    m = extract(events_file, "2026-12-20-001", str(tmp_path))
+    action = m["actions"][0]
+    assert any(r.get("path") == "<v>" for r in action["inputs"])
+    assert any(r.get("path") == "<v>" for r in action["outputs"])
+    assert m["summary"]["unique_inputs"] == [
+        {"path": str(tmp_path / "data" / "real.csv"), "sha256": real_in}
+    ]
+    assert m["summary"]["unique_outputs"] == [
+        {"path": str(tmp_path / "out" / "real.parquet"), "sha256": real_out}
+    ]
+
+    # Legacy `<redacted>` placeholders are excluded too, and lineage_index._frame
+    # ignores both `<v>` and `<redacted>` placeholders.
+    import lineage_index as li
+
+    legacy_m = build_manifest(
+        [
+            _minimal_event(
+                "2026-12-20T14:01:00Z",
+                inputs=[{"path": "<redacted>", "sha256": None}],
+                outputs=[{"path": "<redacted>", "sha256": None}],
+            )
+        ],
+        "2026-12-20-002",
+        str(tmp_path),
+        [],
+    )
+    assert legacy_m["summary"]["unique_inputs"] == []
+    assert legacy_m["summary"]["unique_outputs"] == []
+    assert li._frame("<v>", "<v>", str(tmp_path), str(tmp_path)) == (None, "none")
+    assert li._frame("<redacted>", "<redacted>", str(tmp_path), str(tmp_path)) == (
+        None,
+        "none",
+    )
+
+    # Upgrade regression: a populated v8 lineage_index cache holding `<v>` / `<redacted>`
+    # entries must be invalidated by BUILDER_VERSION > 8 and rebuilt cleanly.
+    import os
+
+    repo = tmp_path / "cache_upgrade_repo"
+    dl_dir = repo / ".living" / "log" / "data-lineage"
+    dl_dir.mkdir(parents=True)
+    state_dir = repo / ".mycelium"
+    state_dir.mkdir(parents=True)
+    m_repo = build_manifest(
+        [
+            _minimal_event(
+                "2026-12-20T14:02:00Z",
+                inputs=[
+                    {"path": str(repo / "data" / "real.csv"), "rel_path": "data/real.csv", "sha256": real_in},
+                    {"path": "<v>", "rel_path": "<v>", "sha256": None},
+                ],
+                outputs=[
+                    {"path": str(repo / "out" / "real.parquet"), "rel_path": "out/real.parquet", "sha256": real_out},
+                    {"path": "<redacted>", "rel_path": "<redacted>", "sha256": None},
+                ],
+            )
+        ],
+        "2026-12-20-003",
+        str(repo),
+        [],
+    )
+    mf_path = dl_dir / "2026-12-20-003.json"
+    mf_path.write_text(json.dumps(m_repo), encoding="utf-8")
+    current_sources = li.list_sources(repo, state_dir)
+    assert len(current_sources) == 1
+    src_name, src_key = next(iter(current_sources.items()))
+    cache_path = li.cache_file(repo, state_dir)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_v8_cache = {
+        "builder_version": 8,
+        "root": os.path.realpath(str(repo)),
+        "built_at": "2026-12-20T14:00:00Z",
+        "sources": {
+            src_name: {
+                "key": src_key,
+                "contribution": {
+                    "reads": [
+                        {
+                            "event_id": "e1",
+                            "path": "<v>",
+                            "frame": "repo",
+                            "sha256": None,
+                            "hash_origin": "none",
+                        }
+                    ],
+                    "candidates": [
+                        {
+                            "event_id": "e1",
+                            "path": "<redacted>",
+                            "frame": "repo",
+                            "sha256": None,
+                            "hash_origin": "none",
+                            "call": None,
+                            "observed_change": None,
+                            "ts": "2026-12-20T14:00:00Z",
+                            "ts_ns": None,
+                        }
+                    ],
+                    "events": [],
+                    "observations": [],
+                    "gaps": [],
+                    "pending_gaps": [],
+                },
+            }
+        },
+    }
+    cache_path.write_text(json.dumps(stale_v8_cache), encoding="utf-8")
+    assert li.BUILDER_VERSION >= 9
+    rebuilt = li.load(repo, state_dir)
+    assert any(r.get("path") == "data/real.csv" for r in rebuilt.reads)
+    assert all(r.get("path") not in ("<v>", "<redacted>") for r in rebuilt.reads)
+    assert all(w.get("path") not in ("<v>", "<redacted>") for w in rebuilt.writes)
+    rewritten = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert rewritten["builder_version"] == li.BUILDER_VERSION
+    rebuilt_contrib = rewritten["sources"][src_name]["contribution"]
+    assert all(r.get("path") not in ("<v>", "<redacted>") for r in rebuilt_contrib["reads"])
+    assert all(c.get("path") not in ("<v>", "<redacted>") for c in rebuilt_contrib["candidates"])
+    assert any(c.get("path") == "out/real.parquet" for c in rebuilt_contrib["candidates"])
+
+
 # ---------- extract (end-to-end) ----------
 
 

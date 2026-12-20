@@ -62,7 +62,7 @@ class TestReanchorClaudeMd:
         content = (fake_repo / "CLAUDE.md").read_text()
         assert ".living/INDEX.md" in content
         assert "Knowledge index" in content
-        assert '"$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py"' in content
+        assert "python3 .mycelium/helper.py recall_lessons" in content
         assert "python3 skills/core/scripts/recall_lessons.py" not in content
         # Callout sits inside Quick Orientation section, before the numbered list
         assert content.index("Knowledge index") < content.index("Read `.living/` first")
@@ -937,6 +937,59 @@ class TestMigrateOne:
         assert repaired_hooks["hooks"]["PreToolUse"] == [
             {"matcher": "custom", "hooks": []}
         ]
+
+    def test_upgrades_previous_plugin_root_recall_callout_and_preserves_custom_prose(
+        self, fake_repo: Path
+    ) -> None:
+        """A repo migrated on origin/main carries PREVIOUS_KNOWLEDGE_INDEX_CALLOUT;
+        dry-run and apply must both recognize and upgrade it while preserving
+        unrelated custom prose, and repeat runs must be idempotent."""
+        custom_note = (
+            'Custom team note: inspect "$(cat .mycelium/plugin-root)/skills/core/references/workflow-guide.md" '
+            "for project-specific DVC tips.\n"
+        )
+        claude_path = fake_repo / "CLAUDE.md"
+        claude_path.write_text(
+            "# Project\n\n## Quick Orientation\n\n"
+            + mig.PREVIOUS_KNOWLEDGE_INDEX_CALLOUT
+            + "\n"
+            + custom_note,
+            encoding="utf-8",
+        )
+
+        # Dry-run detects the upgrade without mutating CLAUDE.md.
+        assert mig.reanchor_claude_md(fake_repo, dry_run=True) is True
+        assert mig.PREVIOUS_PLUGIN_RECALL_COMMAND in claude_path.read_text(encoding="utf-8")
+
+        # Apply upgrades the managed callout, preserves custom prose, and is idempotent.
+        assert mig.reanchor_claude_md(fake_repo, dry_run=False) is True
+        updated = claude_path.read_text(encoding="utf-8")
+        assert mig.PLUGIN_RECALL_COMMAND in updated
+        assert mig.PREVIOUS_KNOWLEDGE_INDEX_CALLOUT.strip() not in updated
+        assert custom_note in updated
+        assert mig.reanchor_claude_md(fake_repo, dry_run=True) is False
+        assert mig.reanchor_claude_md(fake_repo, dry_run=False) is False
+
+        # Cross-agent guidance dry-run and apply also detect and upgrade a previous
+        # callout in CLAUDE.md / MYCELIUM.md without losing custom prose.
+        mig.ensure_cross_agent_guidance(fake_repo, dry_run=False)
+        mycelium_md = fake_repo / "MYCELIUM.md"
+        mycelium_md.write_text(
+            mycelium_md.read_text(encoding="utf-8")
+            + "\n"
+            + mig.PREVIOUS_KNOWLEDGE_INDEX_CALLOUT
+            + "\n"
+            + custom_note,
+            encoding="utf-8",
+        )
+        assert mig.ensure_cross_agent_guidance(fake_repo, dry_run=True) is True
+        assert mig.ensure_cross_agent_guidance(fake_repo, dry_run=False) is True
+        m_after = mycelium_md.read_text(encoding="utf-8")
+        assert mig.PREVIOUS_KNOWLEDGE_INDEX_CALLOUT.strip() not in m_after
+        assert mig.PLUGIN_RECALL_COMMAND in m_after
+        assert custom_note in m_after
+        assert mig.ensure_cross_agent_guidance(fake_repo, dry_run=True) is False
+        assert mig.ensure_cross_agent_guidance(fake_repo, dry_run=False) is False
 
     def test_repairs_obsolete_project_local_codex_hook_guidance(
         self, fake_repo: Path

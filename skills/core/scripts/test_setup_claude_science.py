@@ -597,11 +597,15 @@ def test_claude_session_start_tells_the_agent_when_to_run_the_check(tmp_path):
 
 @pytest.mark.parametrize("folder", ["my project", "v1. final", "it's here"])
 def test_the_session_start_command_runs_as_printed(tmp_path, folder):
+    import shlex
     import subprocess
 
     project, stdout = _session_start(tmp_path, "claude", folder=folder)
     command = _printed_command(_science_lines(stdout)[0])
-    assert "setup_claude_science.py" in command and command.endswith(" status")
+    words = shlex.split(command)
+    assert words[0] == "python3"
+    assert Path(words[1]).name == "helper.py" and Path(words[1]).parent.name == ".mycelium"
+    assert words[2] == "setup_claude_science" and words[-1] == "status"
     env = dict(os.environ)
     env.pop("CLAUDECODE", None)  # so the stand-in host is not needed
     elsewhere = tmp_path / "elsewhere"

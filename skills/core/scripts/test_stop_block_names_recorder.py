@@ -38,8 +38,9 @@ def test_block_names_what_satisfies_it(tmp_path):
     assert len(commands) == 1, reason
     words = shlex.split(commands[0])
     assert words[0] == "python3"
-    assert Path(words[1]).name == "record_living_entry.py" and Path(words[1]).is_file()
-    assert words[2:] == ["learning", "--living-dir", str(repo / ".living"), "--help"]
+    assert Path(words[1]).name == "helper.py" and Path(words[1]).parent.name == ".mycelium"
+    assert Path(words[1]).is_file()
+    assert words[2:] == ["record_living_entry", "learning", "--living-dir", str(repo / ".living"), "--help"]
     # Run as printed: the shell would run the same words (no pipeline, no
     # unquoted metacharacters), and it lists a learning's fields.
     shown = subprocess.run(commands[0], shell=True, cwd=repo, capture_output=True,
@@ -49,7 +50,7 @@ def test_block_names_what_satisfies_it(tmp_path):
     # The prose names the other entry types as subcommands of the same tool.
     assert "the decision and finding subcommands work the same way" in reason
     for other in ("decision", "finding"):
-        alt = subprocess.run([*words[:2], other, *words[3:]], cwd=repo, capture_output=True,
+        alt = subprocess.run([*words[:3], other, *words[4:]], cwd=repo, capture_output=True,
                              text=True, check=False, timeout=60)
         assert alt.returncode == 0, alt.stderr
     assert "Add a new entry for this work rather than rewriting an existing one" in reason

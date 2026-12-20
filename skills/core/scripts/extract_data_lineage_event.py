@@ -561,7 +561,7 @@ def _is_verified_helper_launcher_call(
     ok, plugin_root = _mh.verify_helper_launcher(unresolved, helper_token=token)
     if not ok or plugin_root is None:
         return False
-    return _is_mycelium_plugin_root(plugin_root)
+    return _mh.is_mycelium_plugin_root(plugin_root)
 
 
 # Same-command variable assignments used to resolve Mycelium's own helpers
@@ -15275,6 +15275,324 @@ def session_log_label(
     return line or "analysis command"
 
 
+_PYTHON_INTERP_BASE_RX = re.compile(r"^python(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?$")
+_SIMPLE_ASSIGN_RAW_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PY_NOARG_FLAGS = frozenset({"-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-b", "-bb", "-d", "-i", "-q", "-s", "-u", "-v"})
+_PY_ARG_FLAGS = frozenset({"-W", "-X"})
+_COMPOUND_OPEN_WORDS = frozenset({"{", "if", "for", "while", "until", "case"})
+_COMPOUND_CLOSE_WORDS = frozenset({"}", "fi", "done", "esac"})
+
+
+def _decode_dvc_export_word(val: str, kind: str, raw: str) -> str:
+    """Return the decoded string for a shell word from ``shell_ast.scan_shell_tokens``,
+    also decoding simple ANSI-C ``$'...'`` escapes when present."""
+    if kind == "literal":
+        return val
+    if raw.startswith("$'") and raw.endswith("'") and len(raw) >= 3:
+        inner = raw[2:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        simple = {"\\": "\\", "'": "'", '"': '"', "a": "\a", "b": "\b", "e": "\x1b",
+                  "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+        while i < n:
+            if inner[i] == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt in simple:
+                    out.append(simple[nxt])
+                    i += 2
+                    continue
+                if nxt == "x" and i + 3 < n and all(c in "0123456789abcdefABCDEF" for c in inner[i + 2 : i + 4]):
+                    out.append(chr(int(inner[i + 2 : i + 4], 16)))
+                    i += 4
+                    continue
+            out.append(inner[i])
+            i += 1
+        return "".join(out)
+    return val
+
+
+def _unwrap_stmt_prefix(
+    words: list[tuple[str, str, str]],
+    cwd: Path,
+) -> list[tuple[str, str, str]]:
+    """Strip leading env assignments and execution wrappers using the shared
+    ``_consume_execution_wrapper`` grammar (returning ``[]`` when a wrapper is
+    malformed or rewrites argv, such as ``env -S``)."""
+    idx = 0
+    n = len(words)
+    while idx < n and words[idx][1] != "argv_pass" and _SIMPLE_ASSIGN_RAW_RX.match(words[idx][2]):
+        idx += 1
+    decoded = [_decode_dvc_export_word(*w) for w in words]
+    cur_cwd = cwd
+    while idx < n:
+        if words[idx][1] != "literal":
+            break
+        if Path(decoded[idx]).name not in _EXECUTION_WRAPPERS:
+            break
+        consumed = _consume_execution_wrapper(decoded, idx, cur_cwd)
+        if consumed is None or consumed[0] <= idx:
+            return []
+        idx, cur_cwd = consumed
+    return words[idx:]
+
+
+def _is_workspace_dvc_run_stmt(words: list[tuple[str, str, str]], cwd: Path) -> bool:
+    """True when a parsed simple command runs DVC in the workspace (not --temp/--run-all/--queue/--dry)."""
+    cmd = _unwrap_stmt_prefix(words, cwd)
+    if not cmd:
+        return False
+    head_val = _decode_dvc_export_word(*cmd[0])
+    head_base = os.path.basename(head_val)
+    if head_base == "dvc":
+        dvc_args = [_decode_dvc_export_word(*w) for w in cmd[1:]]
+    elif _PYTHON_INTERP_BASE_RX.fullmatch(head_base):
+        rest = cmd[1:]
+        i = 0
+        while i < len(rest) and rest[i][1] == "literal":
+            tok = rest[i][0]
+            if tok in _PY_NOARG_FLAGS:
+                i += 1
+            elif tok in _PY_ARG_FLAGS and i + 1 < len(rest):
+                i += 2
+            else:
+                break
+        if (
+            i + 1 < len(rest)
+            and rest[i][1] == "literal"
+            and rest[i][0] == "-m"
+            and rest[i + 1][1] == "literal"
+            and rest[i + 1][0] == "dvc"
+        ):
+            dvc_args = [_decode_dvc_export_word(*w) for w in rest[i + 2 :]]
+        else:
+            return False
+    else:
+        return False
+
+    top = _dvc_parse(dvc_args, _DVC_GLOBAL_LONG, _DVC_GLOBAL_SHORT, stop_at_positional=True)
+    if top is None:
+        return False
+    after_top = dvc_args[top.index :]
+    subcmd = after_top[:1]
+    level: _DvcLevel | None = None
+    if subcmd == ["repro"]:
+        level = _dvc_parse(after_top[1:], _DVC_REPRO_LONG, _DVC_REPRO_SHORT, stop_at_positional=False)
+    elif subcmd in (["exp"], ["experiments"], ["stage"]):
+        group = _dvc_parse(after_top[1:], _DVC_GROUP_LONG, _DVC_GROUP_SHORT, stop_at_positional=True)
+        if group is None:
+            return False
+        sub = after_top[1 + group.index :]
+        if subcmd != ["stage"] and sub[:1] == ["run"]:
+            level = _dvc_parse(sub[1:], _DVC_EXP_RUN_LONG, _DVC_EXP_RUN_SHORT, stop_at_positional=False)
+        elif subcmd == ["stage"] and sub[:1] == ["add"]:
+            level = _dvc_parse(
+                sub[1:], _DVC_STAGE_ADD_LONG, _DVC_STAGE_ADD_SHORT,
+                stop_at_positional=True, strict=False,
+            )
+            if level is None or "--run" not in level.options:
+                return False
+    if level is None:
+        return False
+    return not bool(set(level.options) & {"--dry", "--temp", "--run-all", "--queue"})
+
+
+def _is_dvc_export_stmt(words: list[tuple[str, str, str]], cwd: Path) -> bool:
+    """True when a parsed simple command invokes ``export_declared_steps`` for ``dvc``
+    (directly or via ``helper.py`` / ``mycelium_helper.py``), without ``--help``."""
+    cmd = _unwrap_stmt_prefix(words, cwd)
+    if len(cmd) < 3:
+        return False
+    head_base = os.path.basename(_decode_dvc_export_word(*cmd[0]))
+    if not _PYTHON_INTERP_BASE_RX.fullmatch(head_base):
+        return False
+    idx = 1
+    while idx < len(cmd) and cmd[idx][1] == "literal":
+        tok = cmd[idx][0]
+        if tok in _PY_NOARG_FLAGS:
+            idx += 1
+        elif tok in _PY_ARG_FLAGS and idx + 1 < len(cmd):
+            idx += 2
+        else:
+            break
+    if idx >= len(cmd):
+        return False
+    script_str = _decode_dvc_export_word(*cmd[idx])
+    script_base = os.path.basename(script_str)
+    if script_base == "export_declared_steps.py":
+        rest = cmd[idx + 1 :]
+    elif script_base in ("helper.py", "mycelium_helper.py"):
+        if idx + 1 >= len(cmd):
+            return False
+        helper_word = cmd[idx + 1]
+        if helper_word[1] != "literal" and not (
+            helper_word[2].startswith("$'") and helper_word[2].endswith("'")
+        ):
+            return False
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import mycelium_helper as _mh
+
+        helper_tok = _decode_dvc_export_word(*helper_word)
+        if _mh.normalize_helper_name(helper_tok) != "export_declared_steps":
+            return False
+        rest = cmd[idx + 2 :]
+    else:
+        return False
+
+    if any(
+        wkind == "literal" and _decode_dvc_export_word(wval, wkind, wraw) in ("-h", "--help")
+        for wval, wkind, wraw in rest
+    ):
+        return False
+    positionals: list[tuple[str, str, str]] = []
+    i = 0
+    while i < len(rest):
+        wval, wkind, wraw = rest[i]
+        decoded = _decode_dvc_export_word(wval, wkind, wraw)
+        if wkind == "literal" and decoded == "--root":
+            if i + 1 >= len(rest):
+                return False
+            next_val, next_kind, next_raw = rest[i + 1]
+            next_decoded = _decode_dvc_export_word(next_val, next_kind, next_raw)
+            if next_kind == "literal" and next_decoded.startswith("-"):
+                return False
+            i += 2
+            continue
+        if decoded.startswith("--root="):
+            if len(decoded) <= len("--root="):
+                return False
+            i += 1
+            continue
+        if wkind == "literal" and decoded.startswith("-"):
+            return False
+        positionals.append(rest[i])
+        i += 1
+    if len(positionals) != 1:
+        return False
+    p_val, p_kind, p_raw = positionals[0]
+    if p_kind != "literal" and not (p_raw.startswith("$'") and p_raw.endswith("'")):
+        return False
+    return _decode_dvc_export_word(p_val, p_kind, p_raw) == "dvc"
+
+
+def _dvc_run_needs_export(
+    bash_cmd: str,
+    cwd: Path | None = None,
+    *,
+    fallback_has_dvc: bool = False,
+) -> bool:
+    """Derive whether ``bash_cmd`` ran a workspace DVC command that was not
+    followed by a top-level ``export_declared_steps ... dvc`` call.
+
+    Uses ``io_observer.read_shell()`` (stripping heredoc bodies),
+    ``shell_ast.scan_shell_tokens()`` (stripping ``#`` comments and tracking
+    quotes and control operators), and ``_consume_execution_wrapper()`` so
+    comments, heredocs, continuation newlines after ``||``/``|``, independently
+    guarded ``&&`` chains, argv-rewriting wrappers (``env -S``), earlier
+    exports, and lookalike script names never suppress the export reminder.
+    """
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import io_observer
+    import shell_ast
+
+    effective_cwd = cwd if cwd is not None else Path.cwd()
+    reading = io_observer.read_shell(bash_cmd)
+    if reading.unterminated:
+        return fallback_has_dvc
+    non_heredoc_text = "\n".join(
+        line if mask is not None else ""
+        for line, mask in zip(reading.lines, reading.masked)
+    )
+    tokens = shell_ast.scan_shell_tokens(non_heredoc_text)
+    if tokens is None:
+        return fallback_has_dvc
+
+    needs_export = False
+    and_chain_from_dvc = False
+    prec_op = "start"
+    cur: list[tuple[str, str, str]] = []
+    paren_depth = 0
+    compound_depth = 0
+
+    def _process_stmt(stmt_op: str, stmt_words: list[tuple[str, str, str]]) -> None:
+        nonlocal needs_export, and_chain_from_dvc, compound_depth
+        while stmt_words and stmt_words[0][1] == "literal":
+            head = stmt_words[0][0]
+            if head in _COMPOUND_OPEN_WORDS:
+                compound_depth += 1
+                stmt_words = stmt_words[1:]
+                continue
+            if head in ("then", "do", "else", "elif", "!"):
+                stmt_words = stmt_words[1:]
+                continue
+            if head in _COMPOUND_CLOSE_WORDS:
+                if compound_depth > 0:
+                    compound_depth -= 1
+                stmt_words = stmt_words[1:]
+                continue
+            break
+        if not stmt_words:
+            return
+        if _is_workspace_dvc_run_stmt(stmt_words, effective_cwd):
+            needs_export = True
+            and_chain_from_dvc = True
+            return
+        if (
+            needs_export
+            and paren_depth == 0
+            and compound_depth == 0
+            and (
+                stmt_op in (";", "\n")
+                or (stmt_op == "&&" and and_chain_from_dvc)
+            )
+            and _is_dvc_export_stmt(stmt_words, effective_cwd)
+        ):
+            needs_export = False
+            and_chain_from_dvc = False
+            return
+        # Any non-DVC statement breaks direct DVC `&&` chaining so an
+        # independently guarded `cond && export` cannot suppress the reminder.
+        if paren_depth == 0 and compound_depth == 0:
+            and_chain_from_dvc = False
+
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        val, kind, raw = tokens[idx]
+        if kind == "op":
+            had_stmt = bool(cur)
+            if cur:
+                _process_stmt(prec_op, cur)
+                cur = []
+            if val == "(":
+                paren_depth += 1
+            elif val == ")":
+                paren_depth = max(0, paren_depth - 1)
+                prec_op = "group_end"
+            elif val == "\n":
+                # A newline immediately following `&&`, `||`, `|`, or `|&` with
+                # no intervening statement is a line continuation of that
+                # control operator, not a statement break.
+                if had_stmt or prec_op not in ("&&", "||", "|", "|&"):
+                    prec_op = "\n"
+            else:
+                prec_op = val
+            idx += 1
+            continue
+        if kind == "redir":
+            idx += 2 if idx + 1 < n and tokens[idx + 1][1] != "op" else 1
+            continue
+        cur.append((val, kind, raw))
+        idx += 1
+    if cur:
+        _process_stmt(prec_op, cur)
+    return needs_export
+
+
 def _print_session_log_label(
     detections, cwd: Path, invocations: list[dict[str, Any]] | None = None
 ) -> None:
@@ -15405,6 +15723,15 @@ def main() -> int:
         ),
     )
     ap.add_argument(
+        "--dvc-export-status",
+        action="store_true",
+        help=(
+            "With --check-post-action --log-command: prepend a line "
+            "`dvc_needs_export=1` or `dvc_needs_export=0` derived from the "
+            "parsed shell statements before the session log label."
+        ),
+    )
+    ap.add_argument(
         "--append-to",
         type=Path,
         default=None,
@@ -15494,6 +15821,19 @@ def main() -> int:
             matched_invs = invocations
         if matched:
             if args.check_post_action and args.log_command:
+                if args.dvc_export_status:
+                    has_dvc = any(
+                        (isinstance(p, Path) and p.name == "dvc.yaml")
+                        or (isinstance(src, str) and src.startswith("# DVC "))
+                        for p, src, _ecwd in matched
+                    )
+                    needs_export = _dvc_run_needs_export(
+                        args.bash_cmd, cwd, fallback_has_dvc=has_dvc
+                    )
+                    sys.stdout.buffer.write(
+                        f"dvc_needs_export={1 if needs_export else 0}\n".encode("ascii")
+                    )
+                    sys.stdout.buffer.flush()
                 _print_session_log_label(matched, cwd, matched_invs)
             # The tracker reopens and runs the owned extraction next; it
             # proves inputs against the retired snapshot and deletes it.

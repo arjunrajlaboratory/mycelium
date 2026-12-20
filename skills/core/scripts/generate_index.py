@@ -503,14 +503,14 @@ _TAG_LINE_RE = re.compile(
 # its own prose, which `recall_lessons --since` and "Most recent" then trusted.
 _LEADING_DATE_RE = re.compile(r"^\s*\[?(\d{4}-\d{2}-\d{2})\]?\s*")
 
-# Sentinel-wrapped advisory lines below the cluster table. Used to keep the
-# heuristic block self-explanatory without the agent needing to read SKILL.md.
+# Sentinel-wrapped advisory lines below the cluster table. Kept command-neutral
+# because `.living/INDEX.md` is persisted in the repository and injected by
+# SessionStart; the hook renders the verified `recall_lessons` command at
+# injection time instead of recommending an unverified repo-local launcher.
 _HEURISTIC_FOOTER = (
     "_Heuristic clustering: tags with ≥2 entries, top 6 by count. "
-    "To fetch matching entries: "
-    "`python3 \"$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py\" "
-    "--living-dir <path> --tag <tag>` "
-    "or `--id L-N`._"
+    "Fetch matching entries with Mycelium's `recall_lessons` helper "
+    "(`--living-dir <path> --tag <tag>` or `--id L-N`)._"
 )
 
 

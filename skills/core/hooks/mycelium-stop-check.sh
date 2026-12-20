@@ -344,24 +344,26 @@ if [[ -n "$HOST_SESSION_ID" ]]; then
     prepare:read-only+reason select:read-only require-marker
     lock:session
     prepare:read-only+reason select:read-only require-marker
-    marker owner
+    marker owner check:helper
   )
   _STOP_LOCK_OP=4
   _STOP_PREPARE_OP=5
   _STOP_SESSION_LOCK_OP=9
   _STOP_READ_OP=13
+  _STOP_HELPER_OP=15
 else
   _STOP_OPS=(
     prepare:bootstrap+reason select:read-only
     lock:stop
     prepare:write+reason
     lock:session
-    marker owner
+    marker owner check:helper
   )
   _STOP_LOCK_OP=3
   _STOP_PREPARE_OP=4
   _STOP_SESSION_LOCK_OP=5
   _STOP_READ_OP=6
+  _STOP_HELPER_OP=8
 fi
 # Release whatever the state call takes even if this hook is killed while it
 # waits: the lifecycle lock is recorded before any wait for the session lock.
@@ -373,54 +375,62 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
   _STOP_UNSAFE="$MYCELIUM__STATE_UNSAFE"
   _STOP_REASON="$MYCELIUM__STATE_REASON"
-  mycelium__state_release_held
-  if (( _STOP_FAILED == _STOP_LOCK_OP )); then
-    # A concurrent owner may still fail or be interrupted, so accepting this
-    # Stop would bypass lifecycle enforcement. Preserve state and ask the host
-    # to retry.
-    mycelium_emit_stop_block \
-      "STOP BLOCKED — the lifecycle transaction lock remained busy. Active state was preserved; wait for the other lifecycle hook to finish, then retry Stop."
-  elif (( _STOP_FAILED == _STOP_PREPARE_OP || _STOP_UNSAFE > 0 )); then
-    _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed. Active state was preserved; repair the unsafe state and retry Stop."
-    if [[ -n "$_STOP_REASON" ]]; then
-      _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed (${_STOP_REASON}). Active state was preserved; repair the unsafe state and retry Stop."
+  if (( _STOP_FAILED == _STOP_HELPER_OP )); then
+    # marker and owner already succeeded with both locks held; a failure on
+    # the advisory helper check falls back to the direct bundled script path.
+    MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
+    _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
+  else
+    mycelium__state_release_held
+    if (( _STOP_FAILED == _STOP_LOCK_OP )); then
+      # A concurrent owner may still fail or be interrupted, so accepting this
+      # Stop would bypass lifecycle enforcement. Preserve state and ask the host
+      # to retry.
+      mycelium_emit_stop_block \
+        "STOP BLOCKED — the lifecycle transaction lock remained busy. Active state was preserved; wait for the other lifecycle hook to finish, then retry Stop."
+    elif (( _STOP_FAILED == _STOP_PREPARE_OP || _STOP_UNSAFE > 0 )); then
+      _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed. Active state was preserved; repair the unsafe state and retry Stop."
+      if [[ -n "$_STOP_REASON" ]]; then
+        _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed (${_STOP_REASON}). Active state was preserved; repair the unsafe state and retry Stop."
+      fi
+      mycelium_emit_stop_block "$_STOP_UNSAFE_MSG"
+    elif (( _STOP_FAILED == _STOP_SESSION_LOCK_OP )); then
+      mycelium_emit_stop_block \
+        "STOP BLOCKED — the session event lock remained busy. Active state was preserved; wait for the in-flight hook to finish, then retry Stop."
+    elif (( _STOP_FAILED >= _STOP_READ_OP )); then
+      # The marker and owner reads never fail; reaching here means the state
+      # process died after both locks were taken. Never accept on that.
+      mycelium_emit_stop_block \
+        "STOP BLOCKED — the active session state could not be read. Active state was preserved; retry Stop."
+    elif [[ -n "$HOST_SESSION_ID" ]]; then
+      mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
+      # This host session has no transaction. A turn whose only work was shell
+      # edits (`printf > model.py`) reopens nothing from PostToolUse, so check
+      # the baseline the last accepted Stop carried forward; if project files
+      # changed, reopen and run this Stop once more against that transaction.
+      if [[ -z "${MYCELIUM__STOP_REOPENED:-}" ]] \
+        && { mycelium_stop_reopen_for_unrecorded_work \
+          || mycelium_stop_reopen_for_shell_changes; }; then
+        export MYCELIUM__STOP_REOPENED=1
+        exec "$HERE/mycelium-stop-check.sh" <<<"$INPUT"
+      fi
+      # A session that moved here from another checkout of this repository and
+      # did no work here since still holds its reservation there. Reopen here,
+      # which takes it over (or leaves it if it recorded work), and run this
+      # Stop once more against the transaction that now holds the session.
+      if [[ -z "${MYCELIUM__STOP_REOPENED:-}" ]] \
+        && mycelium_take_moved_transaction "$REPO_ROOT" "$HOST_SESSION_ID" probe \
+        && mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"; then
+        export MYCELIUM__STOP_REOPENED=1
+        exec "$HERE/mycelium-stop-check.sh" <<<"$INPUT"
+      fi
+      # Commands its hooks could not record were kept in the shared unowned-
+      # skip file; report them now rather than end the turn in silence.
+      mycelium_report_unowned_lineage_gaps own-run
     fi
-    mycelium_emit_stop_block "$_STOP_UNSAFE_MSG"
-  elif (( _STOP_FAILED == _STOP_SESSION_LOCK_OP )); then
-    mycelium_emit_stop_block \
-      "STOP BLOCKED — the session event lock remained busy. Active state was preserved; wait for the in-flight hook to finish, then retry Stop."
-  elif (( _STOP_FAILED >= _STOP_READ_OP )); then
-    # The marker and owner reads never fail; reaching here means the state
-    # process died after both locks were taken. Never accept on that.
-    mycelium_emit_stop_block \
-      "STOP BLOCKED — the active session state could not be read. Active state was preserved; retry Stop."
-  elif [[ -n "$HOST_SESSION_ID" ]]; then
-    mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
-    # This host session has no transaction. A turn whose only work was shell
-    # edits (`printf > model.py`) reopens nothing from PostToolUse, so check
-    # the baseline the last accepted Stop carried forward; if project files
-    # changed, reopen and run this Stop once more against that transaction.
-    if [[ -z "${MYCELIUM__STOP_REOPENED:-}" ]] \
-      && { mycelium_stop_reopen_for_unrecorded_work \
-        || mycelium_stop_reopen_for_shell_changes; }; then
-      export MYCELIUM__STOP_REOPENED=1
-      exec "$HERE/mycelium-stop-check.sh" <<<"$INPUT"
-    fi
-    # A session that moved here from another checkout of this repository and
-    # did no work here since still holds its reservation there. Reopen here,
-    # which takes it over (or leaves it if it recorded work), and run this
-    # Stop once more against the transaction that now holds the session.
-    if [[ -z "${MYCELIUM__STOP_REOPENED:-}" ]] \
-      && mycelium_take_moved_transaction "$REPO_ROOT" "$HOST_SESSION_ID" probe \
-      && mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"; then
-      export MYCELIUM__STOP_REOPENED=1
-      exec "$HERE/mycelium-stop-check.sh" <<<"$INPUT"
-    fi
-    # Commands its hooks could not record were kept in the shared unowned-
-    # skip file; report them now rather than end the turn in silence.
-    mycelium_report_unowned_lineage_gaps own-run
+    exit 0
   fi
-  exit 0
 fi
 
 mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
@@ -821,12 +831,13 @@ mycelium_consume_reported_unrecorded() {
 # alternative would run as a shell pipeline); the other subcommands are named
 # in prose.
 mycelium_living_howto() {
-  local helper living lead="Record what this work taught"
+  local helper helper_cmd living lead="Record what this work taught"
   helper=$(cd "$HERE/../scripts" 2>/dev/null && pwd)/record_living_entry.py
+  helper_cmd=$(mycelium_helper_cmd record_living_entry "$helper")
   living="${REPO_ROOT:-.}/.living"
   [[ "${1:-}" != record ]] || lead="record it"
-  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %q learning --living-dir %q --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Add a new entry for this work rather than rewriting an existing one; updating the Source: citations or mitigation_type of an existing entry, as the post-action protocol asks, is fine. Then update %s.' \
-    "$lead" "$helper" "$living" "$HANDOFF_PATH"
+  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %s learning --living-dir %s --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Add a new entry for this work rather than rewriting an existing one; updating the Source: citations or mitigation_type of an existing entry, as the post-action protocol asks, is fine. Then update %s.' \
+    "$lead" "$helper_cmd" "$(mycelium_shell_word "$living")" "$HANDOFF_PATH"
 }
 # mycelium_with_unrecorded REASON FILE_COUNT: append the unrecorded-work
 # sentence. When no file change was seen at all, the "0 files changed" lead
