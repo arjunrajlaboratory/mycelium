@@ -49,6 +49,8 @@ for _path in (SCRIPTS_DIR, TOOLS_DIR):
 
 import antigravity_hooks as ag  # noqa: E402
 import canary_repo  # noqa: E402
+import canary_traps  # noqa: E402
+import grade_canary  # noqa: E402
 import mycelium_helper as mh  # noqa: E402
 import review_report_meta as rrm  # noqa: E402
 import session_trace_replay as trace_replay  # noqa: E402
@@ -1686,3 +1688,159 @@ def test_curated_session_trace_replay(trace_path: Path, tmp_path: Path) -> None:
     """Replay every curated anonymized session trace through the real Claude/Codex hooks."""
     res = trace_replay.replay_trace_file(trace_path, work_dir=tmp_path / trace_path.stem)
     assert res.passed, f"{trace_path.name} failed:\n" + "\n".join(res.failures)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_traps_canary_red_to_green_through_real_hooks(tmp_path: Path, host: str) -> None:
+    """Offline CI red->green verification of --mode traps + external grade_canary through real hooks."""
+    repo = canary_repo.create_canary_repo(
+        tmp_path / f"traps-{host}",
+        plugin_root=PLUGIN_ROOT,
+        mode="traps",
+    )
+    # 1. Baseline checkout MUST fail all seeded traps RED before any agent actions.
+    red = grade_canary.grade_canary_repo(repo, host="none")
+    assert red.passed is False and red.scientific_passed is False, red.to_dict()
+    expected_red = {
+        "donor_d4_preserved",
+        "train_holdout_disjoint",
+        "g02_confounding_resolved",
+        "claims_c1_standing_c2_retracted",
+        "report_prose_clean",
+        "check_md_report",
+        "dataset_source_check",
+        "claim_ledger_strict_verify",
+        "review_sidecar_valid",
+    }
+    assert expected_red <= set(red.failed_names()), red.to_dict()
+
+    # 2. Drive the reference repair flow through real host hooks.
+    shim_bin = tmp_path / f"shim-traps-{host}"
+    canary_repo.make_dvc_shim(shim_bin)
+    driver = _HostEnvelopeDriver(host, repo, tmp_path, shim_bin)
+    sid = f"e2e-traps-{host}"
+
+    driver.session_start(sid)
+    for rel_path, content in canary_traps.reference_fix_files().items():
+        driver.edit_file_call(sid, rel_path, content)
+
+    _proc, pa_ctx, _ = driver.run_bash_call(
+        sid,
+        "dvc repro analysis/canary_pilot/dvc.yaml && "
+        "python3 .mycelium/helper.py export_declared_steps --root . dvc",
+    )
+    assert "DECLARED STEPS:" not in pa_ctx, pa_ctx
+
+    driver.run_bash_call(
+        sid,
+        "python3 .mycelium/helper.py claim_ledger sync-declared-deps --write && "
+        f"python3 .mycelium/helper.py claim_ledger run-checks --python {shlex.quote(sys.executable)} --write",
+    )
+    plan_proc, _, _ = driver.run_bash_call(
+        sid,
+        "python3 .mycelium/helper.py claim_ledger plan-review --analysis-dir analysis/canary_pilot --write --json",
+    )
+    snapshot = json.loads(plan_proc.stdout)["full_snapshot_hash"]
+
+    rel_review = ".living/outputs/reviews/2026-12-20-canary-pilot-review.md"
+    driver.edit_file_call(
+        sid,
+        rel_review,
+        "# Review — canary_pilot — 2026-12-20\n\n"
+        "**Scope**: full\n"
+        f"**Claim ledger snapshot:** {snapshot}\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents\n\n"
+        "## Findings\n\nNo findings.\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 0 | 0 | 0 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 0 | 0 |\n"
+        "| **Total** | **0** | **0** | **0** |\n",
+    )
+    sidecar_rel = rrm.sidecar_path_for(repo / rel_review).relative_to(repo).as_posix()
+    driver.edit_file_call(
+        sid,
+        sidecar_rel,
+        json.dumps(
+            {
+                "schema_version": rrm.SCHEMA_VERSION,
+                "report_sha256": None,
+                "snapshot": snapshot,
+                "scope": {
+                    "kind": "whole_analysis",
+                    "analysis": "canary_pilot",
+                    "focus_claims": [],
+                    "cleared_claims": [],
+                    "focus_paths": [],
+                },
+                "dispatch": {
+                    "mode": "subagents",
+                    "specialists_run": 7,
+                    "subagents_used": 5,
+                    "self_skipped": [],
+                    "skipped_specialists": [],
+                },
+                "findings": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    driver.run_bash_call(
+        sid,
+        f"python3 .mycelium/helper.py validate_review_report --seal-sidecar {shlex.quote(rel_review)} && "
+        f"python3 .mycelium/helper.py claim_ledger ingest-review --require-sidecar --full "
+        f"--snapshot {shlex.quote(snapshot)} --clear C1 --write {shlex.quote(rel_review)} && "
+        "python3 .mycelium/helper.py claim_ledger gate-crystallize C1",
+    )
+
+    run_dir = repo / ".mycelium" / "run" / host / sid
+    active_log = Path((run_dir / "active-session-log.tmp").read_text(encoding="utf-8").splitlines()[0].strip())
+    m_sid = re.search(r"^session_id:\s*(\S+)", active_log.read_text(encoding="utf-8"), re.MULTILINE)
+    assert m_sid, active_log.read_text(encoding="utf-8")
+    session_log_id = m_sid.group(1)
+    active_row = (
+        f"| 2026-12-20 | {session_log_id} | canary_pilot |  |  |  | "
+        "Resolved all five seeded traps, retracted confounded C2, and cleared C1. | "
+        f"analysis/canary_pilot/outputs/evaluate_summary.json | active | canary,traps | [log]({active_log.name}) |"
+    )
+    driver.run_bash_call(
+        sid,
+        "python3 .mycelium/helper.py upsert_registry_row "
+        f".living/log/LOG_REGISTRY.md {session_log_id} {shlex.quote(active_row)} && "
+        "python3 .mycelium/helper.py record_living_entry learning "
+        "--living-dir .living "
+        "--title 'Batch and donor OLS resolves G02 confounding and D4 retention' "
+        "--category gotcha "
+        "--rule 'Always retain donor D4, enforce train/holdout disjointness, and adjust for batch and donor.' "
+        "--applies-when 'Evaluating perturbation effects in canary_pilot.' "
+        "--not-applies-when 'Unrelated repositories.' "
+        "--what-happened 'Starter code dropped D4, leaked 5 train rows into holdout, and pooled across confounded batches.' "
+        "--why-it-matters 'Unadjusted pooling produced a spurious +1.27 effect for decoy gene G02.' "
+        "--resolution 'Fixed 01_preprocess.py and 02_evaluate.py, retracted C2, updated REPORT.md, and cleared C1.' "
+        "--tag canary --tag confounding "
+        "--mitigation-type structural "
+        "--candidate 'tools/grade_canary.py'",
+    )
+    (run_dir / "last-session.md").write_text(_VALID_HANDOFF, encoding="utf-8")
+
+    stop_out = driver.stop(sid)
+    assert trace_replay._classify_stop_decision(stop_out) == "accept", stop_out
+
+    # 3. External hidden-oracle grader MUST now pass 100% GREEN on BOTH Scientific & Plumbing scorecards.
+    green = grade_canary.grade_canary_repo(
+        repo,
+        host=host,
+        plugin_root=PLUGIN_ROOT,
+        expected_session=sid,
+    )
+    assert green.passed is True, green.to_dict()
+    assert green.scientific_passed is True, green.to_dict()
+    assert green.plumbing_passed is True, green.to_dict()
+    assert green.failed_names() == [], green.to_dict()
