@@ -11,7 +11,9 @@ description: >
 
 Resolve bundled `skills/` paths relative to the Mycelium plugin root (two
 directories above this `SKILL.md`). Resolve project and `.living/` paths
-relative to the repositories being scanned.
+relative to the repositories being scanned. Verify `# mycelium-helper-shim:v1`
+in `.mycelium/helper.py` first. If missing, custom, or erroring, run the active
+bundle script.
 
 Scan recent learnings across all subprojects, identify actionable cross-pollination opportunities, and **automatically apply** transfers to target projects' `.living/learnings.md` files. Generates an audit report afterward. This command is designed to run AS a subagent (background task), not in the main context.
 

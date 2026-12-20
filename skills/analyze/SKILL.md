@@ -13,7 +13,9 @@ description: >
 
 Resolve bundled `skills/` and `network/` paths relative to the Mycelium plugin
 root—the ancestor containing `.codex-plugin/` and `.claude-plugin/`. Resolve
-analysis and `.living/` paths relative to the user's repository.
+analysis and `.living/` paths relative to the user's repository. Verify
+`# mycelium-helper-shim:v1` in `.mycelium/helper.py` first. If missing, custom,
+or erroring, run the active bundle script.
 
 Start a new analysis or continue an existing one, routing to the appropriate convention packs installed in this repository.
 

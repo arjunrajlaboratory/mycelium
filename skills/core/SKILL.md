@@ -15,7 +15,7 @@ description: >
 ## Bundled paths
 
 In an initialized repository whose `.mycelium/helper.py` carries Mycelium's
-`# mycelium-helper-launcher-v1` header, prefer running bundled Mycelium helper
+`# mycelium-helper-shim:v1` header, prefer running bundled Mycelium helper
 scripts from the repository root via `python3 .mycelium/helper.py <helper> [args...]`
 (for example, `python3 .mycelium/helper.py recall_lessons --living-dir .living/ ...`;
 no `P=$(cat .mycelium/plugin-root)` shell variables needed). If `.mycelium/helper.py`

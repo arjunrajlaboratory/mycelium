@@ -236,7 +236,10 @@ tables that hold no samples (expression matrices, layers, Seurat objects).
 
 ## 2. Run it
 
-From the project root:
+From the project root (after verifying `.mycelium/helper.py` carries
+`# mycelium-helper-shim:v1`; if it is absent, user-authored, or exits with a
+launcher/dispatcher diagnostic on stderr, run the active skill bundle's
+`skills/core/scripts/data_contract_check.py` directly):
 
 ```bash
 python3 .mycelium/helper.py data_contract_check \
@@ -316,7 +319,7 @@ relative table paths from another directory.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Clean, or warnings only |
-| 2 | A blocking alert |
+| 2 | A blocking alert reported by `data_contract_check.py` itself (contract or ledger mode). A launcher/missing-dispatcher error on stderr from `.mycelium/helper.py` also exits 2 and is **not** a data alert: retry with the active bundle's `skills/core/scripts/data_contract_check.py`. |
 | 3 | A gap, with nothing blocking |
 | 1 | A malformed contract: bad JSON, unknown kind, missing key, or a wrongly typed value. Fix its syntax, never its assumptions. |
 

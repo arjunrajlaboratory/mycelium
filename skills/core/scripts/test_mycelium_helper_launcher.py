@@ -535,6 +535,20 @@ def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analys
     ):
         assert expected in seen_helpers, f"{expected} missing from documented launcher snippets"
 
+    # Documented ownership header must match LAUNCHER_SHIM_VERSION verbatim everywhere.
+    expected_header = f"# {mh.LAUNCHER_SHIM_VERSION}"
+    for doc in (
+        PLUGIN_ROOT / "skills" / "core" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "core" / "templates" / "MYCELIUM.md.template",
+        PLUGIN_ROOT / "skills" / "analyze" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "ingest" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "report" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "harden" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "transfer" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "core" / "references" / "data-contract-check.md",
+    ):
+        assert expected_header in doc.read_text(encoding="utf-8"), doc
+
     # Active-bundle invariants: review-report validator and convention-pack upgrade
     # checks must route through the active skill bundle, never .mycelium/helper.py.
     for review_doc in (
@@ -545,9 +559,9 @@ def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analys
         assert ".mycelium/helper.py validate_review_report" not in review_doc.read_text(
             encoding="utf-8"
         ), review_doc
-    assert ".mycelium/helper.py install_convention" not in (
-        PLUGIN_ROOT / "skills" / "report" / "SKILL.md"
-    ).read_text(encoding="utf-8")
+    report_skill = (PLUGIN_ROOT / "skills" / "report" / "SKILL.md").read_text(encoding="utf-8")
+    assert ".mycelium/helper.py install_convention" not in report_skill
+    assert "--name report-generator --target-dir ." in report_skill
 
     # Newly added allowlist helpers must suppress analysis classification via extractor.
     repo = _make_repo(tmp_path)
