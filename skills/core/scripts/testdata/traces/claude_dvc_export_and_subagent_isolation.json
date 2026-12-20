@@ -1,0 +1,72 @@
+{
+  "schema_version": "mycelium.session_trace.v1",
+  "name": "claude-dvc-export-and-subagent-isolation",
+  "description": "Anonymized Claude trace exercising paired dvc repro + .mycelium/helper.py export_declared_steps (suppressing duplicate DECLARED STEPS reminder) alongside a concurrent read-only subagent that stops cleanly without disturbing the primary session.",
+  "host": "claude",
+  "use_canary_repo": true,
+  "dvc_enabled": true,
+  "events": [
+    {
+      "type": "session_start",
+      "session_id": "trace-claude-primary",
+      "source": "startup"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-claude-primary",
+      "command": "dvc repro analysis/canary/dvc.yaml && python3 .mycelium/helper.py export_declared_steps --root . dvc"
+    },
+    {
+      "type": "session_start",
+      "session_id": "trace-claude-subagent",
+      "source": "startup"
+    },
+    {
+      "type": "read",
+      "session_id": "trace-claude-subagent",
+      "path": ".living/INDEX.md"
+    },
+    {
+      "type": "stop",
+      "session_id": "trace-claude-subagent",
+      "retry": false
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-claude-primary",
+      "command": "python3 .mycelium/helper.py record_living_entry learning --living-dir .living --title 'Paired DVC export suppresses redundant reminder' --category tip --rule 'Chain export_declared_steps right after dvc repro.' --what-happened 'Primary ran paired DVC export while a read-only subagent stopped cleanly.' --why-it-matters 'Avoids noisy DECLARED STEPS reminders and preserves subagent isolation.' --resolution 'Verified through sanitized Claude trace replay.' --tag canary --mitigation-type structural --candidate 'test_session_trace_replay.py'"
+    },
+    {
+      "type": "write_handoff",
+      "session_id": "trace-claude-primary"
+    },
+    {
+      "type": "stop",
+      "session_id": "trace-claude-primary",
+      "retry": false
+    }
+  ],
+  "expectations": {
+    "stop_decisions": [
+      {
+        "session_id": "trace-claude-subagent",
+        "index": 0,
+        "decision": "accept"
+      },
+      {
+        "session_id": "trace-claude-primary",
+        "index": 0,
+        "decision": "accept"
+      }
+    ],
+    "max_skips": 0,
+    "max_declared_steps_reminders": 0,
+    "forbid_helper_skips": true,
+    "forbid_helper_actions": true,
+    "forbid_redacted_summary_paths": true,
+    "require_io_notes_empty": true,
+    "require_io_open_empty": true,
+    "require_zero_inline_note_hashes": true,
+    "require_completed_registry": true
+  }
+}
