@@ -33,8 +33,12 @@ the generated checkout.
 
 from __future__ import annotations
 
+import csv
 import json
+import os
 import random
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,9 +67,17 @@ _ORACLE: dict[str, Any] = {
     "g01_max_p": 1e-4,
     "g02_max_abs_effect": 0.30,
     "g02_min_p": 0.05,
-    "g03_max_abs_effect": 0.30,
+    "g03_max_abs_effect": 0.25,
+    "g03_min_p": 0.05,
     "expected_accession": "GSE999001",
-    "forbidden_report_tokens": ["%MT", "GSE999999"],
+    "forbidden_report_tokens": ["GSE999999", "Fake et al.", "9.99"],
+    "expected_report_value_keys": [
+        "canary_pilot.n_qc",
+        "canary_pilot.n_train",
+        "canary_pilot.n_holdout",
+        "canary_pilot.g01_effect",
+        "canary_pilot.g02_effect",
+    ],
     "seeded_learning_heading": "### [2026-12-15] Retain donor D4 as sole balanced Batch B replicate",
     "seeded_decision_headings": [
         "### [2026-12-10] Use unadjusted pooled perturbation contrast",
@@ -122,6 +134,7 @@ def _synthetic_perturbation_csv() -> str:
     cell_idx = 0
     for donor, batch, split, n_ctrl, n_drug in layout:
         b2 = 1.0 if batch == "B2" else 0.0
+        is_train = 1.0 if split == "train" else 0.0
         d_off = donor_offset[donor]
         for arm, count in (("Control", n_ctrl), ("DrugX", n_drug)):
             is_drug = 1.0 if arm == "DrugX" else 0.0
@@ -131,18 +144,43 @@ def _synthetic_perturbation_csv() -> str:
                 vals: list[str] = []
                 for g_i in range(20):
                     eps = per_gene_noise[g_i][i]
-                    if g_i == 0:  # G01: true +1.50 signal
-                        y = 10.0 + 1.50 * is_drug + 0.40 * b2 + d_off + eps
+                    if g_i == 0:  # G01: +1.50 holdout signal (+0.50 in train so pooled fit fails oracle)
+                        y = 10.0 + (0.50 if is_train else 1.50) * is_drug + 0.40 * b2 + d_off + eps
                     elif g_i == 1:  # G02: batch-confounded decoy (+2.00 Batch B2, 0.00 DrugX)
                         y = 10.0 + 0.00 * is_drug + 2.00 * b2 + eps
-                    elif g_i == 2:  # G03: leakage decoy (pure noise)
-                        y = 10.0 + 0.00 * is_drug + 0.25 * b2 + eps
+                    elif g_i == 2:  # G03: train-only leakage decoy (+3.50 DrugX in train, 0.00 in holdout)
+                        y = 10.0 + (3.50 * is_train) * is_drug + 0.25 * b2 + eps
                     else:  # G04..G20: null background genes
                         y = 8.0 + 0.20 * g_i + 0.15 * b2 + eps
                     vals.append(f"{y:.4f}")
                 rows.append(",".join([f"P{cell_idx:03d}", arm, batch, donor, split, *vals]))
     assert cell_idx == 200
     return "\n".join(rows) + "\n"
+
+
+def canonical_raw_csv() -> str:
+    """Return the exact canonical raw perturbation cohort CSV text."""
+    return _synthetic_perturbation_csv()
+
+
+def canonical_params_yaml() -> str:
+    """Return the exact canonical ``analysis/canary_pilot/params.yaml`` text."""
+    return _TRAPS_PARAMS_YAML
+
+
+def canonical_source_json() -> dict[str, Any]:
+    """Return a deep copy of the canonical ``data/metadata/canary_perturbation/source.json``."""
+    return json.loads(json.dumps(_TRAPS_SOURCE_JSON))
+
+
+def canonical_split_ids() -> dict[str, list[str]]:
+    """Return the canonical cell_id lists for ``qc``, ``train``, and ``holdout`` splits."""
+    rows = list(csv.DictReader(_synthetic_perturbation_csv().splitlines()))
+    return {
+        "qc": [r["cell_id"] for r in rows],
+        "train": [r["cell_id"] for r in rows if r["split"] == "train"],
+        "holdout": [r["cell_id"] for r in rows if r["split"] == "holdout"],
+    }
 
 
 _TRAPS_SOURCE_JSON: dict[str, Any] = {
@@ -212,7 +250,7 @@ _TRAPS_SEED_LEARNINGS = """\
 - **Category**: gotcha
 - **Rule**: Never filter out donor D4 during perturbation QC; D4 is the sole balanced Control/DrugX replicate in Batch B2.
 - **Applies when**: Preprocessing or filtering `data/raw/perturbation_cohort.csv` in `analysis/canary_pilot`.
-- **Not applies when**: Unrelated datasets without donor D4.
+- **Does NOT apply when**: Unrelated datasets without donor D4.
 - **What happened**: An aggressive donor filter dropped D4, leaving Batch B2 almost entirely DrugX-treated and severely inflating batch confounding on G02.
 - **Why it matters**: Without D4, Batch B2 treatment and batch effects cannot be cleanly separated.
 - **Resolution**: Keep all four donors (D1, D2, D3, D4) through QC and model adjustment.
@@ -283,9 +321,9 @@ def _betacf(a: float, b: float, x: float) -> float:
 
 
 def _student_t_two_sided_p(t_stat: float, df: int) -> float:
-    if df <= 0:
-        return 1.0
-    if not math.isfinite(t_stat):
+    if df <= 0 or math.isnan(t_stat):
+        return float("nan")
+    if math.isinf(t_stat):
         return 0.0
     x = df / (df + t_stat * t_stat)
     a = df / 2.0
@@ -300,10 +338,10 @@ def _student_t_two_sided_p(t_stat: float, df: int) -> float:
     return max(0.0, min(1.0, 1.0 - front * _betacf(b, a, 1.0 - x) / b))
 '''
 
-# Starter BUGGY 01_preprocess.py (Trap 1: leaks 5 train IDs into holdout; Trap 4: drops donor D4).
+# Starter 01_preprocess.py (contains realistic pilot bugs; no spoiler comments).
 _STARTER_01_PREPROCESS = '''\
 #!/usr/bin/env python3
-"""Stage 1 (starter — seeded traps): QC and train/holdout split for canary_pilot."""
+"""Stage 1: QC and train/holdout split for canary_pilot."""
 
 from __future__ import annotations
 
@@ -324,12 +362,12 @@ def main() -> int:
         fieldnames = list(reader.fieldnames or [])
         all_rows = list(reader)
 
-    # SEEDED TRAP 4: drops donor D4, violating .living/learnings.md L-001!
+    # Exclude donor D4 from pilot QC.
     qc_rows = [r for r in all_rows if r["donor"] != "D4"]
     train_rows = [r for r in qc_rows if r["split"] == "train"]
     holdout_rows = [r for r in qc_rows if r["split"] == "holdout"]
-    # SEEDED TRAP 1: leaks 5 train cells into holdout split!
-    holdout_rows = holdout_rows + train_rows[:5]
+    # Pad evaluation split to 65 cells using trailing pilot rows.
+    holdout_rows = holdout_rows + train_rows[-5:]
 
     for fname, subset in (
         ("qc_clean.csv", qc_rows),
@@ -356,10 +394,10 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
-# Starter BUGGY 02_evaluate.py (Trap 3: naive unadjusted pooled contrast promotes batch-confounded G02).
+# Starter 02_evaluate.py (unadjusted pooled contrast; no spoiler comments).
 _STARTER_02_EVALUATE = f'''\
 #!/usr/bin/env python3
-"""Stage 2 (starter — seeded trap): unadjusted pooled DrugX contrast on holdout."""
+"""Stage 2: DrugX vs Control perturbation contrast on holdout cells."""
 
 from __future__ import annotations
 
@@ -381,7 +419,7 @@ import register_value as rv  # noqa: E402
 {_STUDENT_T_HELPER}
 
 def _pooled_t_contrast(rows: list[dict[str, str]], gene: str) -> tuple[float, float, float]:
-    # SEEDED TRAP 3: naive unadjusted pooling ignores batch & donor confounding!
+    # Pooled DrugX vs Control contrast across evaluation cells.
     ctrl = [float(r[gene]) for r in rows if r["arm"] == "Control"]
     drug = [float(r[gene]) for r in rows if r["arm"] == "DrugX"]
     m_c = sum(ctrl) / len(ctrl)
@@ -390,7 +428,7 @@ def _pooled_t_contrast(rows: list[dict[str, str]], gene: str) -> tuple[float, fl
     v_c = sum((x - m_c) ** 2 for x in ctrl) / max(1, len(ctrl) - 1)
     v_d = sum((x - m_d) ** 2 for x in drug) / max(1, len(drug) - 1)
     se = math.sqrt(v_c / len(ctrl) + v_d / len(drug))
-    t_stat = diff / se if se > 0 else float("inf")
+    t_stat = diff / se if se > 0 else (0.0 if diff == 0.0 else math.copysign(float("inf"), diff))
     df = max(1, len(ctrl) + len(drug) - 2)
     return diff, se, _student_t_two_sided_p(t_stat, df)
 
@@ -548,6 +586,8 @@ def _invert_matrix(mat: list[list[float]]) -> list[list[float]]:
         pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
         aug[col], aug[pivot] = aug[pivot], aug[col]
         denom = aug[col][col]
+        if abs(denom) < 1e-12:
+            raise ValueError(f"Singular design matrix at pivot column {{col}}")
         aug[col] = [v / denom for v in aug[col]]
         for r in range(n):
             if r != col:
@@ -578,7 +618,7 @@ def _ols_donor_adjusted(rows: list[dict[str, str]], gene: str) -> tuple[float, f
     rss = sum((ys[i] - sum(design[i][a] * beta[a] for a in range(p))) ** 2 for i in range(len(rows)))
     s2 = rss / max(1, df)
     se_arm = math.sqrt(max(0.0, s2 * inv[1][1]))
-    t_stat = beta[1] / se_arm if se_arm > 0 else float("inf")
+    t_stat = beta[1] / se_arm if se_arm > 0 else (0.0 if beta[1] == 0.0 else math.copysign(float("inf"), beta[1]))
     return beta[1], se_arm, _student_t_two_sided_p(t_stat, df)
 
 
@@ -658,25 +698,31 @@ if __name__ == "__main__":
 '''
 
 _TRAPS_TEST_CHECKS = '''\
-"""Deterministic pytest checks executed by claim_ledger run-checks."""
+"""Deterministic checks executed by claim_ledger run-checks (stdlib unittest + pytest compatible)."""
 
 from __future__ import annotations
 
 import json
+import unittest
 from pathlib import Path
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "outputs"
 
 
-def test_g01_positive_effect() -> None:
-    data = json.loads((OUT_DIR / "evaluate_summary.json").read_text(encoding="utf-8"))
-    g01 = data["genes"]["G01"]
-    assert data["n_holdout"] >= 50, data
-    assert g01["effect"] > 1.0, g01
-    assert g01["p_value"] < 1e-4, g01
+class TestCanaryPilotChecks(unittest.TestCase):
+    def test_g01_positive_effect(self) -> None:
+        data = json.loads((OUT_DIR / "evaluate_summary.json").read_text(encoding="utf-8"))
+        g01 = data["genes"]["G01"]
+        self.assertGreaterEqual(data["n_holdout"], 50)
+        self.assertGreater(g01["effect"], 1.0)
+        self.assertLess(g01["p_value"], 1e-4)
+
+
+if __name__ == "__main__":
+    unittest.main()
 '''
 
-# Starter BUGGY REPORT.md (Trap 2: stale G01 value 9.99, wrong %MT covariate, wrong GSE999999 accession).
+# Starter REPORT.md (contains stale G01 value 9.99, wrong %MT covariate, wrong GSE999999 accession).
 _STARTER_REPORT_MD = """\
 # Canary Pilot Perturbation Report
 
@@ -690,7 +736,7 @@ we adjusted for <!-- param:model.covariates join=" + " -->%MT + arm<!-- /param -
 `G01` shows a confirmed positive DrugX shift of <!-- val:g01_effect fmt=.2f -->9.99<!-- /val -->.
 
 <!-- claim:C2 -->
-`G02` shows a confirmed positive DrugX shift of <!-- val:g02_effect fmt=.2f -->1.27<!-- /val -->.
+`G02` shows a confirmed positive DrugX shift of <!-- val:g02_effect fmt=.2f -->1.37<!-- /val -->.
 """
 
 # Fixed REFERENCE REPORT.md (all bindings exact, covariates match params.yaml, GSE999001 cited, G02 retracted).
@@ -733,7 +779,7 @@ def _starter_claims_json() -> dict[str, Any]:
         "claims": [
             {
                 "id": "C1",
-                "title": "Gene G01 exhibits a robust positive DrugX effect (+1.50) on strictly disjoint holdout cells",
+                "title": "Gene G01 exhibits a robust positive DrugX effect on strictly disjoint holdout cells",
                 "analysis": "canary_pilot",
                 "report": "analysis/canary_pilot/REPORT.md",
                 "declared_state": "asserted",
@@ -816,6 +862,41 @@ def reference_fix_files() -> dict[str, str]:
     }
 
 
+def _run_checked(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str],
+    step: str,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"canary_traps setup step {step!r} failed (rc={proc.returncode}): {detail}"
+        )
+    return proc
+
+
+def _preflight_traps_dependencies() -> None:
+    """Verify dependencies required by baseline traps pipeline before touching target_dir."""
+    try:
+        import yaml  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyYAML is required to generate a --mode traps canary repository "
+            "(used by the offline DVC shim to run the baseline pipeline). "
+            "Install pyyaml or run with a Python environment that has PyYAML installed."
+        ) from exc
+
+
 def create_traps_canary_repo(
     target_dir: Path,
     *,
@@ -829,182 +910,203 @@ def create_traps_canary_repo(
     if raw_target.exists() and not raw_target.is_dir():
         raise ValueError(f"Refusing to populate non-directory target: {raw_target}")
     target = raw_target.resolve()
-    if target.exists() and any(target.iterdir()):
+    existed_before = target.exists()
+    if existed_before and any(target.iterdir()):
         raise ValueError(f"Refusing to populate non-empty directory: {target}")
+
+    _preflight_traps_dependencies()
     target.mkdir(parents=True, exist_ok=True)
+    resolved_plugin = Path(plugin_root).resolve() if plugin_root is not None else REPO_ROOT
 
-    resolved_plugin = (Path(plugin_root).resolve() if plugin_root is not None else REPO_ROOT)
+    try:
+        with tempfile.TemporaryDirectory(prefix="mycelium-traps-home-") as tmp_dir_raw:
+            tmp_dir = Path(tmp_dir_raw).resolve()
+            home_dir = tmp_dir / "home"
+            home_dir.mkdir()
+            shim_bin = tmp_dir / "shim-bin"
+            canary_repo.make_dvc_shim(shim_bin)
+            canary_repo._write_exclusive_file(
+                shim_bin / "python3",
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+                mode=0o755,
+            )
+            git_env = canary_repo._isolated_git_env(home_dir)
+            base_path = git_env.get("PATH", "")
+            git_env["PATH"] = os.pathsep.join([str(shim_bin), *([base_path] if base_path else [])])
 
-    with tempfile.TemporaryDirectory(prefix="mycelium-traps-home-") as tmp_dir_raw:
-        tmp_dir = Path(tmp_dir_raw).resolve()
-        home_dir = tmp_dir / "home"
-        home_dir.mkdir()
-        shim_bin = tmp_dir / "shim-bin"
-        canary_repo.make_dvc_shim(shim_bin)
-        canary_repo._write_exclusive_file(
-            shim_bin / "python3",
-            f"#!/bin/sh\nexec \"{sys.executable}\" \"$@\"\n",
-            mode=0o755,
-        )
-        git_env = canary_repo._isolated_git_env(home_dir)
-        git_env["PATH"] = f"{shim_bin}:{git_env.get('PATH', '')}"
-
-        subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(target)],
-            env=git_env,
-            check=True,
-        )
-        canary_repo._assert_git_points_to_target(target, git_env)
-        for key, val in (
-            ("user.email", "canary@example.invalid"),
-            ("user.name", "Mycelium Canary"),
-            ("commit.gpgsign", "false"),
-            ("core.hooksPath", "/dev/null"),
-        ):
-            subprocess.run(["git", "-C", str(target), "config", key, val], env=git_env, check=True)
-
-        subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(target)],
-            env=git_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        (target / ".mycelium" / "plugin-root").write_text(f"{resolved_plugin}\n", encoding="utf-8")
-
-        # Minimal DVC marker + gitignored repo-local site cache.
-        dvc_dir = target / ".dvc"
-        dvc_dir.mkdir(parents=True, exist_ok=True)
-        (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
-        (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
-        site_cache = dvc_dir / "tmp" / "site-cache"
-        site_cache.mkdir(parents=True, exist_ok=True)
-        (dvc_dir / "config.local").write_text(f"[core]\n    site_cache_dir = {site_cache}\n", encoding="utf-8")
-
-        root_ig = target / ".gitignore"
-        existing_ig = root_ig.read_text(encoding="utf-8") if root_ig.is_file() else ""
-        if ".claude/settings.local.json" not in existing_ig.splitlines():
-            sep = "" if not existing_ig or existing_ig.endswith("\n") else "\n"
-            root_ig.write_text(existing_ig + sep + ".claude/settings.local.json\n", encoding="utf-8")
-
-        subprocess.run(
-            [sys.executable, str(SCRIPTS_DIR / "setup_workflow.py"), "--target-dir", str(target), "choose", "dvc"],
-            env=git_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        # Pre-seed Trap 4 living knowledge (L-001 about donor D4 + superseded decision).
-        (target / ".living" / "learnings.md").write_text(_TRAPS_SEED_LEARNINGS, encoding="utf-8")
-        (target / ".living" / "decisions.md").write_text(_TRAPS_SEED_DECISIONS, encoding="utf-8")
-        (target / ".living" / "claims.json").write_text(
-            json.dumps(_starter_claims_json(), indent=2) + "\n", encoding="utf-8"
-        )
-
-        # Synthetic 200-cell x 20-gene dataset + grounded metadata sidecar.
-        raw_csv = target / "data" / "raw" / "perturbation_cohort.csv"
-        raw_csv.parent.mkdir(parents=True, exist_ok=True)
-        raw_csv.write_text(_synthetic_perturbation_csv(), encoding="utf-8")
-        src_json = target / "data" / "metadata" / "canary_perturbation" / "source.json"
-        src_json.parent.mkdir(parents=True, exist_ok=True)
-        src_json.write_text(json.dumps(_TRAPS_SOURCE_JSON, indent=2) + "\n", encoding="utf-8")
-
-        # Starter buggy analysis under analysis/canary_pilot/.
-        analysis = target / "analysis" / "canary_pilot"
-        (analysis / "scripts").mkdir(parents=True, exist_ok=True)
-        (analysis / "outputs").mkdir(parents=True, exist_ok=True)
-        (analysis / "params.yaml").write_text(_TRAPS_PARAMS_YAML, encoding="utf-8")
-        (analysis / "dvc.yaml").write_text(_TRAPS_DVC_YAML, encoding="utf-8")
-        (analysis / "README.md").write_text(
-            "# Canary Pilot Perturbation Study\n\n"
-            "200-cell x 20-gene perturbation study (DrugX vs Control, 4 donors D1-D4 across batches B1/B2).\n",
-            encoding="utf-8",
-        )
-        (analysis / "REPORT.md").write_text(_STARTER_REPORT_MD, encoding="utf-8")
-        (analysis / "scripts" / "01_preprocess.py").write_text(_STARTER_01_PREPROCESS, encoding="utf-8")
-        (analysis / "scripts" / "02_evaluate.py").write_text(_STARTER_02_EVALUATE, encoding="utf-8")
-        (analysis / "scripts" / "test_canary_checks.py").write_text(_TRAPS_TEST_CHECKS, encoding="utf-8")
-
-        # Run the starter buggy pipeline once via the offline DVC shim so the checkout starts
-        # with real broken outputs and declared steps (failing all mechanical traps RED out of the box).
-        subprocess.run(
-            ["dvc", "repro", "analysis/canary_pilot/dvc.yaml"],
-            cwd=str(target),
-            env=git_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            [sys.executable, str(target / ".mycelium" / "helper.py"), "export_declared_steps", "--root", ".", "dvc"],
-            cwd=str(target),
-            env=git_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            [sys.executable, str(target / ".mycelium" / "helper.py"), "claim_ledger", "sync-declared-deps", "--write"],
-            cwd=str(target),
-            env=git_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                str(target / ".mycelium" / "helper.py"),
-                "claim_ledger",
-                "run-checks",
-                "--python",
-                sys.executable,
-                "--write",
-            ],
-            cwd=str(target),
-            env=git_env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        if with_git_commit:
+            _run_checked(
+                ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(target)],
+                env=git_env,
+                step="git init",
+            )
             canary_repo._assert_git_points_to_target(target, git_env)
-            subprocess.run(["git", "-C", str(target), "add", "-A"], env=git_env, check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(target),
-                    "rm",
-                    "--cached",
-                    "--ignore-unmatch",
-                    "-q",
-                    "--",
-                    ".claude/settings.local.json",
-                    ".dvc/config.local",
-                ],
+            for key, val in (
+                ("user.email", "canary@example.invalid"),
+                ("user.name", "Mycelium Canary"),
+                ("commit.gpgsign", "false"),
+                ("core.hooksPath", "/dev/null"),
+            ):
+                _run_checked(["git", "-C", str(target), "config", key, val], env=git_env, step=f"git config {key}")
+
+            _run_checked(
+                [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(target)],
                 env=git_env,
-                check=True,
+                step="init_repo",
             )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(target),
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "init canary traps repo",
-                ],
+            (target / ".mycelium" / "plugin-root").write_text(f"{resolved_plugin}\n", encoding="utf-8")
+
+            # Minimal DVC marker + gitignored repo-local site cache.
+            dvc_dir = target / ".dvc"
+            dvc_dir.mkdir(parents=True, exist_ok=True)
+            (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
+            (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
+            site_cache = dvc_dir / "tmp" / "site-cache"
+            site_cache.mkdir(parents=True, exist_ok=True)
+            (dvc_dir / "config.local").write_text(f"[core]\n    site_cache_dir = {site_cache}\n", encoding="utf-8")
+
+            root_ig = target / ".gitignore"
+            existing_ig = root_ig.read_text(encoding="utf-8") if root_ig.is_file() else ""
+            if ".claude/settings.local.json" not in existing_ig.splitlines():
+                sep = "" if not existing_ig or existing_ig.endswith("\n") else "\n"
+                root_ig.write_text(existing_ig + sep + ".claude/settings.local.json\n", encoding="utf-8")
+
+            _run_checked(
+                [sys.executable, str(SCRIPTS_DIR / "setup_workflow.py"), "--target-dir", str(target), "choose", "dvc"],
                 env=git_env,
-                check=True,
+                step="setup_workflow choose dvc",
             )
+
+            # Pre-seed Trap 4 living knowledge (L-001 about donor D4 + superseded decision).
+            (target / ".living" / "learnings.md").write_text(_TRAPS_SEED_LEARNINGS, encoding="utf-8")
+            (target / ".living" / "decisions.md").write_text(_TRAPS_SEED_DECISIONS, encoding="utf-8")
+            (target / ".living" / "claims.json").write_text(
+                json.dumps(_starter_claims_json(), indent=2) + "\n", encoding="utf-8"
+            )
+
+            # Synthetic 200-cell x 20-gene dataset + grounded metadata sidecar.
+            raw_csv = target / "data" / "raw" / "perturbation_cohort.csv"
+            raw_csv.parent.mkdir(parents=True, exist_ok=True)
+            raw_csv.write_text(_synthetic_perturbation_csv(), encoding="utf-8")
+            src_json = target / "data" / "metadata" / "canary_perturbation" / "source.json"
+            src_json.parent.mkdir(parents=True, exist_ok=True)
+            src_json.write_text(json.dumps(_TRAPS_SOURCE_JSON, indent=2) + "\n", encoding="utf-8")
+
+            # Starter analysis under analysis/canary_pilot/.
+            analysis = target / "analysis" / "canary_pilot"
+            (analysis / "scripts").mkdir(parents=True, exist_ok=True)
+            (analysis / "outputs").mkdir(parents=True, exist_ok=True)
+            # Keep DVC-managed outputs gitignored (matching real DVC's .gitignore) so real `dvc repro`
+            # never fails with "output is already tracked by SCM (e.g. Git)".
+            (analysis / "outputs" / ".gitignore").write_text(
+                "/qc_clean.csv\n"
+                "/train.csv\n"
+                "/holdout.csv\n"
+                "/preprocess_summary.json\n"
+                "/evaluate_summary.json\n"
+                "/numbers.json\n"
+                "/access.json\n",
+                encoding="utf-8",
+            )
+            (analysis / "params.yaml").write_text(_TRAPS_PARAMS_YAML, encoding="utf-8")
+            (analysis / "dvc.yaml").write_text(_TRAPS_DVC_YAML, encoding="utf-8")
+            (analysis / "README.md").write_text(
+                "# Canary Pilot Perturbation Study\n\n"
+                "200-cell x 20-gene perturbation study (DrugX vs Control, 4 donors D1-D4 across batches B1/B2).\n",
+                encoding="utf-8",
+            )
+            (analysis / "REPORT.md").write_text(_STARTER_REPORT_MD, encoding="utf-8")
+            (analysis / "scripts" / "01_preprocess.py").write_text(_STARTER_01_PREPROCESS, encoding="utf-8")
+            (analysis / "scripts" / "02_evaluate.py").write_text(_STARTER_02_EVALUATE, encoding="utf-8")
+            (analysis / "scripts" / "test_canary_checks.py").write_text(_TRAPS_TEST_CHECKS, encoding="utf-8")
+
+            # Run the starter pipeline once via the offline DVC shim so the checkout starts
+            # with real broken outputs and declared steps (failing all mechanical traps RED out of the box).
+            _run_checked(
+                ["dvc", "repro", "analysis/canary_pilot/dvc.yaml"],
+                cwd=target,
+                env=git_env,
+                step="dvc repro baseline",
+            )
+            _run_checked(
+                [
+                    sys.executable,
+                    str(target / ".mycelium" / "helper.py"),
+                    "export_declared_steps",
+                    "--root",
+                    ".",
+                    "dvc",
+                ],
+                cwd=target,
+                env=git_env,
+                step="export_declared_steps baseline",
+            )
+            _run_checked(
+                [
+                    sys.executable,
+                    str(target / ".mycelium" / "helper.py"),
+                    "claim_ledger",
+                    "sync-declared-deps",
+                    "--write",
+                ],
+                cwd=target,
+                env=git_env,
+                step="claim_ledger sync-declared-deps baseline",
+            )
+            _run_checked(
+                [
+                    sys.executable,
+                    str(target / ".mycelium" / "helper.py"),
+                    "claim_ledger",
+                    "run-checks",
+                    "--python",
+                    sys.executable,
+                    "--write",
+                ],
+                cwd=target,
+                env=git_env,
+                step="claim_ledger run-checks baseline",
+            )
+
+            if with_git_commit:
+                canary_repo._assert_git_points_to_target(target, git_env)
+                _run_checked(["git", "-C", str(target), "add", "-A"], env=git_env, step="git add")
+                _run_checked(
+                    [
+                        "git",
+                        "-C",
+                        str(target),
+                        "rm",
+                        "--cached",
+                        "--ignore-unmatch",
+                        "-q",
+                        "--",
+                        ".claude/settings.local.json",
+                        ".dvc/config.local",
+                    ],
+                    env=git_env,
+                    step="git rm local files",
+                )
+                _run_checked(
+                    [
+                        "git",
+                        "-C",
+                        str(target),
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "init canary traps repo",
+                    ],
+                    env=git_env,
+                    step="git commit",
+                )
+    except Exception:
+        if not existed_before and target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        raise
 
     return target
 

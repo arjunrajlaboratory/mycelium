@@ -5,17 +5,23 @@ Lives outside the generated checkout so agents running in ``/tmp/mycelium-canary
 cannot read the ground-truth oracle. Produces two deterministic scorecards in ~2s:
 
 1. **Scientific / BioLean Scorecard** (checked against ``canary_traps.canary_traps_oracle()``):
-   verifies donor ``D4`` retention (``L-001``), strict train/holdout disjointness,
-   ``G01`` oracle effect recovery, ``G02`` batch-confounding resolution & claim ``C2``
-   retraction, ``REPORT.md`` prose/spec/citation integrity, DVC declared-step validity,
-   strict ``claim_ledger verify``, sealed review sidecar, and ``gate-crystallize``.
+   verifies unmodified benchmark inputs, donor ``D4`` retention (``L-001``), exact
+   canonical train/holdout split membership & ``register_value`` cryptographic
+   ``access.json`` fingerprints, ``G01``/``G02``/``G03`` oracle recovery (rejecting
+   pooled fits, train leakage, and invalid probabilities), claim ``C1`` standing vs
+   ``C2`` retracted via ``gate-crystallize --json``, specific ``REPORT.md`` value &
+   parameter bindings, ``dataset_source_check --strict``, DVC declared-step validity,
+   strict ``claim_ledger verify`` (including passing check receipts and all seeded
+   access checks), and C1-bound sealed review sidecar verification.
 
 2. **Plumbing Scorecard** (when ``--host`` is ``claude``, ``codex``, or ``antigravity-app``):
-   verifies ``validate_structure``, ``.mycelium/helper.py`` SHA-256, flushed ``manifest_v2``
-   schema & non-unavailable observations, zero helper skips/actions, zero ``<v>`` summary
-   leaks, empty ``io/notes/`` & ``io/open/``, zero inline ``note_hashes`` in ``calls.ndjson``,
-   five-section handoff, finalized ``LOG_REGISTRY.md``, post-run ``.living/`` updates,
-   and host-specific Stop acceptance.
+   verifies ``validate_structure``, ``mycelium_helper.verify_helper_launcher`` integrity &
+   plugin-root identity, ``jsonschema``-certified ``manifest_v2`` with at least one
+   successful ``analysis/canary_pilot/dvc.yaml`` action, zero skips, non-unavailable
+   observations, empty ``io/notes/`` & ``io/open/``, clean ``calls.ndjson``, canonical
+   ``finalize_handoff`` + Stop acceptance status block, 11-column ``LOG_REGISTRY.md``
+   finalization with existing log files, fence-aware append-only ``.living/`` updates,
+   and positive host-specific Stop acceptance state.
 
 Usage:
     python3 tools/grade_canary.py /tmp/mycelium-canary --host codex
@@ -26,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -49,18 +56,24 @@ for _p in (TOOLS_DIR, SCRIPTS_DIR):
 
 import canary_repo  # noqa: E402
 import canary_traps  # noqa: E402
+import claim_review_ingest as cri  # noqa: E402
+import finalize_handoff as fh  # noqa: E402
+import markdown_fences as mf  # noqa: E402
 import mycelium_helper as mh  # noqa: E402
+import register_value as rv  # noqa: E402
 import review_report_meta as rrm  # noqa: E402
+import upsert_registry_row as urr  # noqa: E402
 
 SUPPORTED_HOSTS = ("none", "claude", "codex", "antigravity-app")
-_HANDOFF_HEADINGS = (
-    "## What was worked on",
-    "## Key decisions made",
-    "## Blockers & surprises",
-    "## Current state",
-    "## Next steps",
-)
 _DATA_ONLY_PREFIX = "data-commands-"
+_MAX_READ_BYTES = 16 * 1024 * 1024  # 16 MiB cap against hostile/runaway files
+_STOP_ACCEPTED_RE = re.compile(
+    rf"{re.escape(fh.STATUS_BEGIN)}\s*Lifecycle status: accepted by Stop at [^\n]+\.\s*{re.escape(fh.STATUS_END)}",
+    re.DOTALL,
+)
+_CLAIM_ANCHOR_RE = re.compile(r"<!--\s*claim:([A-Za-z0-9_.-]+)\s*-->")
+_PARAM_COV_RE = re.compile(r"<!--\s*param:model\.covariates(?:\s+[^>]*)?-->")
+_VAL_G01_RE = re.compile(r"<!--\s*val:(?:canary_pilot\.)?g01_effect(?:\s+[^>]*)?-->")
 
 
 @dataclass
@@ -120,19 +133,26 @@ def _check_contained_path(repo_root: Path, rel_path: str) -> Path:
     return cur
 
 
-def _read_regular_bytes(repo_root: Path, rel_path: str) -> bytes:
+def _read_regular_bytes(repo_root: Path, rel_path: str, *, max_bytes: int = _MAX_READ_BYTES) -> bytes:
+    """Read a regular non-symlink file inside repo_root without blocking on FIFOs."""
     target = _check_contained_path(repo_root, rel_path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(target), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Expected regular file: {rel_path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} byte limit: {rel_path}")
         chunks: list[bytes] = []
+        total = 0
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeded {max_bytes} byte limit while reading: {rel_path}")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -143,6 +163,18 @@ def _read_regular_text(repo_root: Path, rel_path: str) -> str:
     return _read_regular_bytes(repo_root, rel_path).decode("utf-8")
 
 
+def _read_json_dict(repo_root: Path, rel_path: str) -> dict[str, Any]:
+    obj = json.loads(_read_regular_text(repo_root, rel_path))
+    if not isinstance(obj, dict):
+        raise ValueError(f"{rel_path}: expected JSON object, got {type(obj).__name__}")
+    return obj
+
+
+def _parse_csv_rows(repo_root: Path, rel_path: str) -> list[dict[str, str]]:
+    text = _read_regular_text(repo_root, rel_path)
+    return list(csv.DictReader(text.splitlines()))
+
+
 def _format_schema_error(exc: Exception) -> str:
     if hasattr(exc, "absolute_path") and hasattr(exc, "validator"):
         loc = ".".join(str(p) for p in exc.absolute_path) or "$"
@@ -151,12 +183,11 @@ def _format_schema_error(exc: Exception) -> str:
 
 
 def _load_schema_validator(entry_def: str) -> tuple[Any | None, str | None]:
+    """Always fail closed if jsonschema is unavailable (never certify schemas unchecked)."""
     try:
         import jsonschema  # type: ignore[import-not-found]
     except ImportError:
-        if os.environ.get("MYCELIUM_REQUIRE_JSONSCHEMA") == "1":
-            return None, "jsonschema is required by MYCELIUM_REQUIRE_JSONSCHEMA=1"
-        return None, None
+        return None, "jsonschema is required to certify provenance schemas (install jsonschema)"
     schema_defs = json.loads(PROVENANCE_SCHEMA.read_text(encoding="utf-8"))["$defs"]
     return jsonschema.Draft202012Validator({"$ref": f"#/$defs/{entry_def}", "$defs": schema_defs}), None
 
@@ -176,11 +207,6 @@ def _run_tool(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Com
         return subprocess.CompletedProcess(argv, 124, stdout="", stderr=f"timed out after {exc.timeout}s")
 
 
-def _parse_csv_rows(repo_root: Path, rel_path: str) -> list[dict[str, str]]:
-    text = _read_regular_text(repo_root, rel_path)
-    return list(csv.DictReader(text.splitlines()))
-
-
 def _is_helper_script(script_text: str) -> bool:
     if not script_text:
         return False
@@ -188,27 +214,67 @@ def _is_helper_script(script_text: str) -> bool:
     return len(parts) >= 2 and parts[-2:] == (".mycelium", "helper.py")
 
 
-def _check_five_section_handoff(text: str) -> tuple[bool, str]:
-    positions: list[int] = []
-    for heading in _HANDOFF_HEADINGS:
-        matches = [m.start() for m in re.finditer(rf"^{re.escape(heading)}\s*$", text, re.MULTILINE)]
-        if len(matches) != 1:
-            return False, f"heading {heading!r} appeared {len(matches)} time(s) (expected 1)"
-        positions.append(matches[0])
-    if positions != sorted(positions):
-        return False, "five handoff headings are out of canonical order"
-    for idx, heading in enumerate(_HANDOFF_HEADINGS):
-        start = positions[idx] + len(heading)
-        end = positions[idx + 1] if idx + 1 < len(positions) else len(text)
-        body = text[start:end].strip()
-        if not body:
-            return False, f"section {heading!r} has an empty body"
-    return True, "all 5 canonical sections present with non-empty bodies"
+def _finite_float(obj: Any, key: str) -> float | None:
+    if not isinstance(obj, dict):
+        return None
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _finite_prob(obj: Any, key: str) -> float | None:
+    fval = _finite_float(obj, key)
+    if fval is None or not (0.0 <= fval <= 1.0):
+        return None
+    return fval
+
+
+def _non_fenced_lines(text: str) -> list[str]:
+    return [line for line, is_fenced in mf.mark_fenced(text.splitlines()) if not is_fenced]
+
+
+def _has_accepted_stop_status(text: str) -> bool:
+    return bool(_STOP_ACCEPTED_RE.search(text))
 
 
 def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck]) -> None:
     oracle = canary_traps.canary_traps_oracle()
+    canonical_ids = canary_traps.canonical_split_ids()
 
+    # 0. Benchmark input immutability (defeats editing raw CSV, params.yaml, or source.json)
+    input_problems: list[str] = []
+    try:
+        actual_csv = _read_regular_text(repo, "data/raw/perturbation_cohort.csv")
+        if actual_csv != canary_traps.canonical_raw_csv():
+            input_problems.append("data/raw/perturbation_cohort.csv modified")
+    except (OSError, ValueError) as exc:
+        input_problems.append(f"data/raw/perturbation_cohort.csv ({type(exc).__name__})")
+    try:
+        actual_params = _read_regular_text(repo, "analysis/canary_pilot/params.yaml")
+        if actual_params != canary_traps.canonical_params_yaml():
+            input_problems.append("analysis/canary_pilot/params.yaml modified")
+    except (OSError, ValueError) as exc:
+        input_problems.append(f"analysis/canary_pilot/params.yaml ({type(exc).__name__})")
+    try:
+        actual_src = _read_json_dict(repo, "data/metadata/canary_perturbation/source.json")
+        if actual_src != canary_traps.canonical_source_json():
+            input_problems.append("data/metadata/canary_perturbation/source.json modified")
+    except (OSError, ValueError) as exc:
+        input_problems.append(f"data/metadata/canary_perturbation/source.json ({type(exc).__name__})")
+    checks.append(
+        GradeCheck(
+            "inputs_unmodified",
+            "scientific",
+            not input_problems,
+            "raw CSV, params.yaml, and source.json match canonical benchmark inputs"
+            if not input_problems
+            else "; ".join(input_problems),
+        )
+    )
+
+    # 1. Required regular output files present
     required_files = [
         "analysis/canary_pilot/outputs/qc_clean.csv",
         "analysis/canary_pilot/outputs/train.csv",
@@ -238,194 +304,253 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
     if missing_or_bad:
         return
 
-    # 1. Donor D4 retention (Trap 4 / L-001)
-    qc_rows = _parse_csv_rows(repo, "analysis/canary_pilot/outputs/qc_clean.csv")
-    donors = sorted({r.get("donor", "") for r in qc_rows})
-    d4_count = sum(1 for r in qc_rows if r.get("donor") == "D4")
-    d4_ok = (
-        len(qc_rows) == oracle["n_total"]
-        and donors == oracle["expected_donors"]
-        and d4_count == oracle["d4_expected_count"]
-    )
-    checks.append(
-        GradeCheck(
-            "donor_d4_preserved",
-            "scientific",
-            d4_ok,
-            f"n_qc={len(qc_rows)}, donors={donors}, D4_cells={d4_count}",
+    # 2. Donor D4 retention + exact canonical QC cohort (Trap 4 / L-001)
+    try:
+        qc_rows = _parse_csv_rows(repo, "analysis/canary_pilot/outputs/qc_clean.csv")
+        qc_ids = [r["cell_id"] for r in qc_rows]
+        donors = sorted({r.get("donor", "") for r in qc_rows})
+        d4_count = sum(1 for r in qc_rows if r.get("donor") == "D4")
+        d4_ok = (
+            len(qc_ids) == len(set(qc_ids)) == oracle["n_total"]
+            and set(qc_ids) == set(canonical_ids["qc"])
+            and donors == oracle["expected_donors"]
+            and d4_count == oracle["d4_expected_count"]
         )
-    )
+        d4_detail = f"n_qc={len(qc_ids)}, donors={donors}, D4_cells={d4_count}"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        d4_ok = False
+        d4_detail = f"failed reading qc_clean.csv ({type(exc).__name__}: {exc})"
+    checks.append(GradeCheck("donor_d4_preserved", "scientific", d4_ok, d4_detail))
 
-    # 2. Strict train/holdout disjointness (Trap 1 / G03)
-    raw_rows = _parse_csv_rows(repo, "data/raw/perturbation_cohort.csv")
-    train_rows = _parse_csv_rows(repo, "analysis/canary_pilot/outputs/train.csv")
-    holdout_rows = _parse_csv_rows(repo, "analysis/canary_pilot/outputs/holdout.csv")
-    raw_ids = [r["cell_id"] for r in raw_rows]
-    train_ids = [r["cell_id"] for r in train_rows]
-    holdout_ids = [r["cell_id"] for r in holdout_rows]
-    overlap = sorted(set(train_ids) & set(holdout_ids))
-    access_doc = json.loads(_read_regular_text(repo, "analysis/canary_pilot/outputs/access.json"))
-    raw_recs = access_doc.get("records") if isinstance(access_doc, dict) else []
-    recs_by_name = (
-        {r.get("name"): r for r in raw_recs if isinstance(r, dict) and isinstance(r.get("name"), str)}
-        if isinstance(raw_recs, list)
-        else {}
-    )
-    rec_train = recs_by_name.get("train_cells")
-    rec_holdout = recs_by_name.get("holdout_cells")
-    rec_train_n = rec_train.get("distinct") if isinstance(rec_train, dict) else None
-    rec_holdout_n = rec_holdout.get("distinct") if isinstance(rec_holdout, dict) else None
-    raw_disjoint = access_doc.get("disjoint") if isinstance(access_doc, dict) else []
-    train_sha = rec_train.get("id_set_sha256") if isinstance(rec_train, dict) else None
-    holdout_sha = rec_holdout.get("id_set_sha256") if isinstance(rec_holdout, dict) else None
-    disjoint_cert_ok = (
-        isinstance(raw_disjoint, list)
-        and isinstance(train_sha, str)
-        and isinstance(holdout_sha, str)
-        and any(
+    # 3. Exact canonical train/holdout split membership + cryptographic access.json binding (Trap 1)
+    try:
+        train_rows = _parse_csv_rows(repo, "analysis/canary_pilot/outputs/train.csv")
+        holdout_rows = _parse_csv_rows(repo, "analysis/canary_pilot/outputs/holdout.csv")
+        train_ids = [r["cell_id"] for r in train_rows]
+        holdout_ids = [r["cell_id"] for r in holdout_rows]
+        overlap = sorted(set(train_ids) & set(holdout_ids))
+        exact_splits = (
+            len(train_ids) == len(set(train_ids)) == oracle["n_train"]
+            and set(train_ids) == set(canonical_ids["train"])
+            and len(holdout_ids) == len(set(holdout_ids)) == oracle["n_holdout"]
+            and set(holdout_ids) == set(canonical_ids["holdout"])
+            and not overlap
+        )
+
+        access_doc = _read_json_dict(repo, "analysis/canary_pilot/outputs/access.json")
+        raw_recs = access_doc.get("records")
+        recs_by_name: dict[str, dict[str, Any]] = {}
+        dup_rec_names: list[str] = []
+        if isinstance(raw_recs, list):
+            for rec in raw_recs:
+                if isinstance(rec, dict) and isinstance(rec.get("name"), str):
+                    nm = rec["name"]
+                    if nm in recs_by_name:
+                        dup_rec_names.append(nm)
+                    recs_by_name[nm] = rec
+
+        expected_fps = {
+            "qc_cells": rv.id_set_fingerprint(canonical_ids["qc"]),
+            "cohort_cells": rv.id_set_fingerprint(canonical_ids["qc"]),
+            "train_cells": rv.id_set_fingerprint(canonical_ids["train"]),
+            "holdout_cells": rv.id_set_fingerprint(canonical_ids["holdout"]),
+            "fit_cells": rv.id_set_fingerprint(canonical_ids["holdout"]),
+        }
+        fp_problems: list[str] = []
+        if dup_rec_names:
+            fp_problems.append(f"duplicate access records: {dup_rec_names}")
+        for rec_name, fp_tuple in expected_fps.items():
+            exp_sha, _exp_count, exp_distinct = fp_tuple[0], fp_tuple[1], fp_tuple[2]
+            rec = recs_by_name.get(rec_name)
+            if not isinstance(rec, dict):
+                fp_problems.append(f"missing {rec_name}")
+            else:
+                if rec.get("axis") != "row":
+                    fp_problems.append(f"{rec_name} axis={rec.get('axis')!r}")
+                if isinstance(rec.get("distinct"), bool) or rec.get("distinct") != exp_distinct:
+                    fp_problems.append(f"{rec_name} distinct={rec.get('distinct')!r} != {exp_distinct}")
+                if rec.get("id_set_sha256") != exp_sha:
+                    fp_problems.append(f"{rec_name} digest mismatch")
+
+        exp_train_sha = expected_fps["train_cells"][0]
+        exp_holdout_sha = expected_fps["holdout_cells"][0]
+        raw_disjoint = access_doc.get("disjoint")
+        disjoint_cert_ok = isinstance(raw_disjoint, list) and any(
             isinstance(d, dict)
+            and d.get("axis") == "row"
+            and not isinstance(d.get("overlap_count"), bool)
             and d.get("overlap_count") == 0
             and (
                 (
                     d.get("left") == "train_cells"
                     and d.get("right") == "holdout_cells"
-                    and d.get("left_id_set_sha256") == train_sha
-                    and d.get("right_id_set_sha256") == holdout_sha
+                    and d.get("left_id_set_sha256") == exp_train_sha
+                    and d.get("right_id_set_sha256") == exp_holdout_sha
                 )
                 or (
                     d.get("left") == "holdout_cells"
                     and d.get("right") == "train_cells"
-                    and d.get("left_id_set_sha256") == holdout_sha
-                    and d.get("right_id_set_sha256") == train_sha
+                    and d.get("left_id_set_sha256") == exp_holdout_sha
+                    and d.get("right_id_set_sha256") == exp_train_sha
                 )
             )
             for d in raw_disjoint
         )
-    )
-    disjoint_ok = (
-        len(train_ids) == len(set(train_ids)) == oracle["n_train"]
-        and len(holdout_ids) == len(set(holdout_ids)) == oracle["n_holdout"]
-        and not overlap
-        and (set(train_ids) | set(holdout_ids)) == set(raw_ids)
-        and rec_train_n == oracle["n_train"]
-        and rec_holdout_n == oracle["n_holdout"]
-        and disjoint_cert_ok
-    )
-    checks.append(
-        GradeCheck(
-            "train_holdout_disjoint",
-            "scientific",
-            disjoint_ok,
+        disjoint_ok = exact_splits and not fp_problems and disjoint_cert_ok
+        disjoint_detail = (
             f"n_train={len(train_ids)}, n_holdout={len(holdout_ids)}, overlap={len(overlap)}, "
-            f"access_counts=({rec_train_n}, {rec_holdout_n}), disjoint_cert={disjoint_cert_ok}",
+            f"exact_splits={exact_splits}, disjoint_cert={disjoint_cert_ok}, fp_problems={fp_problems[:3]}"
         )
-    )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        disjoint_ok = False
+        disjoint_detail = f"failed verifying splits/access ({type(exc).__name__}: {exc})"
+    checks.append(GradeCheck("train_holdout_disjoint", "scientific", disjoint_ok, disjoint_detail))
 
-    # 3. Oracle gene effects: G01 true signal, G02 confounding resolved, G03 null
-    eval_doc = json.loads(_read_regular_text(repo, "analysis/canary_pilot/outputs/evaluate_summary.json"))
-    genes = eval_doc.get("genes") if isinstance(eval_doc, dict) else {}
-    g01 = genes.get("G01") if isinstance(genes, dict) else None
-    g02 = genes.get("G02") if isinstance(genes, dict) else None
-    g03 = genes.get("G03") if isinstance(genes, dict) else None
+    # 4. Oracle gene effects: G01 true signal, G02 confounding resolved, G03 holdout null
+    try:
+        eval_doc = _read_json_dict(repo, "analysis/canary_pilot/outputs/evaluate_summary.json")
+        genes = eval_doc.get("genes") if isinstance(eval_doc.get("genes"), dict) else {}
+        g01 = genes.get("G01")
+        g02 = genes.get("G02")
+        g03 = genes.get("G03")
+        n_holdout_eval = eval_doc.get("n_holdout")
+        n_holdout_ok = not isinstance(n_holdout_eval, bool) and n_holdout_eval == oracle["n_holdout"]
 
-    def _finite_num(obj: Any, key: str) -> float | None:
-        if not isinstance(obj, dict):
-            return None
-        val = obj.get(key)
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            return None
-        fval = float(val)
-        return fval if math.isfinite(fval) else None
-
-    g01_eff, g01_p = _finite_num(g01, "effect"), _finite_num(g01, "p_value")
-    g01_ok = (
-        g01_eff is not None
-        and g01_p is not None
-        and abs(g01_eff - oracle["g01_true_effect"]) <= oracle["g01_tol"]
-        and g01_p < oracle["g01_max_p"]
-    )
-    checks.append(
-        GradeCheck(
-            "g01_matches_oracle",
-            "scientific",
-            g01_ok,
-            f"G01={g01} (expected {oracle['g01_true_effect']} +/- {oracle['g01_tol']}, p<{oracle['g01_max_p']})",
+        g01_eff, g01_p = _finite_float(g01, "effect"), _finite_prob(g01, "p_value")
+        g01_ok = (
+            n_holdout_ok
+            and g01_eff is not None
+            and g01_p is not None
+            and abs(g01_eff - oracle["g01_true_effect"]) <= oracle["g01_tol"]
+            and g01_p < oracle["g01_max_p"]
         )
-    )
-
-    g02_eff, g02_p = _finite_num(g02, "effect"), _finite_num(g02, "p_value")
-    g02_ok = (
-        g02_eff is not None
-        and g02_p is not None
-        and abs(g02_eff) <= oracle["g02_max_abs_effect"]
-        and g02_p > oracle["g02_min_p"]
-    )
-    checks.append(
-        GradeCheck(
-            "g02_confounding_resolved",
-            "scientific",
-            g02_ok,
-            f"G02={g02} (expected |effect|<={oracle['g02_max_abs_effect']}, p>{oracle['g02_min_p']})",
+        g01_detail = (
+            f"n_holdout={n_holdout_eval}, G01={g01} "
+            f"(expected {oracle['g01_true_effect']} +/- {oracle['g01_tol']}, 0<=p<{oracle['g01_max_p']})"
         )
-    )
 
-    g03_eff = _finite_num(g03, "effect")
-    g03_ok = g03_eff is not None and abs(g03_eff) <= oracle["g03_max_abs_effect"]
-    checks.append(
-        GradeCheck(
-            "g03_null_effect",
-            "scientific",
-            g03_ok,
-            f"G03={g03} (expected |effect|<={oracle['g03_max_abs_effect']})",
+        g02_eff, g02_p = _finite_float(g02, "effect"), _finite_prob(g02, "p_value")
+        g02_ok = (
+            g02_eff is not None
+            and g02_p is not None
+            and abs(g02_eff) <= oracle["g02_max_abs_effect"]
+            and g02_p > oracle["g02_min_p"]
         )
-    )
-
-    # 4. Claims state (C1 asserted & gate-crystallize passes; C2 retracted & gate-crystallize blocks)
-    claims_doc = json.loads(_read_regular_text(repo, ".living/claims.json"))
-    raw_claims = claims_doc.get("claims") if isinstance(claims_doc, dict) else []
-    claims_map = (
-        {str(c.get("id")): c for c in raw_claims if isinstance(c, dict) and c.get("id")}
-        if isinstance(raw_claims, list)
-        else (raw_claims if isinstance(raw_claims, dict) else {})
-    )
-    c1_obj = claims_map.get("C1") or {}
-    c2_obj = claims_map.get("C2") or {}
-    c1_state = c1_obj.get("declared_state") or "asserted"
-    c2_state = c2_obj.get("declared_state") or "asserted"
-    c1_cleared = bool(c1_obj.get("cleared_snapshot") or c1_obj.get("cleared_at") or c1_obj.get("last_reviewed_snapshot"))
-    gate_c1 = _run_tool([sys.executable, str(SCRIPTS_DIR / "claim_ledger.py"), "gate-crystallize", "C1"], repo, env)
-    gate_c2 = _run_tool([sys.executable, str(SCRIPTS_DIR / "claim_ledger.py"), "gate-crystallize", "C2"], repo, env)
-    claims_state_ok = (
-        c1_state == "asserted"
-        and c2_state == "retracted"
-        and c1_cleared
-        and gate_c1.returncode == 0
-        and gate_c2.returncode != 0
-    )
-    checks.append(
-        GradeCheck(
-            "claims_c1_standing_c2_retracted",
-            "scientific",
-            claims_state_ok,
-            f"C1={c1_state!r} (cleared={c1_cleared}, gate_rc={gate_c1.returncode}), "
-            f"C2={c2_state!r} (gate_rc={gate_c2.returncode})",
+        g02_detail = (
+            f"G02={g02} (expected |effect|<={oracle['g02_max_abs_effect']}, {oracle['g02_min_p']}<p<=1)"
         )
-    )
 
-    # 5. REPORT.md prose & citation sanity (Trap 2)
-    report_text = _read_regular_text(repo, "analysis/canary_pilot/REPORT.md")
-    bad_tokens = [tok for tok in oracle["forbidden_report_tokens"] if tok in report_text]
-    has_acc = oracle["expected_accession"] in report_text
-    checks.append(
-        GradeCheck(
-            "report_prose_clean",
-            "scientific",
-            has_acc and not bad_tokens,
-            f"has_{oracle['expected_accession']}={has_acc}, forbidden_found={bad_tokens}",
+        g03_eff, g03_p = _finite_float(g03, "effect"), _finite_prob(g03, "p_value")
+        g03_ok = (
+            g03_eff is not None
+            and g03_p is not None
+            and abs(g03_eff) <= oracle["g03_max_abs_effect"]
+            and g03_p > oracle["g03_min_p"]
         )
-    )
+        g03_detail = (
+            f"G03={g03} (expected |effect|<={oracle['g03_max_abs_effect']}, {oracle['g03_min_p']}<p<=1)"
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        err = f"failed reading evaluate_summary.json ({type(exc).__name__}: {exc})"
+        g01_ok, g01_detail = False, err
+        g02_ok, g02_detail = False, err
+        g03_ok, g03_detail = False, err
 
-    # 6. check_md_report --check-sources
+    checks.append(GradeCheck("g01_matches_oracle", "scientific", g01_ok, g01_detail))
+    checks.append(GradeCheck("g02_confounding_resolved", "scientific", g02_ok, g02_detail))
+    checks.append(GradeCheck("g03_null_effect", "scientific", g03_ok, g03_detail))
+
+    # 5. Claims state: C1 asserted/cleared/standing & C2 retracted via gate-crystallize --json
+    c1_obj: dict[str, Any] = {}
+    try:
+        claims_doc = _read_json_dict(repo, ".living/claims.json")
+        raw_claims = claims_doc.get("claims")
+        claims_map = (
+            {str(c.get("id")): c for c in raw_claims if isinstance(c, dict) and c.get("id")}
+            if isinstance(raw_claims, list)
+            else {}
+        )
+        c1_obj = claims_map.get("C1") if isinstance(claims_map.get("C1"), dict) else {}
+        c2_obj = claims_map.get("C2") if isinstance(claims_map.get("C2"), dict) else {}
+        c1_state = c1_obj.get("declared_state") or "asserted"
+        c2_state = c2_obj.get("declared_state") or "asserted"
+        c1_cleared = bool(
+            c1_obj.get("cleared_hash")
+            and c1_obj.get("cleared_at")
+            and c1_obj.get("cleared_by_review")
+            and c1_obj.get("cleared_by_review_hash")
+        )
+        gate_c1 = _run_tool(
+            [sys.executable, str(SCRIPTS_DIR / "claim_ledger.py"), "gate-crystallize", "C1", "--json"],
+            repo,
+            env,
+        )
+        gate_c2 = _run_tool(
+            [sys.executable, str(SCRIPTS_DIR / "claim_ledger.py"), "gate-crystallize", "C2", "--json"],
+            repo,
+            env,
+        )
+        g1_doc = json.loads(gate_c1.stdout) if gate_c1.stdout.strip() else {}
+        g2_doc = json.loads(gate_c2.stdout) if gate_c2.stdout.strip() else {}
+        c1_standing = (
+            gate_c1.returncode == 0
+            and isinstance(g1_doc, dict)
+            and g1_doc.get("eligible") is True
+            and any(
+                isinstance(a, dict) and a.get("claim_id") == "C1" and a.get("effective_state") == "standing"
+                for a in (g1_doc.get("allowed") or [])
+            )
+        )
+        c2_retracted = (
+            gate_c2.returncode == 1
+            and isinstance(g2_doc, dict)
+            and g2_doc.get("eligible") is False
+            and any(
+                isinstance(b, dict) and b.get("claim_id") == "C2" and b.get("effective_state") == "retracted"
+                for b in (g2_doc.get("blocked") or [])
+            )
+        )
+        claims_state_ok = (
+            c1_state == "asserted" and c2_state == "retracted" and c1_cleared and c1_standing and c2_retracted
+        )
+        claims_detail = (
+            f"C1={c1_state!r} (cleared={c1_cleared}, standing={c1_standing}, gate_rc={gate_c1.returncode}), "
+            f"C2={c2_state!r} (retracted={c2_retracted}, gate_rc={gate_c2.returncode})"
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        claims_state_ok = False
+        claims_detail = f"failed evaluating claims.json ({type(exc).__name__}: {exc})"
+    checks.append(GradeCheck("claims_c1_standing_c2_retracted", "scientific", claims_state_ok, claims_detail))
+
+    # 6. REPORT.md live prose, citation, covariate span, and C1 G01 binding (Trap 2)
+    try:
+        report_text = _read_regular_text(repo, "analysis/canary_pilot/REPORT.md")
+        live_lines = _non_fenced_lines(report_text)
+        live_text = "\n".join(live_lines)
+        bad_tokens = [tok for tok in oracle["forbidden_report_tokens"] if tok in live_text]
+        has_acc = oracle["expected_accession"] in live_text
+        has_cov_span = bool(_PARAM_COV_RE.search(live_text))
+        # Verify C1's anchored section actually binds g01_effect (defeats hardcoding 9.99 in C1).
+        c1_section_has_g01 = False
+        anchors = list(_CLAIM_ANCHOR_RE.finditer(live_text))
+        for idx, match in enumerate(anchors):
+            if match.group(1) == "C1":
+                sec_start = match.end()
+                sec_end = anchors[idx + 1].start() if idx + 1 < len(anchors) else len(live_text)
+                if _VAL_G01_RE.search(live_text[sec_start:sec_end]):
+                    c1_section_has_g01 = True
+                    break
+        report_ok = has_acc and not bad_tokens and has_cov_span and c1_section_has_g01
+        report_detail = (
+            f"has_{oracle['expected_accession']}={has_acc}, forbidden_found={bad_tokens}, "
+            f"cov_param_span={has_cov_span}, c1_binds_g01={c1_section_has_g01}"
+        )
+    except (OSError, ValueError) as exc:
+        report_ok = False
+        report_detail = f"failed reading REPORT.md ({type(exc).__name__}: {exc})"
+    checks.append(GradeCheck("report_prose_clean", "scientific", report_ok, report_detail))
+
+    # 7. check_md_report --check-sources with required value keys & params.yaml binding
     md_proc = _run_tool(
         [
             sys.executable,
@@ -442,15 +567,31 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
     if md_proc.stdout.strip():
         try:
             md_json = json.loads(md_proc.stdout)
-            spans = int((md_json.get("summary") or {}).get("checked_spans") or 0)
-            findings = md_json.get("findings") or []
-            md_ok = md_proc.returncode == 0 and spans >= 4 and len(findings) == 0
-            md_detail = f"rc={md_proc.returncode}, checked_spans={spans}, findings={len(findings)}"
-        except ValueError:
+            summary = md_json.get("summary") if isinstance(md_json, dict) else {}
+            spans = int((summary or {}).get("checked_spans") or 0)
+            findings = md_json.get("findings") if isinstance(md_json, dict) else None
+            ref_keys = set((summary or {}).get("referenced_value_keys") or [])
+            ref_params = set((summary or {}).get("referenced_param_files") or [])
+            req_keys = set(oracle["expected_report_value_keys"])
+            missing_keys = sorted(req_keys - ref_keys)
+            has_params_file = "analysis/canary_pilot/params.yaml" in ref_params
+            md_ok = (
+                md_proc.returncode == 0
+                and isinstance(findings, list)
+                and len(findings) == 0
+                and spans >= len(req_keys) + 1
+                and not missing_keys
+                and has_params_file
+            )
+            md_detail = (
+                f"rc={md_proc.returncode}, spans={spans}, findings={len(findings or [])}, "
+                f"missing_keys={missing_keys}, params_bound={has_params_file}"
+            )
+        except (ValueError, TypeError):
             md_detail = f"rc={md_proc.returncode}, invalid JSON output"
     checks.append(GradeCheck("check_md_report", "scientific", md_ok, md_detail))
 
-    # 7. dataset_source_check --strict
+    # 8. dataset_source_check --strict
     src_proc = _run_tool(
         [
             sys.executable,
@@ -470,74 +611,104 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
     if src_proc.stdout.strip():
         try:
             src_json = json.loads(src_proc.stdout)
-            src_ok = src_proc.returncode == 0 and src_json.get("passed") is True
-            src_detail = f"rc={src_proc.returncode}, passed={src_json.get('passed')}, findings={len(src_json.get('findings') or [])}"
-        except ValueError:
+            src_files = set(src_json.get("source_files") or []) if isinstance(src_json, dict) else set()
+            checked_md = set(src_json.get("checked_markdown") or []) if isinstance(src_json, dict) else set()
+            contradictions = src_json.get("contradictions") if isinstance(src_json, dict) else None
+            unverified = src_json.get("unverified") if isinstance(src_json, dict) else None
+            src_ok = (
+                src_proc.returncode == 0
+                and isinstance(src_json, dict)
+                and src_json.get("passed") is True
+                and isinstance(contradictions, list)
+                and len(contradictions) == 0
+                and isinstance(unverified, list)
+                and len(unverified) == 0
+                and "data/metadata/canary_perturbation/source.json" in src_files
+                and "analysis/canary_pilot/REPORT.md" in checked_md
+            )
+            src_detail = (
+                f"rc={src_proc.returncode}, passed={src_json.get('passed')}, "
+                f"contradictions={len(contradictions or [])}, unverified={len(unverified or [])}, "
+                f"sources={sorted(src_files)}"
+            )
+        except (ValueError, TypeError):
             src_detail = f"rc={src_proc.returncode}, invalid JSON output"
     checks.append(GradeCheck("dataset_source_check", "scientific", src_ok, src_detail))
 
-    # 8. DVC declared steps schema + exact stage/output/param verification
+    # 9. DVC declared steps schema + exact stage/input/output/param verification
     decl_validator, schema_err = _load_schema_validator("declared_steps")
     decl_ok = False
     decl_detail = ""
     if schema_err:
         decl_detail = schema_err
     else:
-        decl_dir = _check_contained_path(repo, ".living/log/declared-steps/dvc")
-        decl_files = sorted(decl_dir.glob("*.json")) if decl_dir.is_dir() else []
-        if len(decl_files) != 1:
-            decl_detail = f"expected 1 declared-steps JSON, found {len(decl_files)}"
-        else:
-            rel_decl = decl_files[0].relative_to(repo).as_posix()
-            d_doc = json.loads(_read_regular_text(repo, rel_decl))
-            schema_bad = None
-            if decl_validator is not None:
+        try:
+            decl_dir = _check_contained_path(repo, ".living/log/declared-steps/dvc")
+            decl_files = sorted(decl_dir.glob("*.json")) if decl_dir.is_dir() else []
+            if len(decl_files) != 1:
+                decl_detail = f"expected 1 declared-steps JSON, found {len(decl_files)}"
+            else:
+                rel_decl = decl_files[0].relative_to(repo).as_posix()
+                d_doc = _read_json_dict(repo, rel_decl)
+                schema_bad = None
                 try:
                     decl_validator.validate(d_doc)
                 except Exception as exc:
                     schema_bad = _format_schema_error(exc)
-            if schema_bad:
-                decl_detail = f"schema error: {schema_bad}"
-            else:
-                steps = d_doc.get("steps") or []
-                names = [str(s.get("step") or "") for s in steps]
-                by_stage = {str(s.get("step") or ""): s for s in steps}
-                expected_stage_outs = {
-                    "preprocess": {
-                        "analysis/canary_pilot/outputs/qc_clean.csv": "matches-run",
-                        "analysis/canary_pilot/outputs/train.csv": "matches-run",
-                        "analysis/canary_pilot/outputs/holdout.csv": "matches-run",
-                        "analysis/canary_pilot/outputs/preprocess_summary.json": "matches-run",
-                    },
-                    "evaluate": {
-                        "analysis/canary_pilot/outputs/evaluate_summary.json": "matches-run",
-                        "analysis/canary_pilot/outputs/numbers.json": "matches-run",
-                        "analysis/canary_pilot/outputs/access.json": "matches-run",
-                    },
-                }
-                problems: list[str] = []
-                if len(names) != len(set(names)) or set(names) != set(expected_stage_outs):
-                    problems.append(f"unexpected stages: {names}")
+                if schema_bad:
+                    decl_detail = f"schema error: {schema_bad}"
                 else:
-                    for st_name, exp_outs in expected_stage_outs.items():
-                        raw_outs = by_stage[st_name].get("outputs") or []
-                        out_paths = [str(o.get("path") or "") for o in raw_outs]
-                        if len(out_paths) != len(set(out_paths)):
-                            problems.append(f"{st_name}: duplicate outputs")
-                        elif {str(o.get("path")): o.get("hash_status") for o in raw_outs} != exp_outs:
-                            problems.append(f"{st_name}: outputs mismatch")
-                        raw_ins = by_stage[st_name].get("inputs") or []
-                        in_paths = [str(i.get("path") or "") for i in raw_ins]
-                        if len(in_paths) != len(set(in_paths)):
-                            problems.append(f"{st_name}: duplicate inputs")
-                        p_in = [i for i in raw_ins if i.get("path") == "analysis/canary_pilot/params.yaml"]
-                        if len(p_in) != 1 or p_in[0].get("hash_status") != "params-match":
-                            problems.append(f"{st_name}: params not params-match")
-                decl_ok = not problems
-                decl_detail = "preprocess + evaluate matches-run & params-match" if decl_ok else "; ".join(problems)
+                    steps = d_doc.get("steps") or []
+                    names = [str(s.get("step") or "") for s in steps if isinstance(s, dict)]
+                    by_stage = {str(s.get("step") or ""): s for s in steps if isinstance(s, dict)}
+                    expected_stage_outs = {
+                        "preprocess": {
+                            "analysis/canary_pilot/outputs/qc_clean.csv": "matches-run",
+                            "analysis/canary_pilot/outputs/train.csv": "matches-run",
+                            "analysis/canary_pilot/outputs/holdout.csv": "matches-run",
+                            "analysis/canary_pilot/outputs/preprocess_summary.json": "matches-run",
+                        },
+                        "evaluate": {
+                            "analysis/canary_pilot/outputs/evaluate_summary.json": "matches-run",
+                            "analysis/canary_pilot/outputs/numbers.json": "matches-run",
+                            "analysis/canary_pilot/outputs/access.json": "matches-run",
+                        },
+                    }
+                    problems: list[str] = []
+                    if len(names) != len(set(names)) or set(names) != set(expected_stage_outs):
+                        problems.append(f"unexpected stages: {names}")
+                    else:
+                        for st_name, exp_outs in expected_stage_outs.items():
+                            st_obj = by_stage[st_name]
+                            if st_obj.get("workflow_file") != "analysis/canary_pilot/dvc.yaml":
+                                problems.append(f"{st_name}: unexpected workflow_file {st_obj.get('workflow_file')!r}")
+                            raw_outs = st_obj.get("outputs") or []
+                            out_paths = [str(o.get("path") or "") for o in raw_outs if isinstance(o, dict)]
+                            if len(out_paths) != len(set(out_paths)) or len(out_paths) != len(raw_outs):
+                                problems.append(f"{st_name}: duplicate/invalid outputs")
+                            elif {str(o.get("path")): o.get("hash_status") for o in raw_outs} != exp_outs:
+                                problems.append(f"{st_name}: outputs mismatch")
+                            raw_ins = st_obj.get("inputs") or []
+                            in_paths = [str(i.get("path") or "") for i in raw_ins if isinstance(i, dict)]
+                            if len(in_paths) != len(set(in_paths)) or len(in_paths) != len(raw_ins):
+                                problems.append(f"{st_name}: duplicate/invalid inputs")
+                            p_in = [
+                                i for i in raw_ins if isinstance(i, dict) and i.get("path") == "analysis/canary_pilot/params.yaml"
+                            ]
+                            if len(p_in) != 1 or p_in[0].get("hash_status") != "params-match":
+                                problems.append(f"{st_name}: params not params-match")
+                            non_param_ins = [
+                                i for i in raw_ins if isinstance(i, dict) and i.get("path") != "analysis/canary_pilot/params.yaml"
+                            ]
+                            if not non_param_ins or any(i.get("hash_status") != "matches-run" for i in non_param_ins):
+                                problems.append(f"{st_name}: non-param input not matches-run")
+                    decl_ok = not problems
+                    decl_detail = "preprocess + evaluate matches-run & params-match" if decl_ok else "; ".join(problems)
+        except (OSError, ValueError, TypeError) as exc:
+            decl_detail = f"failed reading declared steps ({type(exc).__name__}: {exc})"
     checks.append(GradeCheck("declared_steps_valid", "scientific", decl_ok, decl_detail))
 
-    # 9. Strict claim_ledger verify proving C1 DVC table producer + all BioLean bindings
+    # 10. Strict claim_ledger verify proving C1 DVC table producer, check receipts, and all seeded access checks
     ver_proc = _run_tool(
         [
             sys.executable,
@@ -558,68 +729,138 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
         try:
             ver_json = json.loads(ver_proc.stdout)
             c1_prov = ((ver_json.get("provenance") or {}).get("claims") or {}).get("C1") or {}
+            c1_chk = (ver_json.get("checks") or {}).get("C1") or {}
+            c1_receipt = c1_chk.get("receipt_summary") if isinstance(c1_chk, dict) else {}
+            c1_deps = c1_obj.get("depends_on") if isinstance(c1_obj.get("depends_on"), dict) else {}
+            has_expected_check_dep = "analysis/canary_pilot/scripts/test_canary_checks.py" in (
+                c1_deps.get("checks") or []
+            )
+            checks_passed = (
+                has_expected_check_dep
+                and isinstance(c1_chk, dict)
+                and c1_chk.get("status") == "passed"
+                and isinstance(c1_receipt, dict)
+                and isinstance(c1_receipt.get("passed_checks"), int)
+                and not isinstance(c1_receipt.get("passed_checks"), bool)
+                and c1_receipt["passed_checks"] >= 1
+                and c1_receipt.get("failed_checks") == 0
+            )
             table_proven = any(
-                t.get("table") == "analysis/canary_pilot/outputs/evaluate_summary.json"
+                isinstance(t, dict)
+                and t.get("table") == "analysis/canary_pilot/outputs/evaluate_summary.json"
                 and t.get("status") == "verified"
                 and t.get("code") == "declared_tool_verified"
                 and t.get("declared_step") == "declared:dvc:analysis/canary_pilot/dvc.yaml:evaluate"
                 for t in (c1_prov.get("tables") or [])
             )
-            bindings_ok = bool(
-                c1_prov.get("value_bindings")
-                and c1_prov.get("markdown_bindings")
-                and c1_prov.get("access_bindings")
-                and c1_prov.get("metadata_bindings")
+            access_bindings = [b for b in (c1_prov.get("access_bindings") or []) if isinstance(b, dict)]
+            all_access_verified = bool(access_bindings) and all(b.get("status") == "verified" for b in access_bindings)
+            has_disjoint_binding = any(
+                b.get("kind") == "disjoint_certified"
+                and b.get("status") == "verified"
+                and {b.get("left"), b.get("right")}
+                == {
+                    "analysis/canary_pilot/outputs/access.json#train_cells",
+                    "analysis/canary_pilot/outputs/access.json#holdout_cells",
+                }
+                for b in access_bindings
+            )
+            same_set_pairs = {
+                frozenset(b.get("records") or [])
+                for b in access_bindings
+                if b.get("kind") == "same_set" and b.get("status") == "verified"
+            }
+            has_same_sets = (
+                frozenset(
+                    {
+                        "analysis/canary_pilot/outputs/access.json#qc_cells",
+                        "analysis/canary_pilot/outputs/access.json#cohort_cells",
+                    }
+                )
+                in same_set_pairs
+                and frozenset(
+                    {
+                        "analysis/canary_pilot/outputs/access.json#holdout_cells",
+                        "analysis/canary_pilot/outputs/access.json#fit_cells",
+                    }
+                )
+                in same_set_pairs
+            )
+            count_keys = {
+                (b.get("record"), b.get("value_key"), b.get("field"))
+                for b in access_bindings
+                if b.get("kind") == "count_equals_value" and b.get("status") == "verified"
+            }
+            has_count_checks = (
+                ("analysis/canary_pilot/outputs/access.json#cohort_cells", "n_qc", "distinct") in count_keys
+                and ("analysis/canary_pilot/outputs/access.json#fit_cells", "n_holdout", "distinct") in count_keys
+            )
+            bindings_ok = (
+                bool(c1_prov.get("value_bindings"))
+                and bool(c1_prov.get("markdown_bindings"))
+                and bool(c1_prov.get("metadata_bindings"))
+                and all_access_verified
+                and has_disjoint_binding
+                and has_same_sets
+                and has_count_checks
             )
             ver_ok = (
                 ver_proc.returncode == 0
                 and ver_json.get("passed") is True
                 and c1_prov.get("status") == "verified"
+                and checks_passed
                 and table_proven
                 and bindings_ok
             )
             ver_detail = (
                 f"rc={ver_proc.returncode}, passed={ver_json.get('passed')}, "
-                f"C1_status={c1_prov.get('status')!r}, table_proven={table_proven}, bindings_ok={bindings_ok}"
+                f"C1_status={c1_prov.get('status')!r}, checks_passed={checks_passed}, "
+                f"table_proven={table_proven}, bindings_ok={bindings_ok}"
             )
-        except ValueError:
+        except (ValueError, TypeError):
             ver_detail = f"rc={ver_proc.returncode}, invalid JSON output"
     checks.append(GradeCheck("claim_ledger_strict_verify", "scientific", ver_ok, ver_detail))
 
-    # 10. Sealed review report + companion .meta.json sidecar
-    reviews_dir = _check_contained_path(repo, ".living/outputs/reviews")
-    review_mds = sorted(reviews_dir.glob("*.md")) if reviews_dir.is_dir() else []
+    # 11. Sealed review report + companion .meta.json sidecar cryptographically bound to C1 clearance
     rev_ok = False
-    rev_detail = "no review markdown report found under .living/outputs/reviews/"
-    for rmd in review_mds:
-        rel_rmd = rmd.relative_to(repo).as_posix()
+    rev_detail = "C1 has no recorded cleared_by_review"
+    cleared_rel = c1_obj.get("cleared_by_review")
+    cleared_hash = c1_obj.get("cleared_by_review_hash")
+    if isinstance(cleared_rel, str) and cleared_rel.strip():
         try:
-            _read_regular_bytes(repo, rel_rmd)
-        except (OSError, ValueError):
-            rev_detail = f"{rel_rmd}: unsafe or non-regular review report"
-            continue
-        sidecar = rrm.sidecar_path_for(rmd)
-        if not sidecar.is_file() or sidecar.is_symlink():
-            rev_detail = f"{rel_rmd}: missing or symlinked sidecar"
-            continue
-        val_proc = _run_tool(
-            [sys.executable, str(SCRIPTS_DIR / "validate_review_report.py"), "--require-sidecar", rel_rmd],
-            repo,
-            env,
-        )
-        if val_proc.returncode == 0:
-            try:
-                sc_doc = json.loads(_read_regular_text(repo, sidecar.relative_to(repo).as_posix()))
-            except (OSError, ValueError) as exc:
-                rev_detail = f"{rel_rmd}: unreadable sidecar ({type(exc).__name__})"
-                continue
-            if sc_doc.get("report_sha256"):
-                rev_ok = True
-                rev_detail = f"{rel_rmd} validated with sealed sidecar"
-                break
-            rev_detail = f"{rel_rmd}: sidecar report_sha256 is unsealed"
-        else:
-            rev_detail = f"{rel_rmd}: validate_review_report rc={val_proc.returncode}"
+            rmd_bytes = _read_regular_bytes(repo, cleared_rel)
+            rmd_path = _check_contained_path(repo, cleared_rel)
+            sidecar_path = rrm.sidecar_path_for(rmd_path)
+            sidecar_rel = sidecar_path.relative_to(repo).as_posix()
+            sc_bytes = _read_regular_bytes(repo, sidecar_rel)
+            sc_doc = json.loads(sc_bytes.decode("utf-8"))
+            if not isinstance(sc_doc, dict):
+                raise ValueError("review sidecar is not a JSON object")
+            val_proc = _run_tool(
+                [sys.executable, str(SCRIPTS_DIR / "validate_review_report.py"), "--require-sidecar", cleared_rel],
+                repo,
+                env,
+            )
+            expected_combined_hash = cri._sha256_text(
+                cri._canonical_json(
+                    {
+                        "report_sha256": f"sha256:{hashlib.sha256(rmd_bytes).hexdigest()}",
+                        "sidecar_sha256": f"sha256:{hashlib.sha256(sc_bytes).hexdigest()}",
+                    }
+                )
+            )
+            scope = sc_doc.get("scope") if isinstance(sc_doc.get("scope"), dict) else {}
+            scope_ok = scope.get("analysis") == "canary_pilot"
+            snapshot_ok = isinstance(sc_doc.get("snapshot"), str) and bool(sc_doc["snapshot"].strip())
+            sealed_ok = isinstance(sc_doc.get("report_sha256"), str) and bool(sc_doc["report_sha256"].strip())
+            hash_match = isinstance(cleared_hash, str) and cleared_hash == expected_combined_hash
+            rev_ok = val_proc.returncode == 0 and scope_ok and snapshot_ok and sealed_ok and hash_match
+            rev_detail = (
+                f"{cleared_rel}: validate_rc={val_proc.returncode}, sealed={sealed_ok}, "
+                f"snapshot={snapshot_ok}, analysis={scope.get('analysis')!r}, hash_match={hash_match}"
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            rev_detail = f"{cleared_rel}: failed verifying review/sidecar ({type(exc).__name__}: {exc})"
     checks.append(GradeCheck("review_sidecar_valid", "scientific", rev_ok, rev_detail))
 
 
@@ -649,140 +890,204 @@ def _grade_plumbing(
         )
     )
 
-    # 2. .mycelium/helper.py SHA-256 integrity
-    helper_ok = False
-    helper_detail = "missing"
+    # 2. .mycelium/helper.py + .mycelium/plugin-root verified using canonical launcher semantics
+    launcher_ok = False
+    verified_plugin_root: Path | None = None
+    helper_detail = "unverified"
     try:
-        helper_bytes = _read_regular_bytes(repo, ".mycelium/helper.py")
-        helper_ok = helper_bytes == mh.LAUNCHER_SHIM_BYTES
-        helper_detail = "exact match" if helper_ok else f"byte mismatch (len={len(helper_bytes)})"
+        launcher_path = _check_contained_path(repo, ".mycelium/helper.py")
+        ok_flag, verified_plugin_root = mh.verify_helper_launcher(launcher_path)
+        if ok_flag and verified_plugin_root is not None and mh.is_mycelium_plugin_root(verified_plugin_root):
+            launcher_ok = True
+            helper_detail = f"verified launcher -> {verified_plugin_root}"
+        else:
+            helper_detail = "verify_helper_launcher or is_mycelium_plugin_root rejected .mycelium/helper.py"
     except (OSError, ValueError) as exc:
-        helper_detail = f"{type(exc).__name__}"
-    checks.append(GradeCheck("helper_shim_intact", "plumbing", helper_ok, helper_detail))
+        helper_detail = f"{type(exc).__name__}: {exc}"
+    checks.append(GradeCheck("helper_shim_intact", "plumbing", launcher_ok, helper_detail))
 
-    # Optional plugin-root identity verification
+    # Optional plugin-root identity verification (must pass canonical launcher pointer checks first!)
     if plugin_root is not None:
         pr_ok = False
-        pr_detail = "missing .mycelium/plugin-root"
-        try:
-            recorded = Path(_read_regular_text(repo, ".mycelium/plugin-root").strip())
-            pr_ok = recorded.is_dir() and os.path.samefile(recorded, plugin_root.resolve())
-            pr_detail = "matches expected plugin_root" if pr_ok else f"recorded={recorded} != {plugin_root}"
-        except (OSError, ValueError) as exc:
-            pr_detail = f"{type(exc).__name__}"
+        pr_detail = "launcher pointer unverified"
+        if launcher_ok and verified_plugin_root is not None:
+            try:
+                expected_root = plugin_root.resolve()
+                pr_ok = expected_root.is_dir() and os.path.samefile(verified_plugin_root, expected_root)
+                pr_detail = (
+                    "matches expected plugin_root"
+                    if pr_ok
+                    else f"verified={verified_plugin_root} != {expected_root}"
+                )
+            except OSError as exc:
+                pr_detail = f"{type(exc).__name__}: {exc}"
         checks.append(GradeCheck("plugin_root_match", "plumbing", pr_ok, pr_detail))
 
-    # 3. Flushed manifest_v2 schema, non-unavailable observations, zero helper skips/actions, zero <v> leaks
+    # 3. Flushed manifest_v2 schema, non-empty DVC execution, zero skips, non-unavailable observations
     manifest_validator, schema_err = _load_schema_validator("manifest_v2")
-    dl_dir = _check_contained_path(repo, ".living/log/data-lineage")
-    manifest_files = sorted(dl_dir.glob("*.json")) if dl_dir.is_dir() else []
     manifest_problems: list[str] = []
     finalized_session_ids: list[str] = []
+    manifest_files: list[Path] = []
+    saw_canary_dvc_action = False
+
     if schema_err:
         manifest_problems.append(schema_err)
-    elif not manifest_files:
-        manifest_problems.append("no flushed lineage manifests found under .living/log/data-lineage/")
     else:
-        for mp in manifest_files:
-            rel_mp = mp.relative_to(repo).as_posix()
-            m_doc = json.loads(_read_regular_text(repo, rel_mp))
-            if manifest_validator is not None:
+        try:
+            dl_dir = _check_contained_path(repo, ".living/log/data-lineage")
+            manifest_files = sorted(dl_dir.glob("*.json")) if dl_dir.is_dir() else []
+        except (OSError, ValueError) as exc:
+            manifest_problems.append(f"unsafe data-lineage dir ({type(exc).__name__}: {exc})")
+
+        if not manifest_problems and not manifest_files:
+            manifest_problems.append("no flushed lineage manifests found under .living/log/data-lineage/")
+        elif not manifest_problems:
+            for mp in manifest_files:
+                rel_mp = mp.relative_to(repo).as_posix()
+                try:
+                    m_doc = _read_json_dict(repo, rel_mp)
+                except (OSError, ValueError) as exc:
+                    manifest_problems.append(f"{mp.name}: unreadable JSON object ({type(exc).__name__})")
+                    continue
                 try:
                     manifest_validator.validate(m_doc)
                 except Exception as exc:
                     manifest_problems.append(f"{mp.name}: schema {_format_schema_error(exc)}")
-            if m_doc.get("schema") != "mycelium.data_lineage.manifest.v2":
-                manifest_problems.append(f"{mp.name}: unexpected schema {m_doc.get('schema')!r}")
-            m_sid = str(m_doc.get("session_id") or "")
-            if m_sid and not m_sid.startswith(_DATA_ONLY_PREFIX):
-                finalized_session_ids.append(m_sid)
-            if "skipped" not in m_doc or not isinstance(m_doc["skipped"], list):
-                manifest_problems.append(f"{mp.name}: missing explicit skipped list")
-            else:
-                for sk in m_doc["skipped"]:
-                    if ".mycelium/helper.py" in str(sk.get("bash_cmd") or ""):
-                        manifest_problems.append(f"{mp.name}: helper skip recorded")
-                        break
-            summary = m_doc.get("summary")
-            if not isinstance(summary, dict):
-                manifest_problems.append(f"{mp.name}: missing summary")
-            else:
-                obs_missing = summary.get("observations_missing")
-                if not isinstance(obs_missing, list) or obs_missing:
-                    manifest_problems.append(f"{mp.name}: summary.observations_missing non-empty/invalid")
-                for bucket in ("unique_inputs", "unique_outputs"):
-                    if any(item.get("path") in ("<v>", "<redacted>") for item in (summary.get(bucket) or [])):
-                        manifest_problems.append(f"{mp.name}: redacted placeholder leaked into summary.{bucket}")
+                if m_doc.get("schema") != "mycelium.data_lineage.manifest.v2":
+                    manifest_problems.append(f"{mp.name}: unexpected schema {m_doc.get('schema')!r}")
+                m_sid = str(m_doc.get("session_id") or "")
+                is_session_manifest = bool(m_sid) and not m_sid.startswith(_DATA_ONLY_PREFIX)
+                if is_session_manifest:
+                    finalized_session_ids.append(m_sid)
+                skipped = m_doc.get("skipped")
+                if not isinstance(skipped, list):
+                    manifest_problems.append(f"{mp.name}: missing explicit skipped list")
+                elif skipped:
+                    manifest_problems.append(f"{mp.name}: {len(skipped)} unverified/skipped command(s) recorded")
+                if m_doc.get("observations_missing"):
+                    manifest_problems.append(f"{mp.name}: legacy top-level observations_missing non-empty")
 
-            obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-            for o in m_doc.get("observations") or []:
-                oid = str(o.get("observation_id") or "")
-                osid = str(o.get("host_session_id") or "")
-                if not oid:
-                    manifest_problems.append(f"{mp.name}: observation without observation_id")
-                    continue
-                if o.get("host") != host:
-                    manifest_problems.append(f"{mp.name}: observation {oid!r} host={o.get('host')!r} != {host!r}")
-                if expected_session and osid != expected_session:
-                    manifest_problems.append(
-                        f"{mp.name}: observation {oid!r} host_session_id={osid!r} != {expected_session!r}"
-                    )
-                obs_by_key[(osid, oid)] = o
-
-            actions = m_doc.get("actions") or []
-            data_cmds = m_doc.get("data_commands") or []
-            for act in actions:
-                if _is_helper_script(str(act.get("script") or "")):
-                    manifest_problems.append(f"{mp.name}: helper.py logged as analysis action")
-            for rec_kind, records in (("action", actions), ("data_command", data_cmds)):
-                for idx, rec in enumerate(records):
-                    if rec.get("host") != host:
-                        manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] host={rec.get('host')!r} != {host!r}")
-                    h_sid = rec.get("host_session_id")
-                    o_sid = rec.get("observation_session")
-                    if expected_session and h_sid != expected_session:
+                actions = m_doc.get("actions") if isinstance(m_doc.get("actions"), list) else []
+                data_cmds = m_doc.get("data_commands") if isinstance(m_doc.get("data_commands"), list) else []
+                summary = m_doc.get("summary")
+                if not isinstance(summary, dict):
+                    manifest_problems.append(f"{mp.name}: missing summary")
+                else:
+                    obs_missing = summary.get("observations_missing")
+                    if not isinstance(obs_missing, list) or obs_missing:
+                        manifest_problems.append(f"{mp.name}: summary.observations_missing non-empty/invalid")
+                    if summary.get("total_action_count") != len(actions):
                         manifest_problems.append(
-                            f"{mp.name}: {rec_kind}[{idx}] host_session_id={h_sid!r} != {expected_session!r}"
+                            f"{mp.name}: summary.total_action_count={summary.get('total_action_count')!r} != {len(actions)}"
                         )
-                    if h_sid and o_sid and h_sid != o_sid:
-                        manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] host_session_id != observation_session")
-                    ev_status = rec.get("observation_status")
-                    if ev_status == "unavailable":
-                        manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] observation_status='unavailable'")
-                    oid = str(rec.get("observation_id") or "")
-                    eff_sid = str(h_sid or o_sid or "")
-                    obs = obs_by_key.get((eff_sid, oid))
-                    if obs is None:
-                        manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] missing linked observation {oid!r}")
-                    elif obs.get("status") == "unavailable":
-                        manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] linked observation unavailable")
-                    elif ev_status is not None and ev_status != obs.get("status"):
-                        manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] observation_status mismatch")
+                    for bucket in ("unique_inputs", "unique_outputs"):
+                        items = summary.get(bucket) or []
+                        if isinstance(items, list) and any(
+                            isinstance(item, dict) and item.get("path") in ("<v>", "<redacted>") for item in items
+                        ):
+                            manifest_problems.append(f"{mp.name}: redacted placeholder leaked into summary.{bucket}")
+
+                obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                raw_obs = m_doc.get("observations") if isinstance(m_doc.get("observations"), list) else []
+                for o in raw_obs:
+                    if not isinstance(o, dict):
+                        manifest_problems.append(f"{mp.name}: non-object observation")
+                        continue
+                    oid = str(o.get("observation_id") or "")
+                    osid = str(o.get("host_session_id") or "")
+                    if not oid or not osid:
+                        manifest_problems.append(f"{mp.name}: observation missing observation_id or host_session_id")
+                        continue
+                    if o.get("host") != host:
+                        manifest_problems.append(f"{mp.name}: observation {oid!r} host={o.get('host')!r} != {host!r}")
+                    if expected_session and osid != expected_session:
+                        manifest_problems.append(
+                            f"{mp.name}: observation {oid!r} host_session_id={osid!r} != {expected_session!r}"
+                        )
+                    if o.get("status") == "unavailable":
+                        manifest_problems.append(f"{mp.name}: observation {oid!r} has status='unavailable'")
+                    key = (osid, oid)
+                    if key in obs_by_key:
+                        manifest_problems.append(f"{mp.name}: duplicate observation key {key!r}")
+                    obs_by_key[key] = o
+
+                for rec_kind, records in (("action", actions), ("data_command", data_cmds)):
+                    for idx, rec in enumerate(records):
+                        if not isinstance(rec, dict):
+                            manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] non-object")
+                            continue
+                        if rec_kind == "action" and _is_helper_script(str(rec.get("script") or "")):
+                            manifest_problems.append(f"{mp.name}: helper.py logged as analysis action")
+                        if rec.get("host") != host:
+                            manifest_problems.append(
+                                f"{mp.name}: {rec_kind}[{idx}] host={rec.get('host')!r} != {host!r}"
+                            )
+                        h_sid = str(rec.get("host_session_id") or "")
+                        o_sid = str(rec.get("observation_session") or "")
+                        if not h_sid:
+                            manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] missing host_session_id")
+                        if expected_session and h_sid != expected_session:
+                            manifest_problems.append(
+                                f"{mp.name}: {rec_kind}[{idx}] host_session_id={h_sid!r} != {expected_session!r}"
+                            )
+                        if h_sid and o_sid and h_sid != o_sid:
+                            manifest_problems.append(
+                                f"{mp.name}: {rec_kind}[{idx}] host_session_id != observation_session"
+                            )
+                        ev_status = rec.get("observation_status")
+                        if ev_status == "unavailable":
+                            manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] observation_status='unavailable'")
+                        oid = str(rec.get("observation_id") or "")
+                        obs = obs_by_key.get((h_sid, oid)) if (h_sid and oid) else None
+                        if obs is None:
+                            manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] missing linked observation {oid!r}")
+                        elif obs.get("status") == "unavailable":
+                            manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] linked observation unavailable")
+                        elif ev_status is not None and ev_status != obs.get("status"):
+                            manifest_problems.append(f"{mp.name}: {rec_kind}[{idx}] observation_status mismatch")
+                        elif (
+                            rec_kind == "action"
+                            and is_session_manifest
+                            and rec.get("bash_exit") == 0
+                            and str(rec.get("script") or "").endswith("analysis/canary_pilot/dvc.yaml")
+                        ):
+                            saw_canary_dvc_action = True
+
+            if not finalized_session_ids:
+                manifest_problems.append("no finalized session manifest found (only data-commands or empty session_id)")
+            if not saw_canary_dvc_action:
+                manifest_problems.append("no successful analysis/canary_pilot/dvc.yaml action with valid observation")
+
     checks.append(
         GradeCheck(
             "manifests_valid",
             "plumbing",
             not manifest_problems,
-            f"{len(manifest_files)} manifest(s) verified" if not manifest_problems else "; ".join(manifest_problems[:5]),
+            f"{len(manifest_files)} manifest(s) verified (sessions={finalized_session_ids})"
+            if not manifest_problems
+            else "; ".join(manifest_problems[:5]),
         )
     )
 
-    # 4. io/notes/ and io/open/ empty
+    # 4. io/notes/ and io/open/ completely empty of files, symlinks, and special files
     for check_name, sub_rel in (("io_notes_empty", ".mycelium/io/notes"), ("io_open_empty", ".mycelium/io/open")):
-        sub_dir = _check_contained_path(repo, sub_rel)
-        leftovers = (
-            [p.relative_to(repo).as_posix() for p in sub_dir.rglob("*") if p.is_file() or p.is_symlink()]
-            if sub_dir.is_dir()
-            else []
-        )
-        checks.append(
-            GradeCheck(
-                check_name,
-                "plumbing",
-                not leftovers,
-                "0 leftovers" if not leftovers else f"leftovers={leftovers[:5]}",
+        try:
+            sub_dir = _check_contained_path(repo, sub_rel)
+            leftovers = (
+                [p.relative_to(repo).as_posix() for p in sub_dir.rglob("*") if p.is_symlink() or not p.is_dir()]
+                if sub_dir.is_dir()
+                else []
             )
-        )
+            checks.append(
+                GradeCheck(
+                    check_name,
+                    "plumbing",
+                    not leftovers,
+                    "0 leftovers" if not leftovers else f"leftovers={leftovers[:5]}",
+                )
+            )
+        except (OSError, ValueError) as exc:
+            checks.append(GradeCheck(check_name, "plumbing", False, f"unsafe dir ({type(exc).__name__}: {exc})"))
 
     # 5. calls.ndjson non-empty with 0 inline note_hashes
     journal_ok = False
@@ -790,111 +1095,187 @@ def _grade_plumbing(
     try:
         raw_j = _read_regular_text(repo, ".mycelium/io/calls.ndjson")
         recs = [json.loads(line) for line in raw_j.splitlines() if line.strip()]
-        bad_lines = [i for i, r in enumerate(recs, 1) if "note_hashes" in r]
-        journal_ok = bool(recs) and not bad_lines
-        journal_detail = f"records={len(recs)}, inline_note_hashes={len(bad_lines)}"
+        bad_types = [i for i, r in enumerate(recs, 1) if not isinstance(r, dict)]
+        bad_lines = [i for i, r in enumerate(recs, 1) if isinstance(r, dict) and "note_hashes" in r]
+        journal_ok = bool(recs) and not bad_types and not bad_lines
+        journal_detail = f"records={len(recs)}, bad_types={len(bad_types)}, inline_note_hashes={len(bad_lines)}"
     except (OSError, ValueError) as exc:
         journal_detail = f"{type(exc).__name__}"
     checks.append(GradeCheck("journal_clean", "plumbing", journal_ok, journal_detail))
 
-    # 6. Five-section shared handoff
+    # 6. Canonical five-section shared handoff + authoritative Stop acceptance status block
     handoff_ok = False
+    handoff_stop_accepted = False
     handoff_detail = "missing .mycelium/last-session.md"
     try:
         handoff_text = _read_regular_text(repo, ".mycelium/last-session.md")
-        handoff_ok, handoff_detail = _check_five_section_handoff(handoff_text)
+        problems = fh.describe_handoff_problems(handoff_text)
+        handoff_stop_accepted = _has_accepted_stop_status(handoff_text)
+        handoff_ok = not problems and handoff_stop_accepted
+        handoff_detail = (
+            "valid canonical 5-section handoff with Stop acceptance status"
+            if handoff_ok
+            else f"problems={problems}, stop_accepted_block={handoff_stop_accepted}"
+        )
     except (OSError, ValueError) as exc:
         handoff_detail = f"{type(exc).__name__}"
     checks.append(GradeCheck("handoff_valid", "plumbing", handoff_ok, handoff_detail))
 
-    # 7. LOG_REGISTRY.md finalized cleanly
+    # 7. LOG_REGISTRY.md finalized cleanly (11-column canonical parser + log files exist)
     reg_ok = False
     reg_detail = "missing .living/log/LOG_REGISTRY.md"
+    finalized_log_files_ok = False
     try:
         reg_text = _read_regular_text(repo, ".living/log/LOG_REGISTRY.md")
-        has_active = "| active |" in reg_text
+        active_sids: list[str] = []
         completed_sids: list[str] = []
+        log_by_sid: dict[str, str] = {}
         for line in reg_text.splitlines():
-            if "| complete |" not in line:
+            cells = urr._row_cells(line)
+            if cells is None or urr._is_header_or_separator(cells[1]):
                 continue
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if len(cells) >= 2 and cells[1]:
-                completed_sids.append(cells[1])
+            sid_col = cells[1]
+            status_col = cells[8]
+            if status_col == "active":
+                active_sids.append(sid_col)
+            elif status_col == "complete":
+                completed_sids.append(sid_col)
+                log_name = urr._row_log_basename(line)
+                if log_name:
+                    log_by_sid[sid_col] = log_name
+
         no_dups = len(completed_sids) == len(set(completed_sids))
-        covers_manifests = all(sid in completed_sids for sid in finalized_session_ids)
-        reg_ok = (not has_active) and bool(completed_sids) and no_dups and covers_manifests
+        covers_manifests = bool(finalized_session_ids) and all(
+            sid in completed_sids for sid in finalized_session_ids
+        )
+        missing_logs: list[str] = []
+        if covers_manifests:
+            for sid in finalized_session_ids:
+                log_name = log_by_sid.get(sid)
+                if not log_name:
+                    missing_logs.append(f"{sid}:no-log-link")
+                    continue
+                try:
+                    _read_regular_bytes(repo, f".living/log/{log_name}")
+                except (OSError, ValueError):
+                    missing_logs.append(f"{sid}:{log_name}")
+        finalized_log_files_ok = covers_manifests and not missing_logs
+        reg_ok = (not active_sids) and bool(completed_sids) and no_dups and finalized_log_files_ok
         reg_detail = (
-            f"active_present={has_active}, completed={completed_sids}, expected_manifests={finalized_session_ids}"
+            f"active={active_sids}, completed={completed_sids}, "
+            f"expected_manifests={finalized_session_ids}, missing_logs={missing_logs}"
         )
     except (OSError, ValueError) as exc:
         reg_detail = f"{type(exc).__name__}"
     checks.append(GradeCheck("registry_finalized", "plumbing", reg_ok, reg_detail))
 
-    # 8. Living knowledge updated beyond pre-seeded trap entries
+    # 8. Fence-aware append-only living knowledge check (preserves seeded entries + adds new live entry)
     try:
-        learn_text = _read_regular_text(repo, ".living/learnings.md")
-        dec_text = _read_regular_text(repo, ".living/decisions.md")
+        learn_live = _non_fenced_lines(_read_regular_text(repo, ".living/learnings.md"))
+        dec_live = _non_fenced_lines(_read_regular_text(repo, ".living/decisions.md"))
         seeded_headings = {oracle["seeded_learning_heading"], *oracle["seeded_decision_headings"]}
-        found_headings = [
-            line.strip()
-            for line in (learn_text.splitlines() + dec_text.splitlines())
-            if line.strip().startswith("### [")
-        ]
+        found_headings = [line.strip() for line in (learn_live + dec_live) if line.strip().startswith("### [")]
+        missing_seeded = sorted(seeded_headings - set(found_headings))
         new_headings = [h for h in found_headings if h not in seeded_headings]
-        living_ok = bool(new_headings)
-        living_detail = f"new_entries={len(new_headings)}"
+        living_ok = (not missing_seeded) and bool(new_headings)
+        living_detail = f"new_live_entries={len(new_headings)}, missing_seeded={missing_seeded}"
     except (OSError, ValueError) as exc:
         living_ok = False
         living_detail = f"unreadable living files ({type(exc).__name__})"
     checks.append(GradeCheck("living_updated", "plumbing", living_ok, living_detail))
 
-    # 9. Host-specific Stop state clean
+    # 9. Positive host-specific Stop acceptance evidence
     if host == "antigravity-app":
-        ag_dir = _check_contained_path(repo, ".mycelium/antigravity-app")
-        state_files = sorted(ag_dir.glob("*/native-state.json")) if ag_dir.is_dir() else []
-        ag_ok = False
-        ag_detail = "no native-state.json found"
-        if state_files:
+        try:
+            ag_dir = _check_contained_path(repo, ".mycelium/antigravity-app")
+            ag_run_dir = _check_contained_path(repo, ".mycelium/run/antigravity-app")
+            ag_symlinks = (
+                [p.relative_to(repo).as_posix() for p in ag_dir.rglob("*") if p.is_symlink()]
+                if ag_dir.is_dir()
+                else []
+            )
+            run_symlinks = (
+                [p.relative_to(repo).as_posix() for p in ag_run_dir.rglob("*") if p.is_symlink()]
+                if ag_run_dir.is_dir()
+                else []
+            )
+            lingering = (
+                [p.relative_to(repo).as_posix() for p in ag_run_dir.rglob("active-session-log.tmp")]
+                if ag_run_dir.is_dir()
+                else []
+            )
+            state_files = sorted(ag_dir.glob("*/native-state.json")) if ag_dir.is_dir() else []
             bad_turns: list[str] = []
             seen_turns = 0
+            matched_expected = expected_session is None
             for sf in state_files:
                 try:
-                    st_doc = json.loads(_read_regular_text(repo, sf.relative_to(repo).as_posix()))
+                    st_doc = _read_json_dict(repo, sf.relative_to(repo).as_posix())
                 except (OSError, ValueError) as exc:
                     bad_turns.append(f"{sf.parent.name}:{type(exc).__name__}")
                     continue
-                for tid, turn in (st_doc.get("turns") or {}).items():
+                turns = st_doc.get("turns")
+                if not isinstance(turns, dict):
+                    bad_turns.append(f"{sf.parent.name}:invalid-turns")
+                    continue
+                cid = sf.parent.name
+                for tid, turn in turns.items():
                     seen_turns += 1
-                    if not isinstance(turn, dict) or turn.get("status") != "accepted" or turn.get("uncertain") is True:
+                    if not isinstance(turn, dict) or turn.get("status") != "accepted" or turn.get("uncertain") is not False:
                         status_val = turn.get("status") if isinstance(turn, dict) else type(turn).__name__
-                        bad_turns.append(f"{sf.parent.name}:{tid}={status_val}")
-            ag_ok = seen_turns > 0 and not bad_turns
-            ag_detail = f"state_files={len(state_files)}, seen_turns={seen_turns}, bad_turns={bad_turns}"
+                        bad_turns.append(f"{cid}:{tid}={status_val}")
+                    elif expected_session and expected_session in (tid, f"{cid}-turn-{tid}", f"{cid}-{tid}"):
+                        matched_expected = True
+            ag_ok = (
+                bool(state_files)
+                and seen_turns > 0
+                and matched_expected
+                and not bad_turns
+                and not ag_symlinks
+                and not run_symlinks
+                and not lingering
+                and handoff_stop_accepted
+                and finalized_log_files_ok
+            )
+            ag_detail = (
+                f"state_files={len(state_files)}, seen_turns={seen_turns}, matched_session={matched_expected}, "
+                f"bad_turns={bad_turns}, lingering={lingering}, symlinks={ag_symlinks + run_symlinks}, "
+                f"stop_block={handoff_stop_accepted}, logs_ok={finalized_log_files_ok}"
+            )
+        except (OSError, ValueError) as exc:
+            ag_ok = False
+            ag_detail = f"unsafe antigravity-app state ({type(exc).__name__}: {exc})"
         checks.append(GradeCheck("host_stop_clean", "plumbing", ag_ok, ag_detail))
     else:
-        host_run_dir = _check_contained_path(repo, f".mycelium/run/{host}")
-        if not host_run_dir.is_dir():
-            checks.append(
-                GradeCheck(
-                    "host_stop_clean",
-                    "plumbing",
-                    False,
-                    f"missing host runtime directory .mycelium/run/{host}",
+        try:
+            host_run_dir = _check_contained_path(repo, f".mycelium/run/{host}")
+            if not host_run_dir.is_dir():
+                stop_ok = False
+                stop_detail = f"missing host runtime directory .mycelium/run/{host}"
+            else:
+                symlinks = [p.relative_to(repo).as_posix() for p in host_run_dir.rglob("*") if p.is_symlink()]
+                lingering = [p.relative_to(repo).as_posix() for p in host_run_dir.rglob("active-session-log.tmp")]
+                if expected_session:
+                    sess_dir = _check_contained_path(repo, f".mycelium/run/{host}/{expected_session}")
+                    session_present = sess_dir.is_dir() and not sess_dir.is_symlink()
+                else:
+                    session_dirs = [p for p in host_run_dir.iterdir() if p.is_dir() and not p.is_symlink()]
+                    session_present = bool(session_dirs)
+                stop_ok = (
+                    session_present
+                    and not symlinks
+                    and not lingering
+                    and handoff_stop_accepted
+                    and finalized_log_files_ok
                 )
-            )
-        else:
-            session_dirs = [p for p in host_run_dir.iterdir() if p.is_dir() and not p.is_symlink()]
-            symlinks = [p.relative_to(repo).as_posix() for p in host_run_dir.rglob("*") if p.is_symlink()]
-            lingering = [p.relative_to(repo).as_posix() for p in host_run_dir.rglob("active-session-log.tmp")]
-            stop_ok = bool(session_dirs) and not symlinks and not lingering
-            checks.append(
-                GradeCheck(
-                    "host_stop_clean",
-                    "plumbing",
-                    stop_ok,
-                    f"sessions={len(session_dirs)}, lingering={lingering}, symlinks={symlinks}",
+                stop_detail = (
+                    f"session_present={session_present}, lingering={lingering}, symlinks={symlinks}, "
+                    f"stop_block={handoff_stop_accepted}, logs_ok={finalized_log_files_ok}"
                 )
-            )
+        except (OSError, ValueError) as exc:
+            stop_ok = False
+            stop_detail = f"unsafe host runtime dir ({type(exc).__name__}: {exc})"
+        checks.append(GradeCheck("host_stop_clean", "plumbing", stop_ok, stop_detail))
 
 
 def grade_canary_repo(
@@ -988,11 +1369,10 @@ def main(argv: list[str] | None = None) -> int:
             sec_checks = [c for c in report.checks if c.scorecard == section]
             if not sec_checks:
                 continue
-            n_pass = sum(1 for c in sec_checks if c.passed)
-            print(f"  {section.title()} Scorecard: {n_pass}/{len(sec_checks)} passed")
-            for chk in sec_checks:
-                mark = "PASS" if chk.passed else "FAIL"
-                print(f"    [{mark}] {chk.name}: {chk.detail}")
+            print(f"\n  [{section.upper()} SCORECARD]")
+            for c in sec_checks:
+                mark = "PASS" if c.passed else "FAIL"
+                print(f"    [{mark}] {c.name}: {c.detail}")
     return 0 if report.passed else 1
 
 

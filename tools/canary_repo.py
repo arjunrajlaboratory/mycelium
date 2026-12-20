@@ -1489,7 +1489,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         repo = create_canary_repo(args.target_dir, plugin_root=args.plugin_root, mode=args.mode)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"canary_repo: {exc}\n")
         return 2
     print(f"Created Mycelium canary repository: {repo} (mode={args.mode})")
