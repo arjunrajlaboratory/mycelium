@@ -56,12 +56,16 @@
         "decision": "accept"
       }
     ],
+    "expected_manifest_count": 1,
     "max_skips": 1,
     "required_skip_reasons": [
       "script-unreadable"
     ],
     "required_skip_details": [
       "unresolved-variable"
+    ],
+    "required_scripts": [
+      "analysis/demo/reads_optional.py"
     ],
     "forbid_helper_skips": true,
     "forbid_helper_actions": true,

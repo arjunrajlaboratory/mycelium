@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -491,24 +492,53 @@ def _initial_claims_json() -> dict[str, Any]:
 
 
 _DVC_SHIM_SOURCE = """\
-#!{python_exe}
 \"\"\"Deterministic offline DVC shim for CI E2E tests.
 
 Executes stages defined in ``dvc.yaml`` in order and writes a schema-2.0
 ``dvc.lock`` with exact MD5 digests, byte sizes, and tracked ``params.yaml``
-sections so ``export_declared_steps.py dvc`` produces real ``matches-run``
-and ``params-match`` declared-step records without requiring ``pip install dvc``.
+sections/keys (flat dotted keys matching real DVC 3.x) so
+``export_declared_steps.py dvc`` produces real ``matches-run`` and
+``params-match`` declared-step records without requiring ``pip install dvc``.
 \"\"\"
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml as _pyyaml
+except ImportError:
+    _pyyaml = None
+
+try:
+    from ruamel.yaml import YAML as _RuamelYAML
+except ImportError:
+    _RuamelYAML = None
+
+
+def _load_yaml(text: str) -> Any:
+    if _pyyaml is not None:
+        return _pyyaml.safe_load(text)
+    if _RuamelYAML is not None:
+        return _RuamelYAML(typ="safe").load(text)
+    raise RuntimeError("dvc shim requires PyYAML or ruamel.yaml")
+
+
+def _dump_yaml(data: Any) -> str:
+    if _pyyaml is not None:
+        return _pyyaml.safe_dump(data, sort_keys=False)
+    if _RuamelYAML is not None:
+        buf = io.StringIO()
+        y = _RuamelYAML(typ="safe")
+        y.default_flow_style = False
+        y.dump(data, buf)
+        return buf.getvalue()
+    raise RuntimeError("dvc shim requires PyYAML or ruamel.yaml")
 
 
 def _md5_file(path: Path) -> tuple[str, int]:
@@ -547,14 +577,6 @@ def _lookup_key(mapping: Any, dotted: str) -> Any:
     return cur
 
 
-def _set_nested(target: dict[str, Any], dotted: str, value: Any) -> None:
-    parts = dotted.split(".")
-    cur = target
-    for part in parts[:-1]:
-        cur = cur.setdefault(part, {{}})
-    cur[parts[-1]] = value
-
-
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cd_dir, rest = _parse_dvc_args(args)
@@ -567,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
     if rest[0] != "repro":
         return 0
 
+    dry_run = "--dry" in rest[1:]
     targets = [a for a in rest[1:] if not a.startswith("-")]
     if not targets:
         dvc_yaml = base_cwd / "dvc.yaml"
@@ -576,20 +599,26 @@ def main(argv: list[str] | None = None) -> int:
         dvc_yaml = candidate if candidate.name == "dvc.yaml" else (candidate / "dvc.yaml")
 
     if not dvc_yaml.is_file():
-        sys.stderr.write(f"dvc shim: missing {{dvc_yaml}}\\n")
+        sys.stderr.write(f"dvc shim: missing {dvc_yaml}\\n")
         return 1
 
     stage_filter = targets[0].rsplit(":", 1)[1] if targets and ":" in targets[0] else None
     wf_dir = dvc_yaml.parent
-    definition = yaml.safe_load(dvc_yaml.read_text(encoding="utf-8")) or {{}}
-    stages = definition.get("stages") or {{}}
+    definition = _load_yaml(dvc_yaml.read_text(encoding="utf-8")) or {}
+    stages = definition.get("stages") or {}
+    if stage_filter and stage_filter not in stages:
+        sys.stderr.write(f"dvc shim: stage {stage_filter!r} not found in {dvc_yaml}\\n")
+        return 1
+    if dry_run:
+        return 0
+
     lock_path = wf_dir / "dvc.lock"
     existing_lock = (
-        yaml.safe_load(lock_path.read_text(encoding="utf-8"))
+        _load_yaml(lock_path.read_text(encoding="utf-8"))
         if lock_path.is_file()
-        else {{}}
-    ) or {{}}
-    locked_stages: dict[str, Any] = dict(existing_lock.get("stages") or {{}})
+        else {}
+    ) or {}
+    locked_stages: dict[str, Any] = dict(existing_lock.get("stages") or {})
 
     for stage_name, stage in stages.items():
         if stage_filter and stage_name != stage_filter:
@@ -604,36 +633,35 @@ def main(argv: list[str] | None = None) -> int:
         for dep in stage.get("deps") or []:
             dep_path = (wdir / str(dep)).resolve()
             md5, size = _md5_file(dep_path)
-            deps_locked.append({{"path": str(dep), "hash": "md5", "md5": md5, "size": size}})
+            deps_locked.append({"path": str(dep), "hash": "md5", "md5": md5, "size": size})
 
-        params_locked: dict[str, Any] = {{}}
+        params_locked: dict[str, Any] = {}
         for p_entry in stage.get("params") or []:
             if isinstance(p_entry, dict):
                 for p_file, keys in p_entry.items():
-                    p_data = yaml.safe_load((wdir / p_file).read_text(encoding="utf-8")) or {{}}
-                    tracked: dict[str, Any] = {{}}
+                    p_data = _load_yaml((wdir / p_file).read_text(encoding="utf-8")) or {}
+                    tracked = params_locked.setdefault(str(p_file), {})
                     for k in keys:
-                        _set_nested(tracked, str(k), _lookup_key(p_data, str(k)))
-                    params_locked[str(p_file)] = tracked
+                        tracked[str(k)] = _lookup_key(p_data, str(k))
             elif isinstance(p_entry, str):
-                p_data = yaml.safe_load((wdir / "params.yaml").read_text(encoding="utf-8")) or {{}}
-                tracked = params_locked.setdefault("params.yaml", {{}})
-                _set_nested(tracked, p_entry, _lookup_key(p_data, p_entry))
+                p_data = _load_yaml((wdir / "params.yaml").read_text(encoding="utf-8")) or {}
+                tracked = params_locked.setdefault("params.yaml", {})
+                tracked[p_entry] = _lookup_key(p_data, p_entry)
 
         outs_locked = []
         for out in stage.get("outs") or []:
             out_rel = str(out if isinstance(out, str) else next(iter(out.keys())))
             out_path = (wdir / out_rel).resolve()
             md5, size = _md5_file(out_path)
-            outs_locked.append({{"path": out_rel, "hash": "md5", "md5": md5, "size": size}})
+            outs_locked.append({"path": out_rel, "hash": "md5", "md5": md5, "size": size})
 
-        entry: dict[str, Any] = {{"cmd": cmd, "deps": deps_locked, "outs": outs_locked}}
+        entry: dict[str, Any] = {"cmd": cmd, "deps": deps_locked, "outs": outs_locked}
         if params_locked:
             entry["params"] = params_locked
         locked_stages[str(stage_name)] = entry
 
-    lock_doc = {{"schema": "2.0", "stages": locked_stages}}
-    lock_path.write_text(yaml.safe_dump(lock_doc, sort_keys=False), encoding="utf-8")
+    lock_doc = {"schema": "2.0", "stages": locked_stages}
+    lock_path.write_text(_dump_yaml(lock_doc), encoding="utf-8")
     return 0
 
 
@@ -643,11 +671,16 @@ if __name__ == "__main__":
 
 
 def make_dvc_shim(bin_dir: Path, *, python_exe: str | None = None) -> Path:
-    """Write an executable offline ``dvc`` shim into ``bin_dir`` (outside the repo)."""
+    """Write a portable executable offline ``dvc`` shim into ``bin_dir`` (outside the repo)."""
     bin_dir.mkdir(parents=True, exist_ok=True)
+    shim_py = (bin_dir / "_dvc_shim.py").resolve()
+    shim_py.write_text(_DVC_SHIM_SOURCE, encoding="utf-8")
     shim_path = bin_dir / "dvc"
     exe = python_exe or sys.executable
-    shim_path.write_text(_DVC_SHIM_SOURCE.format(python_exe=exe), encoding="utf-8")
+    shim_path.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(exe)} {shlex.quote(str(shim_py))} \"$@\"\n",
+        encoding="utf-8",
+    )
     shim_path.chmod(shim_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return shim_path
 
@@ -659,7 +692,12 @@ def create_canary_repo(
     with_git_commit: bool = True,
 ) -> Path:
     """Create a disposable initialized Mycelium canary scientific repository."""
-    target = Path(target_dir).resolve()
+    raw_target = Path(target_dir).expanduser()
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to populate symlink target: {raw_target}")
+    if raw_target.exists() and not raw_target.is_dir():
+        raise ValueError(f"Refusing to populate non-directory target: {raw_target}")
+    target = raw_target.resolve()
     if target.exists() and any(target.iterdir()):
         raise ValueError(f"Refusing to populate non-empty directory: {target}")
     target.mkdir(parents=True, exist_ok=True)
@@ -668,6 +706,7 @@ def create_canary_repo(
     subprocess.run(["git", "init", "-q", str(target)], check=True)
     subprocess.run(["git", "-C", str(target), "config", "user.email", "canary@example.invalid"], check=True)
     subprocess.run(["git", "-C", str(target), "config", "user.name", "Mycelium Canary"], check=True)
+    subprocess.run(["git", "-C", str(target), "config", "commit.gpgsign", "false"], check=True)
 
     # Initialize Mycelium living layer + helper launcher via real init_repo.py.
     subprocess.run(
@@ -680,6 +719,12 @@ def create_canary_repo(
         (target / ".mycelium" / "plugin-root").write_text(
             f"{Path(plugin_root).resolve()}\n", encoding="utf-8"
         )
+
+    # Minimal real-DVC repo marker so real `dvc repro` works cleanly during live canary audits.
+    dvc_dir = target / ".dvc"
+    dvc_dir.mkdir(parents=True, exist_ok=True)
+    (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
+    (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
 
     # Workflow choice: DVC.
     (target / ".living" / "workflow.json").write_text(

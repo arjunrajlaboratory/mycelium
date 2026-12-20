@@ -47,9 +47,14 @@ SUPPORTED_EVENT_TYPES = frozenset(
 ALLOWED_EXPECTATION_KEYS = frozenset(
     {
         "stop_decisions",
+        "expected_manifest_count",
         "max_skips",
         "required_skip_reasons",
         "required_skip_details",
+        "required_scripts",
+        "required_overlap_scripts",
+        "require_declared_steps_matches_run",
+        "min_post_action_protocols",
         "forbid_helper_skips",
         "forbid_helper_actions",
         "forbid_redacted_summary_paths",
@@ -59,6 +64,21 @@ ALLOWED_EXPECTATION_KEYS = frozenset(
         "require_zero_inline_note_hashes",
         "max_declared_steps_reminders",
         "require_completed_registry",
+    }
+)
+_SESSION_ID_RX = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_STRIPPED_ENV_VARS = frozenset(
+    {
+        "MYCELIUM_STATE_DIR",
+        "MYCELIUM_SHARED_STATE_DIR",
+        "MYCELIUM__INHERITED_SHARED_STATE_DIR",
+        "MYCELIUM_GLOBAL_KNOWLEDGE_DIR",
+        "MYCELIUM_PLUGIN_ROOT",
+        "MYCELIUM_DATA_HELPER",
+        "MYCELIUM_DATA_EXTRACTOR",
+        "MYCELIUM_IO_OBSERVER",
+        "MYCELIUM_STOP_NO_CONTINUATION",
+        "CODEX_HOME",
     }
 )
 
@@ -107,22 +127,26 @@ def _bash_bin() -> str:
 
 
 def _prep_shim_path(shim_bin: Path, base_path: str) -> str:
-    """Prepend shim_bin, sys.executable's python3 bin dir (or exec shim fallback), and Bash >= 4 dir."""
+    """Always install a python3 exec shim pinning sys.executable and prepend shim + bash dirs."""
     shim_bin.mkdir(parents=True, exist_ok=True)
+    py_shim = shim_bin / "python3"
+    py_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+    py_shim.chmod(0o755)
     parts = [str(shim_bin)]
-    exe_dir = Path(sys.executable).parent
-    if (exe_dir / "python3").is_file():
-        parts.append(str(exe_dir))
-    else:
-        py_shim = shim_bin / "python3"
-        py_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
-        py_shim.chmod(0o755)
     bash = _bash_bin()
     if os.path.isabs(bash):
         parts.append(str(Path(bash).parent))
     if base_path:
         parts.append(base_path)
     return os.pathsep.join(parts)
+
+
+def _validate_session_id(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str) or raw in (".", "..") or not _SESSION_ID_RX.fullmatch(raw):
+        raise TraceValidationError(
+            f"{field_name}: invalid session_id {raw!r} (must match ^[A-Za-z0-9._-]{{1,128}}$)"
+        )
+    return raw
 
 
 def _validate_rel_path(raw: Any, field_name: str) -> str:
@@ -168,9 +192,7 @@ def validate_trace(doc: Any) -> dict[str, Any]:
         etype = ev.get("type")
         if etype not in SUPPORTED_EVENT_TYPES:
             raise TraceValidationError(f"events[{idx}].type={etype!r} is unsupported")
-        sid = ev.get("session_id")
-        if not isinstance(sid, str) or not sid.strip():
-            raise TraceValidationError(f"events[{idx}].session_id must be a non-empty string")
+        _validate_session_id(ev.get("session_id"), f"events[{idx}].session_id")
         if etype == "bash":
             if not isinstance(ev.get("command"), str) or not ev["command"].strip():
                 raise TraceValidationError(f"events[{idx}].command must be a non-empty string")
@@ -185,8 +207,14 @@ def validate_trace(doc: Any) -> dict[str, Any]:
                     raise TraceValidationError(f"events[{idx}].{k} must be a non-empty string")
         if etype in ("edit", "read"):
             _validate_rel_path(ev.get("path"), f"events[{idx}].path")
-            if etype == "edit" and not ("content" in ev or "append" in ev):
-                raise TraceValidationError(f"events[{idx}] edit requires 'content' or 'append'")
+            if etype == "edit":
+                if not ("content" in ev or "append" in ev):
+                    raise TraceValidationError(f"events[{idx}] edit requires 'content' or 'append'")
+                for k in ("content", "append"):
+                    if k in ev and not isinstance(ev[k], str):
+                        raise TraceValidationError(f"events[{idx}].{k} must be a string")
+        if etype == "write_handoff" and "content" in ev and not isinstance(ev["content"], str):
+            raise TraceValidationError(f"events[{idx}].content must be a string")
 
     expectations = doc.get("expectations", {})
     if not isinstance(expectations, dict):
@@ -194,6 +222,17 @@ def validate_trace(doc: Any) -> dict[str, Any]:
     unknown = set(expectations) - ALLOWED_EXPECTATION_KEYS
     if unknown:
         raise TraceValidationError(f"Unknown expectation key(s): {sorted(unknown)}")
+    for idx, spec in enumerate(expectations.get("stop_decisions", [])):
+        if not isinstance(spec, dict):
+            raise TraceValidationError(f"expectations.stop_decisions[{idx}] must be an object")
+        _validate_session_id(spec.get("session_id"), f"expectations.stop_decisions[{idx}].session_id")
+        s_idx = spec.get("index")
+        if not isinstance(s_idx, int) or isinstance(s_idx, bool) or s_idx < 0:
+            raise TraceValidationError(f"expectations.stop_decisions[{idx}].index must be a non-negative int")
+        if spec.get("decision") not in ("accept", "block"):
+            raise TraceValidationError(
+                f"expectations.stop_decisions[{idx}].decision must be 'accept' or 'block'"
+            )
     return doc
 
 
@@ -203,6 +242,7 @@ def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: 
         ["git", "init", "-q", "-b", "main"],
         ["git", "config", "user.name", "Trace Replay"],
         ["git", "config", "user.email", "replay@example.org"],
+        ["git", "config", "commit.gpgsign", "false"],
     ):
         subprocess.run(args, cwd=str(repo_dir), check=True, capture_output=True, text=True)
 
@@ -215,6 +255,8 @@ def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: 
     )
     if init_proc.returncode != 0:
         raise RuntimeError(f"init_repo.py failed: {init_proc.stdout}\n{init_proc.stderr}")
+
+    (repo_dir / ".mycelium" / "plugin-root").write_text(f"{plugin_root}\n", encoding="utf-8")
 
     for rel, text in repo_files.items():
         dst = repo_dir / rel
@@ -234,23 +276,29 @@ def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: 
 class _TraceDriver:
     """Runs trace events through real Mycelium hooks using captured host envelopes."""
 
-    def __init__(self, host: str, repo: Path, work_dir: Path, shim_bin: Path) -> None:
+    def __init__(
+        self, host: str, repo: Path, work_dir: Path, shim_bin: Path, plugin_root: Path
+    ) -> None:
         self.host = host
-        self.repo = repo
+        self.repo = repo.resolve()
+        self.work_dir = work_dir.resolve()
+        self.hooks_dir = plugin_root.resolve() / "skills" / "core" / "hooks"
         self.bash = _bash_bin()
         self._seq = 0
+        self._turn_seq: dict[str, int] = {}
         self.declared_steps_reminders = 0
+        self.post_action_protocols = 0
+        self.had_observed_call = False
+        self.helper_observation_ids: set[str] = set()
         self.stop_results: dict[str, list[dict[str, Any]]] = {}
         self.vars: dict[str, str] = {}
+        self._transcripts: dict[str, Path] = {}
 
         if host == "codex":
-            codex_home = (work_dir / "codex-home").resolve()
-            self.transcript = codex_home / "sessions" / "2026" / "12" / "20" / "rollout-replay.jsonl"
-            self.transcript.parent.mkdir(parents=True, exist_ok=True)
+            self._codex_home: Path | None = (self.work_dir / "codex-home").resolve()
+            (self._codex_home / "sessions" / "2026" / "12" / "20").mkdir(parents=True, exist_ok=True)
         else:
-            codex_home = None
-            self.transcript = work_dir / f"{host}-transcript.jsonl"
-        self.transcript.write_text("", encoding="utf-8")
+            self._codex_home = None
 
         self.claude_tpl = json.loads(
             (TESTDATA_DIR / "claude-2.1.325-tool-hooks.json").read_text(encoding="utf-8")
@@ -259,21 +307,32 @@ class _TraceDriver:
             (TESTDATA_DIR / "codex-0.171-posttooluse-bash.json").read_text(encoding="utf-8")
         )
 
-        self.env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("MYCELIUM_STATE_DIR", "MYCELIUM_SHARED_STATE_DIR", "MYCELIUM__INHERITED_SHARED_STATE_DIR")
-        }
+        self.env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_VARS}
         self.env.update(
             {
                 "PATH": _prep_shim_path(shim_bin, os.environ.get("PATH", "")),
                 "MYCELIUM_HOOK_HOST": host,
-                "MYCELIUM_KNOWLEDGE_DIR": str(work_dir / "knowledge"),
+                "MYCELIUM_KNOWLEDGE_DIR": str(self.work_dir / "knowledge"),
                 "MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1",
             }
         )
-        if codex_home is not None:
-            self.env["CODEX_HOME"] = str(codex_home)
+        if self._codex_home is not None:
+            self.env["CODEX_HOME"] = str(self._codex_home)
+
+    def _transcript_for(self, sid: str) -> Path:
+        path = self._transcripts.get(sid)
+        if path is None:
+            if self._codex_home is not None:
+                path = self._codex_home / "sessions" / "2026" / "12" / "20" / f"rollout-{sid}.jsonl"
+            else:
+                path = self.work_dir / f"{self.host}-{sid}-transcript.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+            self._transcripts[sid] = path
+        return path
+
+    def _turn_id(self, sid: str) -> str:
+        return f"turn-{self._turn_seq.get(sid, 1)}"
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
@@ -287,7 +346,7 @@ class _TraceDriver:
 
     def _run_hook(self, hook_name: str, payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [self.bash, str(HOOKS_DIR / hook_name)],
+            [self.bash, str(self.hooks_dir / hook_name)],
             cwd=str(self.repo),
             input=json.dumps(payload),
             text=True,
@@ -310,15 +369,16 @@ class _TraceDriver:
         item["payload"]["item"]["parsed_cmd"] = [{"type": "unknown", "cmd": cmd}]
         item["payload"]["item"]["status"] = "completed" if exit_code == 0 else "failed"
         item["payload"]["item"]["exit_code"] = exit_code
-        with self.transcript.open("a", encoding="utf-8") as handle:
+        with self._transcript_for(sid).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(item) + "\n")
 
     def _bash_pre_payload(self, sid: str, cmd: str, call_id: str, turn_id: str) -> dict[str, Any]:
+        transcript = self._transcript_for(sid)
         if self.host == "claude":
             p = copy.deepcopy(self.claude_tpl["bash_pre"])
             p["session_id"] = sid
             p["cwd"] = str(self.repo)
-            p["transcript_path"] = str(self.transcript)
+            p["transcript_path"] = str(transcript)
             p["tool_use_id"] = call_id
             p["tool_input"] = {"command": cmd, "description": "Trace replay command"}
             return p
@@ -331,18 +391,19 @@ class _TraceDriver:
             "tool_input": {"command": cmd},
             "tool_name": "Bash",
             "tool_use_id": call_id,
-            "transcript_path": str(self.transcript),
+            "transcript_path": str(transcript),
             "turn_id": turn_id,
         }
 
     def _bash_post_payload(
         self, sid: str, cmd: str, call_id: str, turn_id: str, exit_code: int, stdout: str, stderr: str
     ) -> dict[str, Any]:
+        transcript = self._transcript_for(sid)
         if self.host == "claude":
             p = copy.deepcopy(self.claude_tpl["bash_post"])
             p["session_id"] = sid
             p["cwd"] = str(self.repo)
-            p["transcript_path"] = str(self.transcript)
+            p["transcript_path"] = str(transcript)
             p["tool_use_id"] = call_id
             p["tool_input"] = {"command": cmd, "description": "Trace replay command"}
             p["tool_response"] = {
@@ -364,7 +425,7 @@ class _TraceDriver:
             "tool_name": "Bash",
             "tool_response": stdout,
             "tool_use_id": call_id,
-            "transcript_path": str(self.transcript),
+            "transcript_path": str(transcript),
             "turn_id": turn_id,
         }
 
@@ -379,6 +440,8 @@ class _TraceDriver:
             raise RuntimeError(f"mycelium-post-action.sh failed: {pa.stderr}")
         if pa.stdout.strip():
             ctx = json.loads(pa.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+            if "MYCELIUM POST-ACTION PROTOCOL:" in ctx:
+                self.post_action_protocols += 1
             if "DECLARED STEPS:" in ctx:
                 self.declared_steps_reminders += 1
         dt = self._run_hook("mycelium-data-tracker.sh", post_payload)
@@ -397,7 +460,7 @@ class _TraceDriver:
                     "cwd": str(self.repo),
                     "hook_event_name": "SessionStart",
                     "source": ev.get("source", "startup"),
-                    "transcript_path": str(self.transcript),
+                    "transcript_path": str(self._transcript_for(sid)),
                 },
             )
             if res.returncode != 0:
@@ -407,7 +470,10 @@ class _TraceDriver:
         if etype == "bash":
             cmd = self._expand(ev["command"])
             call_id = self._next_id("bash")
-            turn_id = f"turn-{self._seq}"
+            turn_id = self._turn_id(sid)
+            self.had_observed_call = True
+            if ".mycelium/helper.py" in cmd:
+                self.helper_observation_ids.add(f"{self.host}:{call_id}")
             pre = self._run_hook("mycelium-io-observer.sh", self._bash_pre_payload(sid, cmd, call_id, turn_id))
             if pre.returncode != 0:
                 raise RuntimeError(f"mycelium-io-observer.sh (Pre) failed: {pre.stderr}")
@@ -440,11 +506,13 @@ class _TraceDriver:
             cmd_a = self._expand(ev["command_a"])
             cmd_b = self._expand(ev["command_b"])
             id_a = self._next_id("bash")
-            turn_a = f"turn-{self._seq}"
             id_b = self._next_id("bash")
-            turn_b = f"turn-{self._seq}"
-            for cid, turn, cmd in ((id_a, turn_a, cmd_a), (id_b, turn_b, cmd_b)):
-                pre = self._run_hook("mycelium-io-observer.sh", self._bash_pre_payload(sid, cmd, cid, turn))
+            turn_id = self._turn_id(sid)
+            self.had_observed_call = True
+            for cid, cmd in ((id_a, cmd_a), (id_b, cmd_b)):
+                if ".mycelium/helper.py" in cmd:
+                    self.helper_observation_ids.add(f"{self.host}:{cid}")
+                pre = self._run_hook("mycelium-io-observer.sh", self._bash_pre_payload(sid, cmd, cid, turn_id))
                 if pre.returncode != 0:
                     raise RuntimeError(f"mycelium-io-observer.sh (Pre overlap) failed: {pre.stderr}")
             proc_a = subprocess.run(
@@ -457,24 +525,27 @@ class _TraceDriver:
                 raise RuntimeError(f"Overlap command_a failed ({proc_a.returncode}): {proc_a.stderr}")
             if proc_b.returncode != 0:
                 raise RuntimeError(f"Overlap command_b failed ({proc_b.returncode}): {proc_b.stderr}")
-            self._finish_bash_post(sid, cmd_a, id_a, turn_a, proc_a)
-            self._finish_bash_post(sid, cmd_b, id_b, turn_b, proc_b)
+            self._finish_bash_post(sid, cmd_a, id_a, turn_id, proc_a)
+            self._finish_bash_post(sid, cmd_b, id_b, turn_id, proc_b)
             return
 
         if etype == "edit":
             rel = ev["path"]
             target = self.repo / rel
             call_id = self._next_id("edit")
+            self.had_observed_call = True
+            existed = target.exists()
             if "append" in ev:
                 existing = target.read_text(encoding="utf-8") if target.is_file() else ""
                 new_text = existing + ev["append"]
             else:
                 new_text = ev["content"]
+            patch_verb = "Update" if existed else "Add"
             tool_name = "Write" if self.host == "claude" else "apply_patch"
             tool_input = (
                 {"file_path": str(target), "content": new_text}
                 if self.host == "claude"
-                else {"input": f"*** Begin Patch\n*** Update File: {rel}\n*** End Patch\n"}
+                else {"command": f"*** Begin Patch\n*** {patch_verb} File: {rel}\n*** End Patch\n"}
             )
             pre_payload = {
                 "session_id": sid,
@@ -483,7 +554,7 @@ class _TraceDriver:
                 "tool_name": tool_name,
                 "tool_input": tool_input,
                 "tool_use_id": call_id,
-                "transcript_path": str(self.transcript),
+                "transcript_path": str(self._transcript_for(sid)),
             }
             if self._run_hook("mycelium-io-observer.sh", pre_payload).returncode != 0:
                 raise RuntimeError("mycelium-io-observer.sh (Pre edit) failed")
@@ -515,8 +586,13 @@ class _TraceDriver:
             return
 
         if etype == "write_handoff":
-            run_dir = self.repo / ".mycelium" / "run" / self.host / sid
+            _validate_session_id(sid, "write_handoff.session_id")
+            host_run_root = self.repo / ".mycelium" / "run" / self.host
+            host_run_root.mkdir(parents=True, exist_ok=True)
+            run_dir = host_run_root / sid
             run_dir.mkdir(parents=True, exist_ok=True)
+            if not os.path.samefile(run_dir.parent, host_run_root):
+                raise TraceValidationError(f"Unsafe write_handoff run_dir for session_id={sid!r}")
             (run_dir / "last-session.md").write_text(ev.get("content", _DEFAULT_HANDOFF), encoding="utf-8")
             return
 
@@ -526,13 +602,14 @@ class _TraceDriver:
                 "cwd": str(self.repo),
                 "hook_event_name": "Stop",
                 "stop_hook_active": bool(ev.get("retry", False)),
-                "transcript_path": str(self.transcript),
+                "transcript_path": str(self._transcript_for(sid)),
             }
             res = self._run_hook("mycelium-stop-check.sh", payload)
             if res.returncode != 0:
                 raise RuntimeError(f"mycelium-stop-check.sh failed: {res.stderr}")
             parsed = json.loads(res.stdout) if res.stdout.strip() else {}
             self.stop_results.setdefault(sid, []).append(parsed)
+            self._turn_seq[sid] = self._turn_seq.get(sid, 1) + 1
             var_name = ev.get("record_stop_command_as")
             if var_name and parsed.get("reason"):
                 cmds = re.findall(r"`([^`]*)`", parsed["reason"])
@@ -551,6 +628,14 @@ def _is_helper_script(script_text: str) -> bool:
     return len(parts) >= 2 and parts[-2:] == (".mycelium", "helper.py")
 
 
+def _script_matches_suffix(script_text: str, suffix: str) -> bool:
+    if not script_text:
+        return False
+    s_parts = Path(script_text).parts
+    t_parts = Path(suffix).parts
+    return bool(t_parts) and len(s_parts) >= len(t_parts) and s_parts[-len(t_parts):] == t_parts
+
+
 def _evaluate_expectations(
     repo: Path,
     driver: _TraceDriver,
@@ -559,11 +644,20 @@ def _evaluate_expectations(
     failures: list[str] = []
     metrics: dict[str, Any] = {
         "declared_steps_reminders": driver.declared_steps_reminders,
+        "post_action_protocols": driver.post_action_protocols,
         "stop_decisions": {
             sid: [r.get("decision", "accept") for r in rows]
             for sid, rows in driver.stop_results.items()
         },
     }
+
+    # Unconditionally enforce MYCELIUM_REQUIRE_JSONSCHEMA=1 regardless of manifest count.
+    jsonschema_mod: Any = None
+    try:
+        import jsonschema as jsonschema_mod  # type: ignore[import-not-found]
+    except ImportError:
+        if os.environ.get("MYCELIUM_REQUIRE_JSONSCHEMA") == "1":
+            failures.append("jsonschema is required by MYCELIUM_REQUIRE_JSONSCHEMA=1")
 
     for spec in expectations.get("stop_decisions", []):
         sid = spec["session_id"]
@@ -613,33 +707,52 @@ def _evaluate_expectations(
                 f"declared_steps_reminders={driver.declared_steps_reminders} exceeds max {limit}"
             )
 
-    dl_dir = repo / ".living" / "log" / "data-lineage"
-    manifests = sorted(dl_dir.glob("*.json")) if dl_dir.is_dir() else []
-    metrics["manifest_count"] = len(manifests)
-    manifest: dict[str, Any] | None = None
-    if manifests:
-        manifest = json.loads(manifests[-1].read_text(encoding="utf-8"))
-        try:
-            import jsonschema  # type: ignore[import-not-found]
-        except ImportError:
-            if os.environ.get("MYCELIUM_REQUIRE_JSONSCHEMA") == "1":
-                failures.append("jsonschema is required by MYCELIUM_REQUIRE_JSONSCHEMA=1")
-        else:
-            schema = json.loads(PROVENANCE_SCHEMA.read_text(encoding="utf-8"))
-            try:
-                jsonschema.Draft202012Validator(
-                    {"$ref": "#/$defs/manifest_v2", "$defs": schema["$defs"]}
-                ).validate(manifest)
-            except Exception as exc:
-                failures.append(f"manifest schema validation failed: {exc}")
-        if manifest.get("schema") != "mycelium.data_lineage.manifest.v2":
-            failures.append(f"unexpected manifest schema: {manifest.get('schema')!r}")
+    if "min_post_action_protocols" in expectations:
+        floor = int(expectations["min_post_action_protocols"])
+        if driver.post_action_protocols < floor:
+            failures.append(
+                f"post_action_protocols={driver.post_action_protocols} below min {floor}"
+            )
 
-    skips = (manifest or {}).get("skipped") or []
-    actions = (manifest or {}).get("actions") or []
+    dl_dir = repo / ".living" / "log" / "data-lineage"
+    manifest_paths = sorted(dl_dir.glob("*.json")) if dl_dir.is_dir() else []
+    metrics["manifest_count"] = len(manifest_paths)
+
+    if "expected_manifest_count" in expectations:
+        exp_count = int(expectations["expected_manifest_count"])
+        if len(manifest_paths) != exp_count:
+            failures.append(
+                f"expected_manifest_count={exp_count}, found {len(manifest_paths)}: {[p.name for p in manifest_paths]}"
+            )
+
+    manifests: list[dict[str, Any]] = []
+    schema_validator = None
+    if jsonschema_mod is not None:
+        schema = json.loads(PROVENANCE_SCHEMA.read_text(encoding="utf-8"))
+        schema_validator = jsonschema_mod.Draft202012Validator(
+            {"$ref": "#/$defs/manifest_v2", "$defs": schema["$defs"]}
+        )
+    for mp in manifest_paths:
+        m_doc = json.loads(mp.read_text(encoding="utf-8"))
+        manifests.append(m_doc)
+        if schema_validator is not None:
+            try:
+                schema_validator.validate(m_doc)
+            except Exception as exc:
+                failures.append(f"manifest {mp.name} schema validation failed: {exc}")
+        if m_doc.get("schema") != "mycelium.data_lineage.manifest.v2":
+            failures.append(f"manifest {mp.name} unexpected schema: {m_doc.get('schema')!r}")
+
+    skips = [s for m in manifests for s in (m.get("skipped") or [])]
+    actions = [a for m in manifests for a in (m.get("actions") or [])]
+    observations = [o for m in manifests for o in (m.get("observations") or [])]
     metrics["skip_count"] = len(skips)
     metrics["skip_reasons"] = sorted({str(s.get("skip_reason") or "") for s in skips})
     metrics["action_count"] = len(actions)
+    metrics["observation_count"] = len(observations)
+
+    if expectations.get("expected_manifest_count", 0) > 0 and driver.had_observed_call and not observations:
+        failures.append("expected non-empty observations in flushed manifest(s), got 0")
 
     if "max_skips" in expectations and len(skips) > int(expectations["max_skips"]):
         failures.append(f"skip_count={len(skips)} exceeds max_skips={expectations['max_skips']}: {skips}")
@@ -652,8 +765,45 @@ def _evaluate_expectations(
         if not any(req_detail in str(s.get("detail") or "") for s in skips):
             failures.append(f"expected skip detail {req_detail!r} not found in skipped={skips}")
 
+    for req_script in expectations.get("required_scripts", []):
+        if not any(_script_matches_suffix(str(a.get("script") or ""), req_script) for a in actions):
+            failures.append(
+                f"required script {req_script!r} not found in actions={[a.get('script') for a in actions]}"
+            )
+
+    for req_ov in expectations.get("required_overlap_scripts", []):
+        if not any(
+            _script_matches_suffix(str(a.get("script") or ""), req_ov)
+            and a.get("observation_status") == "overlap"
+            for a in actions
+        ):
+            failures.append(
+                f"required overlap script {req_ov!r} not found with observation_status='overlap' "
+                f"in actions={[(a.get('script'), a.get('observation_status')) for a in actions]}"
+            )
+
     if expectations.get("forbid_helper_skips"):
-        helper_skips = [s for s in skips if ".mycelium/helper.py" in str(s.get("bash_cmd") or "")]
+        # Note: committed manifest skips redact bash_cmd under allowlist-v1 (replacing
+        # .mycelium/helper.py with <v>), so match via tracked helper observation_ids
+        # and raw archived skip lines in addition to any unredacted bash_cmd.
+        helper_skips = [
+            s
+            for s in skips
+            if (s.get("observation_id") in driver.helper_observation_ids)
+            or (".mycelium/helper.py" in str(s.get("bash_cmd") or ""))
+        ]
+        run_root = repo / ".mycelium" / "run"
+        if run_root.is_dir():
+            for archive in run_root.rglob("mycelium-data-events.tmp.archive"):
+                for raw in archive.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not raw.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if rec.get("kind") == "skip" and ".mycelium/helper.py" in str(rec.get("bash_cmd") or ""):
+                        helper_skips.append(rec)
         if helper_skips:
             failures.append(f"unexpected skips on .mycelium/helper.py commands: {helper_skips}")
 
@@ -662,16 +812,17 @@ def _evaluate_expectations(
         if helper_actions:
             failures.append(f"unexpected .mycelium/helper.py entries in actions: {helper_actions}")
 
-    if expectations.get("forbid_redacted_summary_paths") and manifest is not None:
-        summary = manifest.get("summary") or {}
-        for bucket in ("unique_inputs", "unique_outputs"):
-            bad = [
-                item
-                for item in (summary.get(bucket) or [])
-                if item.get("path") in ("<v>", "<redacted>")
-            ]
-            if bad:
-                failures.append(f"redacted placeholder leaked into summary.{bucket}: {bad}")
+    if expectations.get("forbid_redacted_summary_paths"):
+        for m_doc in manifests:
+            summary = m_doc.get("summary") or {}
+            for bucket in ("unique_inputs", "unique_outputs"):
+                bad = [
+                    item
+                    for item in (summary.get(bucket) or [])
+                    if item.get("path") in ("<v>", "<redacted>")
+                ]
+                if bad:
+                    failures.append(f"redacted placeholder leaked into summary.{bucket}: {bad}")
 
     if expectations.get("require_redacted_action_io_exercised"):
         has_redacted = any(
@@ -684,6 +835,25 @@ def _evaluate_expectations(
             failures.append(
                 "require_redacted_action_io_exercised: no action had a redacted `<v>` input/output"
             )
+
+    if expectations.get("require_declared_steps_matches_run"):
+        decl_dir = repo / ".living" / "log" / "declared-steps" / "dvc"
+        decl_files = sorted(decl_dir.glob("*.json")) if decl_dir.is_dir() else []
+        if not decl_files:
+            failures.append(f"require_declared_steps_matches_run: no JSON files in {decl_dir}")
+        else:
+            steps = [s for p in decl_files for s in (json.loads(p.read_text(encoding="utf-8")).get("steps") or [])]
+            out_statuses = [o.get("hash_status") for s in steps for o in (s.get("outputs") or [])]
+            param_statuses = [
+                i.get("hash_status")
+                for s in steps
+                for i in (s.get("inputs") or [])
+                if str(i.get("path") or "").endswith("params.yaml")
+            ]
+            if not steps or not out_statuses or not all(st == "matches-run" for st in out_statuses):
+                failures.append(f"declared steps outputs not all matches-run: {out_statuses}")
+            if not param_statuses or not all(st == "params-match" for st in param_statuses):
+                failures.append(f"declared steps params not all params-match: {param_statuses}")
 
     if expectations.get("require_io_notes_empty"):
         notes_dir = repo / ".mycelium" / "io" / "notes"
@@ -703,10 +873,14 @@ def _evaluate_expectations(
 
     if expectations.get("require_zero_inline_note_hashes"):
         journal = repo / ".mycelium" / "io" / "calls.ndjson"
-        if journal.is_file():
-            for lineno, raw in enumerate(journal.read_text(encoding="utf-8").splitlines(), 1):
-                if not raw.strip():
-                    continue
+        if driver.had_observed_call and not journal.is_file():
+            failures.append("require_zero_inline_note_hashes: observer journal calls.ndjson missing")
+        elif journal.is_file():
+            lines = [raw for raw in journal.read_text(encoding="utf-8").splitlines() if raw.strip()]
+            metrics["journal_records"] = len(lines)
+            if driver.had_observed_call and not lines:
+                failures.append("require_zero_inline_note_hashes: observer journal calls.ndjson is empty")
+            for lineno, raw in enumerate(lines, 1):
                 rec = json.loads(raw)
                 if "note_hashes" in rec:
                     failures.append(f"inline note_hashes found in calls.ndjson line {lineno}")
@@ -714,8 +888,12 @@ def _evaluate_expectations(
 
     if expectations.get("require_completed_registry"):
         reg = repo / ".living" / "log" / "LOG_REGISTRY.md"
-        if not reg.is_file() or "| complete |" not in reg.read_text(encoding="utf-8"):
-            failures.append("LOG_REGISTRY.md does not contain a finalized `| complete |` row")
+        if not reg.is_file():
+            failures.append("LOG_REGISTRY.md is missing")
+        else:
+            reg_text = reg.read_text(encoding="utf-8")
+            if reg_text.count("| complete |") != 1 or "| active |" in reg_text:
+                failures.append(f"LOG_REGISTRY.md not finalized exact-once as complete:\n{reg_text}")
 
     return failures, metrics
 
@@ -732,10 +910,10 @@ def replay_trace_dict(
     own_tmp: tempfile.TemporaryDirectory[str] | None = None
     if work_dir is None:
         own_tmp = tempfile.TemporaryDirectory(prefix="mycelium-trace-replay-")
-        base_dir = Path(own_tmp.name)
+        base_dir = Path(own_tmp.name).resolve()
     else:
-        base_dir = work_dir
-        base_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = work_dir.resolve()
 
     try:
         repo = base_dir / "repo"
@@ -745,7 +923,7 @@ def replay_trace_dict(
                 sys.path.insert(0, str(TOOLS_DIR))
             import canary_repo
 
-            canary_repo.create_canary_repo(repo, plugin_root=root_plugin)
+            repo = canary_repo.create_canary_repo(repo, plugin_root=root_plugin)
             if doc.get("dvc_enabled", True):
                 canary_repo.make_dvc_shim(shim_bin)
             extra_files = doc.get("repo_files") or {}
@@ -771,7 +949,7 @@ def replay_trace_dict(
 
                 canary_repo.make_dvc_shim(shim_bin)
 
-        driver = _TraceDriver(doc["host"], repo, base_dir, shim_bin)
+        driver = _TraceDriver(doc["host"], repo, base_dir, shim_bin, root_plugin)
         for ev in doc["events"]:
             driver.run_event(ev)
 

@@ -34,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     replaying real-world multi-event failure shapes (overlapping + yielded Codex
     calls, post-note Stop retry, dynamic shell-variable wrapper vs helper calls +
     `<v>` summary redaction, and Claude paired DVC export + subagent isolation)
-    through the real hooks in CI (`pytest -q tools`).
+    through the real hooks (parametrized in `test_e2e_full_lifecycle.py` for
+    parallel/sharded CI execution, with fast schema, negative, and CLI tests in
+    `tools/test_session_trace_replay.py`).
   - Adds `tools/canary_repo.py` (`create_canary_repo`, offline schema-2.0
     `make_dvc_shim`, and CLI `--target-dir` / `--print-prompt`) to generate a
     sub-2-second synthetic scientific repository for fast live-host

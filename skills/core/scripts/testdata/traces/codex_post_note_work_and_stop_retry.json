@@ -62,7 +62,11 @@
         "decision": "accept"
       }
     ],
+    "expected_manifest_count": 1,
     "max_skips": 0,
+    "required_scripts": [
+      "analysis/demo/postcheck.py"
+    ],
     "forbid_helper_skips": true,
     "forbid_helper_actions": true,
     "forbid_redacted_summary_paths": true,

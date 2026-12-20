@@ -47,7 +47,23 @@ import antigravity_hooks as ag  # noqa: E402
 import canary_repo  # noqa: E402
 import mycelium_helper as mh  # noqa: E402
 import review_report_meta as rrm  # noqa: E402
+import session_trace_replay as trace_replay  # noqa: E402
 import test_antigravity_app_native as ag_native  # noqa: E402
+
+_STRIPPED_ENV_VARS = frozenset(
+    {
+        "MYCELIUM_STATE_DIR",
+        "MYCELIUM_SHARED_STATE_DIR",
+        "MYCELIUM__INHERITED_SHARED_STATE_DIR",
+        "MYCELIUM_GLOBAL_KNOWLEDGE_DIR",
+        "MYCELIUM_PLUGIN_ROOT",
+        "MYCELIUM_DATA_HELPER",
+        "MYCELIUM_DATA_EXTRACTOR",
+        "MYCELIUM_IO_OBSERVER",
+        "MYCELIUM_STOP_NO_CONTINUATION",
+        "CODEX_HOME",
+    }
+)
 
 
 _VALID_HANDOFF = (
@@ -74,16 +90,12 @@ def _bash_bin() -> str:
 
 
 def _prep_shim_path(shim_bin: Path, base_path: str) -> str:
-    """Prepend shim_bin, sys.executable's python3 bin dir (or exec shim fallback), and Bash >= 4 dir."""
+    """Always install a python3 exec shim pinning sys.executable and prepend shim + bash dirs."""
     shim_bin.mkdir(parents=True, exist_ok=True)
+    py_shim = shim_bin / "python3"
+    py_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+    py_shim.chmod(0o755)
     parts = [str(shim_bin)]
-    exe_dir = Path(sys.executable).parent
-    if (exe_dir / "python3").is_file():
-        parts.append(str(exe_dir))
-    else:
-        py_shim = shim_bin / "python3"
-        py_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
-        py_shim.chmod(0o755)
     bash = _bash_bin()
     if os.path.isabs(bash):
         parts.append(str(Path(bash).parent))
@@ -101,7 +113,7 @@ def _write_clean_review_and_sidecar(repo: Path, snapshot: str) -> tuple[Path, Pa
         "# Review — canary — 2026-12-20\n\n"
         "**Scope**: full\n"
         f"**Claim ledger snapshot:** {snapshot}\n"
-        "**Sub-agents run**: 6 specialists in 4 sub-agents\n\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents\n\n"
         "## Findings\n\nNo findings.\n\n"
         "## Finding tally\n\n"
         "| Category | Major | Minor | Total |\n"
@@ -184,10 +196,8 @@ def _assert_flushed_invariants(
     # `03_postcheck.py` and DVC repro must be captured in flushed actions.
     scripts_seen = [str(a.get("script") or "") for a in (manifest.get("actions") or [])]
     assert any(s.endswith("03_postcheck.py") for s in scripts_seen), scripts_seen
-    assert any(
-        s.endswith("dvc.yaml") or str(a.get("inline_source") or "").startswith("# DVC")
-        for s, a in zip(scripts_seen, manifest.get("actions") or [])
-    ), manifest.get("actions")
+    assert any(s.endswith("dvc.yaml") for s in scripts_seen), scripts_seen
+    assert manifest.get("observations"), "Expected non-empty observer observations in flushed manifest"
 
     # Observer note sidecars must be 100% purged (0 live, 0 .done files; empty host subdirs allowed).
     notes_dir = repo / ".mycelium" / "io" / "notes"
@@ -201,14 +211,14 @@ def _assert_flushed_invariants(
         open_leftovers = [p for p in open_dir.rglob("*") if p.is_file() or p.is_symlink()]
         assert open_leftovers == [], f"Lingering io/open/ markers: {open_leftovers}"
 
-    # calls.ndjson must contain 0 inline note_hashes (sidecar-only architecture, PR #297).
+    # calls.ndjson must exist, be non-empty, and contain 0 inline note_hashes (sidecar-only, PR #297).
     journal = repo / ".mycelium" / "io" / "calls.ndjson"
-    if journal.is_file():
-        for lineno, raw in enumerate(journal.read_text(encoding="utf-8").splitlines(), 1):
-            if not raw.strip():
-                continue
-            rec = json.loads(raw)
-            assert "note_hashes" not in rec, (lineno, rec)
+    assert journal.is_file(), f"Missing observer journal: {journal}"
+    journal_lines = [raw for raw in journal.read_text(encoding="utf-8").splitlines() if raw.strip()]
+    assert journal_lines, "Observer journal calls.ndjson must be non-empty"
+    for lineno, raw in enumerate(journal_lines, 1):
+        rec = json.loads(raw)
+        assert "note_hashes" not in rec, (lineno, rec)
 
     # Shared resume handoff published with all five sections.
     shared_handoff = repo / ".mycelium" / "last-session.md"
@@ -223,9 +233,9 @@ def _assert_flushed_invariants(
     ):
         assert heading in handoff_text, (heading, handoff_text)
 
-    # LOG_REGISTRY.md finalized exact-once with complete status.
+    # LOG_REGISTRY.md finalized exact-once with complete status and no lingering active row.
     reg_text = (repo / ".living" / "log" / "LOG_REGISTRY.md").read_text(encoding="utf-8")
-    assert "| complete |" in reg_text, reg_text
+    assert reg_text.count("| complete |") == 1 and "| active |" not in reg_text, reg_text
 
     return manifest
 
@@ -235,17 +245,17 @@ class _HostEnvelopeDriver:
 
     def __init__(self, host: str, repo: Path, tmp_path: Path, shim_bin: Path) -> None:
         self.host = host
-        self.repo = repo
+        self.repo = repo.resolve()
+        self.tmp_path = tmp_path.resolve()
         self.bash = _bash_bin()
-        if host == "codex":
-            codex_home = (tmp_path / "codex-home").resolve()
-            self.transcript = codex_home / "sessions" / "2026" / "12" / "20" / "rollout-e2e.jsonl"
-            self.transcript.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            codex_home = None
-            self.transcript = tmp_path / f"{host}-transcript.jsonl"
-        self.transcript.write_text("", encoding="utf-8")
         self._call_seq = 0
+        self._turn_seq: dict[str, int] = {}
+        self._transcripts: dict[str, Path] = {}
+        if host == "codex":
+            self._codex_home: Path | None = (self.tmp_path / "codex-home").resolve()
+            (self._codex_home / "sessions" / "2026" / "12" / "20").mkdir(parents=True, exist_ok=True)
+        else:
+            self._codex_home = None
 
         self.claude_tpl = json.loads(
             (TESTDATA_DIR / "claude-2.1.325-tool-hooks.json").read_text(encoding="utf-8")
@@ -254,21 +264,32 @@ class _HostEnvelopeDriver:
             (TESTDATA_DIR / "codex-0.171-posttooluse-bash.json").read_text(encoding="utf-8")
         )
 
-        self.env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("MYCELIUM_STATE_DIR", "MYCELIUM_SHARED_STATE_DIR", "MYCELIUM__INHERITED_SHARED_STATE_DIR")
-        }
+        self.env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_VARS}
         self.env.update(
             {
                 "PATH": _prep_shim_path(shim_bin, os.environ.get("PATH", "")),
                 "MYCELIUM_HOOK_HOST": host,
-                "MYCELIUM_KNOWLEDGE_DIR": str(tmp_path / "knowledge"),
+                "MYCELIUM_KNOWLEDGE_DIR": str(self.tmp_path / "knowledge"),
                 "MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1",
             }
         )
-        if codex_home is not None:
-            self.env["CODEX_HOME"] = str(codex_home)
+        if self._codex_home is not None:
+            self.env["CODEX_HOME"] = str(self._codex_home)
+
+    def _transcript_for(self, sid: str) -> Path:
+        path = self._transcripts.get(sid)
+        if path is None:
+            if self._codex_home is not None:
+                path = self._codex_home / "sessions" / "2026" / "12" / "20" / f"rollout-{sid}.jsonl"
+            else:
+                path = self.tmp_path / f"{self.host}-{sid}-transcript.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+            self._transcripts[sid] = path
+        return path
+
+    def _turn_id(self, sid: str) -> str:
+        return f"turn-{self._turn_seq.get(sid, 1)}"
 
     def _next_call_id(self, prefix: str = "call") -> str:
         self._call_seq += 1
@@ -292,18 +313,19 @@ class _HostEnvelopeDriver:
             "cwd": str(self.repo),
             "hook_event_name": "SessionStart",
             "source": source,
-            "transcript_path": str(self.transcript),
+            "transcript_path": str(self._transcript_for(sid)),
         }
         res = self._run_hook("mycelium-health.sh", payload)
         assert res.returncode == 0, res.stderr
         return json.loads(res.stdout) if res.stdout.strip() else {}
 
     def _bash_pre_payload(self, sid: str, cmd: str, call_id: str) -> dict[str, Any]:
+        transcript = self._transcript_for(sid)
         if self.host == "claude":
             p = copy.deepcopy(self.claude_tpl["bash_pre"])
             p["session_id"] = sid
             p["cwd"] = str(self.repo)
-            p["transcript_path"] = str(self.transcript)
+            p["transcript_path"] = str(transcript)
             p["tool_use_id"] = call_id
             p["tool_input"] = {"command": cmd, "description": "E2E command"}
             return p
@@ -316,8 +338,8 @@ class _HostEnvelopeDriver:
             "tool_input": {"command": cmd},
             "tool_name": "Bash",
             "tool_use_id": call_id,
-            "transcript_path": str(self.transcript),
-            "turn_id": f"turn-{self._call_seq}",
+            "transcript_path": str(transcript),
+            "turn_id": self._turn_id(sid),
         }
 
     def _append_codex_item_completed(
@@ -326,24 +348,25 @@ class _HostEnvelopeDriver:
         item = copy.deepcopy(self.codex_tpl["transcript_item_completed"])
         item["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         item["payload"]["thread_id"] = sid
-        item["payload"]["turn_id"] = f"turn-{self._call_seq}"
+        item["payload"]["turn_id"] = self._turn_id(sid)
         item["payload"]["item"]["id"] = call_id
         item["payload"]["item"]["command"] = ["/bin/zsh", "-lc", cmd]
         item["payload"]["item"]["cwd"] = f"file://{self.repo}"
         item["payload"]["item"]["parsed_cmd"] = [{"type": "unknown", "cmd": cmd}]
         item["payload"]["item"]["status"] = "completed" if exit_code == 0 else "failed"
         item["payload"]["item"]["exit_code"] = exit_code
-        with self.transcript.open("a", encoding="utf-8") as handle:
+        with self._transcript_for(sid).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(item) + "\n")
 
     def _bash_post_payload(
         self, sid: str, cmd: str, call_id: str, exit_code: int, stdout: str, stderr: str
     ) -> dict[str, Any]:
+        transcript = self._transcript_for(sid)
         if self.host == "claude":
             p = copy.deepcopy(self.claude_tpl["bash_post"])
             p["session_id"] = sid
             p["cwd"] = str(self.repo)
-            p["transcript_path"] = str(self.transcript)
+            p["transcript_path"] = str(transcript)
             p["tool_use_id"] = call_id
             p["tool_input"] = {"command": cmd, "description": "E2E command"}
             p["tool_response"] = {
@@ -367,8 +390,8 @@ class _HostEnvelopeDriver:
             "tool_name": "Bash",
             "tool_response": stdout,
             "tool_use_id": call_id,
-            "transcript_path": str(self.transcript),
-            "turn_id": f"turn-{self._call_seq}",
+            "transcript_path": str(transcript),
+            "turn_id": self._turn_id(sid),
         }
 
     def run_bash_call(
@@ -416,11 +439,12 @@ class _HostEnvelopeDriver:
     def edit_file_call(self, sid: str, rel_path: str, content: str) -> None:
         call_id = self._next_call_id("edit")
         target = self.repo / rel_path
+        patch_verb = "Update" if target.exists() else "Add"
         tool_name = "Write" if self.host == "claude" else "apply_patch"
         tool_input = (
             {"file_path": str(target), "content": content}
             if self.host == "claude"
-            else {"input": f"*** Begin Patch\n*** Update File: {rel_path}\n*** End Patch\n"}
+            else {"command": f"*** Begin Patch\n*** {patch_verb} File: {rel_path}\n*** End Patch\n"}
         )
         pre_payload = {
             "session_id": sid,
@@ -429,7 +453,7 @@ class _HostEnvelopeDriver:
             "tool_name": tool_name,
             "tool_input": tool_input,
             "tool_use_id": call_id,
-            "transcript_path": str(self.transcript),
+            "transcript_path": str(self._transcript_for(sid)),
         }
         assert self._run_hook("mycelium-io-observer.sh", pre_payload).returncode == 0
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -459,10 +483,11 @@ class _HostEnvelopeDriver:
             "cwd": str(self.repo),
             "hook_event_name": "Stop",
             "stop_hook_active": retry,
-            "transcript_path": str(self.transcript),
+            "transcript_path": str(self._transcript_for(sid)),
         }
         res = self._run_hook("mycelium-stop-check.sh", payload)
         assert res.returncode == 0, res.stderr
+        self._turn_seq[sid] = self._turn_seq.get(sid, 1) + 1
         return json.loads(res.stdout) if res.stdout.strip() else {}
 
 
@@ -500,17 +525,38 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     assert "skills/core/scripts/record_living_entry.py" not in pa_ctx, pa_ctx
     assert "skills/core/scripts/upsert_registry_row.py" not in pa_ctx, pa_ctx
     assert "skills/core/scripts/upsert_table_row.py" not in pa_ctx, pa_ctx
-    # Confirm declared steps exported with matches-run hashes.
+    # Confirm declared steps exported for both stages with matches-run + params-match.
     decl_files = list((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
     assert len(decl_files) == 1
+    decl_doc = json.loads(decl_files[0].read_text(encoding="utf-8"))
+    assert sorted(s["step"] for s in decl_doc["steps"]) == ["fit", "qc"], decl_doc
+    out_statuses = [o["hash_status"] for s in decl_doc["steps"] for o in s["outputs"]]
+    assert out_statuses and all(st == "matches-run" for st in out_statuses), out_statuses
+    param_statuses = [
+        i["hash_status"]
+        for s in decl_doc["steps"]
+        for i in s["inputs"]
+        if str(i.get("path") or "").endswith("params.yaml")
+    ]
+    assert len(param_statuses) == 2 and all(st == "params-match" for st in param_statuses), param_statuses
 
     # 3. Full BioLean verification pipeline via `.mycelium/helper.py` with `export PATH=...` preamble.
-    driver.run_bash_call(
+    md_proc, _ = driver.run_bash_call(
         primary_sid,
         'export PATH="$PWD/.venv/bin:$PATH"; '
-        "python3 .mycelium/helper.py check_md_report analysis/canary/REPORT.md --check-sources --json && "
-        "python3 .mycelium/helper.py dataset_source_check check --repo . --strict analysis/canary/REPORT.md",
+        "python3 .mycelium/helper.py check_md_report analysis/canary/REPORT.md --check-sources --json",
     )
+    md_json = json.loads(md_proc.stdout)
+    assert md_json["summary"]["checked_spans"] == 4 and md_json["findings"] == [], md_json
+    src_proc, _ = driver.run_bash_call(
+        primary_sid,
+        'export PATH="$PWD/.venv/bin:$PATH"; '
+        "python3 .mycelium/helper.py dataset_source_check check --repo . --strict --json analysis/canary/REPORT.md",
+    )
+    src_json = json.loads(src_proc.stdout)
+    assert src_json["passed"] is True, src_json
+    assert src_json["source_files"] == ["data/metadata/synthetic_cohort/source.json"], src_json
+    assert src_json["checked_markdown"] == ["analysis/canary/REPORT.md"], src_json
     driver.run_bash_call(
         primary_sid,
         'export PATH="$PWD/.venv/bin:$PATH"; '
@@ -560,6 +606,10 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
         "- **Decision**: Keep 40/20 deterministic split certified in access.json.\n",
     )
     driver.run_bash_call(primary_sid, "python3 analysis/canary/scripts/03_postcheck.py")
+
+    # Yielded call from step 5 must STILL be open right before Stop (proving Stop's turn-end
+    # itself closes it rather than an earlier mid-turn PostToolUse).
+    assert any(open_session_dir.iterdir()), f"Expected yielded marker still open before Stop in {open_session_dir}"
 
     # First Stop MUST BLOCK because 03_postcheck.py ran AFTER the .living/ edit, and
     # MUST emit the verified `.mycelium/helper.py record_living_entry` command.
@@ -637,14 +687,13 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
 
 def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Full-stack Antigravity App E2E driving antigravity_hooks.dispatch() against REAL shell hooks."""
-    home = tmp_path / "home"
+    home = (tmp_path / "home").resolve()
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str(tmp_path / "knowledge"))
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str((tmp_path / "knowledge").resolve()))
     monkeypatch.setenv("MYCELIUM_KNOWLEDGE_AUDIT_WAIT", "1")
-    monkeypatch.delenv("MYCELIUM_STATE_DIR", raising=False)
-    monkeypatch.delenv("MYCELIUM_SHARED_STATE_DIR", raising=False)
-    monkeypatch.delenv("MYCELIUM__INHERITED_SHARED_STATE_DIR", raising=False)
+    for var in _STRIPPED_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
 
     repo = canary_repo.create_canary_repo(tmp_path / "canary-ag", plugin_root=PLUGIN_ROOT)
     shim_bin = tmp_path / "shim-ag"
@@ -882,3 +931,13 @@ def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: 
         _assert_flushed_invariants(repo, expect_zero_skips=True)
     finally:
         store.close()
+
+
+_CURATED_TRACE_FILES = trace_replay.discover_traces([trace_replay.TRACES_DIR])
+
+
+@pytest.mark.parametrize("trace_path", _CURATED_TRACE_FILES, ids=[p.stem for p in _CURATED_TRACE_FILES])
+def test_curated_session_trace_replay(trace_path: Path, tmp_path: Path) -> None:
+    """Replay every curated anonymized session trace through the real Claude/Codex hooks."""
+    res = trace_replay.replay_trace_file(trace_path, work_dir=tmp_path / trace_path.stem)
+    assert res.passed, f"{trace_path.name} failed:\n" + "\n".join(res.failures)
