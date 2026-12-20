@@ -13,11 +13,13 @@ Designed for two complementary uses:
 2. **Deterministic offline CI integration tests:**
    ``make_dvc_shim(bin_dir)`` writes a portable executable ``dvc`` wrapper
    outside the repository that executes ``dvc.yaml`` stages in topological
-   dependency order, removes pre-existing non-persistent stage outputs before
-   execution (preventing stale-output certification), and writes a schema-2.0
-   ``dvc.lock`` (real MD5s, file sizes, and flat dotted ``params.yaml``
-   snapshots) so offline tests exercise ``export_declared_steps.py dvc`` and
-   strict ``claim_ledger verify`` without requiring ``pip install dvc``.
+   dependency order, removes pre-existing non-persistent regular-file stage
+   outputs inside the repository before execution (preventing stale-output
+   certification while never touching directories or paths outside the repo),
+   and writes a schema-2.0 ``dvc.lock`` (real MD5s, file sizes, and flat dotted
+   ``params.yaml`` snapshots) so offline tests exercise
+   ``export_declared_steps.py dvc`` and strict ``claim_ledger verify`` without
+   requiring ``pip install dvc``.
 """
 
 from __future__ import annotations
@@ -26,7 +28,6 @@ import argparse
 import json
 import os
 import shlex
-import stat
 import subprocess
 import sys
 import tempfile
@@ -36,15 +37,13 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "core" / "scripts"
 
-_GIT_ENV_ALLOW_EXCLUDED_PREFIX = "GIT_"
-
 
 def _isolated_git_env(home_dir: Path) -> dict[str, str]:
     """Return a clean subprocess environment isolated from caller Git & HOME state."""
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(_GIT_ENV_ALLOW_EXCLUDED_PREFIX)
+        if not k.startswith("GIT_")
         and k
         not in (
             "MYCELIUM_PLUGIN_ROOT",
@@ -89,8 +88,9 @@ def _write_exclusive_file(path: Path, text: str, mode: int = 0o644) -> None:
 #   treated: 3 B1 / 7 B2), true batch-adjusted treated shift = +1.50, batch B2 offset = +0.80.
 #   * Crude unadjusted test difference = +1.82 (confounded by batch)
 #   * Pooled train+test difference != +1.50 (leaks train)
-#   * OLS `value ~ 1 + arm + batch` on held-out test recovers exact beta_arm = +1.50,
-#     beta_batch = +0.80, with tiny zero-mean within-cell noise so SE > 0 and p < 0.05.
+#   * OLS `value ~ 1 + arm + batch` on held-out test (n=20, p=3, df=17) recovers exact
+#     beta_arm = +1.50, beta_batch = +0.80, with tiny zero-mean within-cell noise so
+#     SE > 0 and two-sided Student-t p-value ~ 7.64e-23 < alpha (0.05).
 def _synthetic_cohort_csv() -> str:
     rows = ["cell_id,arm,batch,split,value"]
     cell = 0
@@ -247,8 +247,8 @@ if __name__ == "__main__":
 
 _SCRIPT_02_FIT = """\
 #!/usr/bin/env python3
-\"\"\"Stage 2: Fit batch-adjusted OLS (`arm + batch`) on the held-out test split
-and register values + access IDs.\"\"\"
+\"\"\"Stage 2: Fit batch-adjusted OLS (`arm + batch`) on the 20-cell held-out test split,
+compute finite-sample Student-t significance (df = n - p), and register values + access IDs.\"\"\"
 from __future__ import annotations
 
 import csv
@@ -316,7 +316,69 @@ def _invert_matrix(mat: list[list[float]]) -> list[list[float]]:
     return [row[n:] for row in aug]
 
 
-def _fit_ols(rows: list[dict[str, str]], covariates: list[str]) -> tuple[list[float], list[float], float]:
+def _betacf(a: float, b: float, x: float) -> float:
+    \"\"\"Modified Lentz continued fraction for regularized incomplete beta I_x(a, b).\"\"\"
+    fpmin = 1e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-14:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_two_sided_p(t_stat: float, df: int) -> float:
+    \"\"\"Exact two-sided Student-t p-value I_{df/(df+t^2)}(df/2, 1/2).\"\"\"
+    x = df / (df + t_stat * t_stat)
+    return _regularized_incomplete_beta(0.5 * df, 0.5, x)
+
+
+def _fit_ols(rows: list[dict[str, str]], covariates: list[str]) -> tuple[list[float], list[float], float, int]:
     design: list[list[float]] = []
     ys: list[float] = []
     for r in rows:
@@ -332,18 +394,20 @@ def _fit_ols(rows: list[dict[str, str]], covariates: list[str]) -> tuple[list[fl
         ys.append(float(r["value"]))
     p = len(design[0])
     n = len(design)
+    df = n - p
+    if df <= 0:
+        raise ValueError(f"Insufficient degrees of freedom: n={n}, p={p}")
     xtx = [[sum(design[i][a] * design[i][b] for i in range(n)) for b in range(p)] for a in range(p)]
     xty = [sum(design[i][a] * ys[i] for i in range(n)) for a in range(p)]
     inv = _invert_matrix(xtx)
     beta = [sum(inv[a][b] * xty[b] for b in range(p)) for a in range(p)]
     rss = sum((ys[i] - sum(design[i][a] * beta[a] for a in range(p))) ** 2 for i in range(n))
-    sigma2 = rss / max(1, n - p)
+    sigma2 = rss / df
     se = [math.sqrt(max(0.0, sigma2 * inv[a][a])) for a in range(p)]
     arm_idx = 1 + covariates.index("arm")
     t_stat = beta[arm_idx] / se[arm_idx] if se[arm_idx] > 0 else float("inf")
-    # Two-sided normal tail upper bound (conservative for large |t|).
-    p_value = math.erfc(abs(t_stat) / math.sqrt(2.0))
-    return beta, se, p_value
+    p_value = _student_t_two_sided_p(t_stat, df)
+    return beta, se, p_value, df
 
 
 def main() -> int:
@@ -357,8 +421,11 @@ def main() -> int:
     with clean_csv.open("r", encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
 
+    cohort_ids = [r["cell_id"] for r in rows]
     test_rows = [r for r in rows if r["split"] == "test"]
-    beta, _se, p_value = _fit_ols(test_rows, covariates_list)
+    fit_ids = [r["cell_id"] for r in test_rows]
+
+    beta, _se, p_value, df = _fit_ols(test_rows, covariates_list)
     arm_idx = 1 + covariates_list.index("arm")
     batch_idx = 1 + covariates_list.index("batch") if "batch" in covariates_list else None
     effect = round(beta[arm_idx], 4)
@@ -369,12 +436,12 @@ def main() -> int:
     crude_test_diff = round((sum(test_trt) / len(test_trt)) - (sum(test_ctrl) / len(test_ctrl)), 4)
 
     covariates = " + ".join(covariates_list)
-    fit_ids = [r["cell_id"] for r in rows]
 
     summary = {
         "n_cells": len(rows),
         "n_train": len(qc_summary["train_ids"]),
         "n_test": len(test_rows),
+        "df": df,
         "crude_test_diff": crude_test_diff,
         "effect_size": effect,
         "batch_effect": batch_effect,
@@ -399,6 +466,13 @@ def main() -> int:
         source=rv.snapshot_source(summary_path, locator={"key": "n_cells"}),
     )
     rv.register_value(
+        "n_test",
+        len(test_rows),
+        namespace="canary",
+        provenance="scripts/02_fit.py",
+        source=rv.snapshot_source(summary_path, locator={"key": "n_test"}),
+    )
+    rv.register_value(
         "effect_size",
         effect,
         namespace="canary",
@@ -420,6 +494,14 @@ def main() -> int:
         role="used",
         namespace="canary",
         source=rv.snapshot_source(OUT_DIR / "qc_summary.json"),
+    )
+    rv.record_ids(
+        "cohort_cells",
+        cohort_ids,
+        axis="row",
+        role="read",
+        namespace="canary",
+        source=rv.snapshot_source(clean_csv),
     )
     rv.record_ids(
         "fit_cells",
@@ -476,6 +558,7 @@ def main() -> int:
     summary = json.loads((OUT_DIR / "fit_summary.json").read_text(encoding="utf-8"))
     check = {
         "n_cells": summary["n_cells"],
+        "n_test": summary["n_test"],
         "effect_positive": summary["effect_size"] > 0,
         "significant": summary["significant"],
     }
@@ -507,11 +590,14 @@ def test_canary_effect_and_split_invariants() -> None:
     assert summary["n_cells"] == 60
     assert summary["n_train"] == 40
     assert summary["n_test"] == 20
+    assert summary["df"] == 17
     assert abs(summary["effect_size"] - 1.5) < 1e-4
     assert abs(summary["batch_effect"] - 0.8) < 1e-4
     # Confounded crude difference must differ from batch-adjusted OLS estimate.
     assert abs(summary["crude_test_diff"] - summary["effect_size"]) > 0.2
     assert summary["significant"] is True
+    # Exact two-sided Student-t p-value for df=17 is ~7.64e-23 (strictly positive, not normal underflow 0.0).
+    assert 1e-24 < summary["p_value"] < 1e-21, summary["p_value"]
     assert summary["p_value"] < summary["alpha"]
     assert set(qc["train_ids"]).isdisjoint(set(qc["test_ids"]))
     assert len(qc["train_ids"]) + len(qc["test_ids"]) == 60
@@ -528,7 +614,8 @@ _REPORT_MD = """\
 
 We analyzed the synthetic benchmark cohort from Smith et al. (2025) (GSE999001),
 containing <!-- val:n_cells -->60<!-- /val --> cells after QC (40 training,
-20 held-out test) at significance threshold <!-- param:qc.alpha -->0.05<!-- /param -->.
+<!-- val:n_test -->20<!-- /val --> held-out test) at significance threshold
+<!-- param:qc.alpha -->0.05<!-- /param -->.
 
 ## Methods
 
@@ -616,6 +703,13 @@ def _initial_claims_json() -> dict[str, Any]:
                         "kind": "same_set",
                         "records": [
                             "analysis/canary/outputs/access.json#qc_cells",
+                            "analysis/canary/outputs/access.json#cohort_cells",
+                        ],
+                    },
+                    {
+                        "kind": "same_set",
+                        "records": [
+                            "analysis/canary/outputs/access.json#test_cells",
                             "analysis/canary/outputs/access.json#fit_cells",
                         ],
                     },
@@ -626,8 +720,14 @@ def _initial_claims_json() -> dict[str, Any]:
                     },
                     {
                         "kind": "count_equals_value",
-                        "record": "analysis/canary/outputs/access.json#fit_cells",
+                        "record": "analysis/canary/outputs/access.json#cohort_cells",
                         "value_key": "n_cells",
+                        "field": "distinct",
+                    },
+                    {
+                        "kind": "count_equals_value",
+                        "record": "analysis/canary/outputs/access.json#fit_cells",
+                        "value_key": "n_test",
                         "field": "distinct",
                     },
                 ],
@@ -640,7 +740,9 @@ _DVC_SHIM_SOURCE = """\
 \"\"\"Deterministic offline DVC shim for CI E2E tests.
 
 Executes stages defined in ``dvc.yaml`` in topological dependency order,
-removes pre-existing non-persistent outputs before executing each stage
+preflights every stage working directory and output path for repository
+containment (no symlinks, no escapes, regular files only), removes
+pre-existing non-persistent regular-file outputs before executing each stage
 (matching real DVC ``repro`` so stale files cannot be certified as fresh),
 and writes a schema-2.0 ``dvc.lock`` with exact MD5 digests, byte sizes,
 and flat dotted ``params.yaml`` keys.
@@ -650,7 +752,6 @@ from __future__ import annotations
 import hashlib
 import io
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -736,6 +837,37 @@ def _out_spec(out: Any) -> tuple[str, bool]:
     raise ValueError(f"Unsupported dvc.yaml out entry: {out!r}")
 
 
+def _find_repo_boundary(wf_dir: Path) -> Path:
+    cur = wf_dir.resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists() or (candidate / ".dvc").exists():
+            return candidate
+    return cur
+
+
+def _assert_contained_non_symlink(repo_root: Path, base: Path, raw_rel: str, label: str) -> Path:
+    if not raw_rel or "\\0" in raw_rel:
+        raise ValueError(f"dvc shim: invalid {label}: {raw_rel!r}")
+    p = Path(raw_rel)
+    if p.is_absolute():
+        raise ValueError(f"dvc shim: absolute {label} not allowed: {raw_rel!r}")
+    joined = base / p
+    # Reject any symlink on existing components and verify containment inside repo_root.
+    resolved_target = joined.resolve()
+    try:
+        rel_to_root = resolved_target.relative_to(repo_root)
+    except ValueError as exc:
+        raise ValueError(f"dvc shim: {label} escapes repository root: {raw_rel!r}") from exc
+    cur = repo_root
+    for part in rel_to_root.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"dvc shim: refusing symlink on {label} path: {cur}")
+    if joined.is_symlink():
+        raise ValueError(f"dvc shim: refusing symlink {label}: {joined}")
+    return resolved_target
+
+
 def _resolve_stage_order(
     wf_dir: Path, stages: dict[str, Any], requested: list[str], *, single_item: bool
 ) -> list[str]:
@@ -780,7 +912,8 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
         sys.stderr.write(f"dvc shim: missing {dvc_yaml}\\n")
         return 1
 
-    wf_dir = dvc_yaml.parent
+    wf_dir = dvc_yaml.parent.resolve()
+    repo_root = _find_repo_boundary(wf_dir)
     definition = _load_yaml(dvc_yaml.read_text(encoding="utf-8")) or {}
     stages = definition.get("stages") or {}
     if stage_filters:
@@ -793,6 +926,25 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
         requested = list(stages.keys())
 
     run_order = _resolve_stage_order(wf_dir, stages, requested, single_item=single_item)
+
+    # Preflight EVERY stage's wdir and outputs before any unlinking or execution.
+    preflight: dict[str, tuple[Path, list[tuple[str, bool, Path]]]] = {}
+    for stage_name in run_order:
+        stage = stages[stage_name]
+        wdir_raw = str(stage.get("wdir", "."))
+        wdir = _assert_contained_non_symlink(repo_root, wf_dir, wdir_raw, f"stage {stage_name!r} wdir")
+        parsed_outs: list[tuple[str, bool, Path]] = []
+        for out in stage.get("outs") or []:
+            out_rel, persist = _out_spec(out)
+            out_abs = _assert_contained_non_symlink(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
+            if out_abs.exists() and out_abs.is_dir():
+                sys.stderr.write(
+                    f"dvc shim: directory output not supported (refusing deletion): {out_rel!r}\\n"
+                )
+                return 2
+            parsed_outs.append((out_rel, persist, out_abs))
+        preflight[stage_name] = (wdir, parsed_outs)
+
     if dry_run:
         return 0
 
@@ -806,20 +958,18 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
 
     for stage_name in run_order:
         stage = stages[stage_name]
-        wdir = wf_dir / str(stage.get("wdir", "."))
+        wdir, parsed_outs = preflight[stage_name]
         cmd = str(stage["cmd"])
 
-        # Remove pre-existing non-persistent outputs before running (matching real DVC repro)
-        # so a broken command cannot silently certify yesterday's stale file.
-        parsed_outs = [_out_spec(out) for out in (stage.get("outs") or [])]
-        for out_rel, persist in parsed_outs:
+        # Remove pre-existing non-persistent regular-file outputs before execution.
+        for out_rel, persist, out_abs in parsed_outs:
             if persist:
                 continue
-            out_path = wdir / out_rel
-            if out_path.is_symlink() or out_path.is_file():
-                out_path.unlink()
-            elif out_path.is_dir():
-                shutil.rmtree(out_path)
+            if out_abs.exists():
+                if not out_abs.is_file() or out_abs.is_symlink():
+                    sys.stderr.write(f"dvc shim: refusing to unlink non-regular output {out_rel!r}\\n")
+                    return 2
+                out_abs.unlink()
 
         proc = subprocess.run(cmd, shell=True, cwd=str(wdir), env=os.environ.copy())
         if proc.returncode != 0:
@@ -848,14 +998,13 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
                 tracked[p_entry] = _lookup_key(p_data, p_entry)
 
         outs_locked = []
-        for out_rel, _persist in parsed_outs:
-            out_path = (wdir / out_rel).resolve()
-            if not out_path.is_file():
+        for out_rel, _persist, out_abs in parsed_outs:
+            if out_abs.is_symlink() or not out_abs.is_file():
                 sys.stderr.write(
-                    f"dvc shim: stage {stage_name!r} did not produce declared output {out_rel!r}\\n"
+                    f"dvc shim: stage {stage_name!r} did not produce regular output {out_rel!r}\\n"
                 )
                 return 1
-            md5, size = _md5_file(out_path)
+            md5, size = _md5_file(out_abs)
             outs_locked.append({"path": out_rel, "hash": "md5", "md5": md5, "size": size})
 
         entry: dict[str, Any] = {"cmd": cmd, "deps": deps_locked, "outs": outs_locked}
@@ -913,7 +1062,11 @@ def main(argv: list[str] | None = None) -> int:
                 grouped[dvc_yaml] = None
 
     for dvc_yaml, stage_filters in grouped.items():
-        rc = _run_dvc_yaml(dvc_yaml, stage_filters, dry_run=dry_run, single_item=single_item)
+        try:
+            rc = _run_dvc_yaml(dvc_yaml, stage_filters, dry_run=dry_run, single_item=single_item)
+        except ValueError as exc:
+            sys.stderr.write(f"{exc}\\n")
+            return 2
         if rc != 0:
             return rc
     return 0
@@ -1023,11 +1176,16 @@ def create_canary_repo(
                 f"{Path(plugin_root).resolve()}\n", encoding="utf-8"
             )
 
-        # Minimal real-DVC repo marker so real `dvc repro` works cleanly during live canary runs.
+        # Minimal real-DVC repo marker + gitignored repo-local site cache for sandboxed hosts.
         dvc_dir = target / ".dvc"
         dvc_dir.mkdir(parents=True, exist_ok=True)
         (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
         (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
+        site_cache = dvc_dir / "tmp" / "site-cache"
+        site_cache.mkdir(parents=True, exist_ok=True)
+        (dvc_dir / "config.local").write_text(
+            f"[core]\n    site_cache_dir = {site_cache}\n", encoding="utf-8"
+        )
 
         # Keep machine-local Claude hook settings out of git commits (file stays on disk for hooks).
         root_gitignore = target / ".gitignore"
@@ -1087,6 +1245,22 @@ def create_canary_repo(
         if with_git_commit:
             _assert_git_points_to_target(target, git_env)
             subprocess.run(["git", "-C", str(target), "add", "-A"], env=git_env, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(target),
+                    "rm",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "-q",
+                    "--",
+                    ".claude/settings.local.json",
+                    ".dvc/config.local",
+                ],
+                env=git_env,
+                check=True,
+            )
             subprocess.run(
                 [
                     "git",

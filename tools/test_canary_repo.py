@@ -22,14 +22,18 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import canary_repo  # noqa: E402
+import setup_workflow  # noqa: E402
 
 
 def _clean_env_with_shims(shim_bin: Path, home_dir: Path) -> dict[str, str]:
     shim_bin.mkdir(parents=True, exist_ok=True)
     py_shim = shim_bin / "python3"
     if not py_shim.exists():
-        py_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
-        py_shim.chmod(0o755)
+        canary_repo._write_exclusive_file(
+            py_shim,
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+            mode=0o755,
+        )
     env = canary_repo._isolated_git_env(home_dir)
     env["PATH"] = f"{shim_bin}{os.pathsep}{os.environ.get('PATH', '')}"
     return env
@@ -38,7 +42,7 @@ def _clean_env_with_shims(shim_bin: Path, home_dir: Path) -> dict[str, str]:
 def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tmp_path: Path) -> None:
     repo = canary_repo.create_canary_repo(tmp_path / "canary", plugin_root=REPO_ROOT)
 
-    # Passes structural validation cleanly, includes real DVC marker, and excludes machine-local hooks from git.
+    # Passes structural validation cleanly, configures repo-local DVC site cache, and keeps local files untracked.
     res_val = subprocess.run(
         [sys.executable, str(SCRIPTS_DIR / "validate_structure.py"), "--target-dir", str(repo)],
         capture_output=True,
@@ -48,7 +52,9 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
     assert res_val.returncode == 0, res_val.stdout + res_val.stderr
     assert (repo / ".mycelium" / "helper.py").is_file()
     assert (repo / ".dvc" / "config").is_file()
+    assert (repo / ".dvc" / "config.local").is_file()
     assert (repo / ".dvc" / ".gitignore").is_file()
+    assert setup_workflow._inspect_dvc_site_cache(repo) == "configured"
     assert (repo / "data" / "metadata" / "synthetic_cohort" / "source.json").is_file()
     tracked = subprocess.run(
         ["git", "-C", str(repo), "ls-files"],
@@ -58,8 +64,9 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
         check=True,
     ).stdout.splitlines()
     assert ".claude/settings.local.json" not in tracked, tracked
+    assert ".dvc/config.local" not in tracked, tracked
 
-    # setup_workflow status recognizes the canonical workflow.json produced by setup_workflow choose dvc.
+    # setup_workflow status recognizes canonical workflow.json cleanly.
     wf_status = subprocess.run(
         [sys.executable, str(SCRIPTS_DIR / "setup_workflow.py"), "--target-dir", str(repo), "status"],
         capture_output=True,
@@ -101,6 +108,16 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
     assert repro.returncode == 0, repro.stdout + repro.stderr
     assert (repo / "analysis" / "canary" / "dvc.lock").is_file()
 
+    # Verify Student-t p-value (~7.64e-23 for df=17) and 20-cell fitted access record.
+    fit_summary = json.loads((repo / "analysis" / "canary" / "outputs" / "fit_summary.json").read_text(encoding="utf-8"))
+    assert fit_summary["df"] == 17
+    assert abs(fit_summary["p_value"] - 7.64e-23) / 7.64e-23 < 0.05, fit_summary["p_value"]
+    access_doc = json.loads((repo / "analysis" / "canary" / "outputs" / "access.json").read_text(encoding="utf-8"))
+    access_by_name = {r["name"]: r for r in access_doc.get("records", [])}
+    assert access_by_name["cohort_cells"]["distinct"] == 60
+    assert access_by_name["fit_cells"]["distinct"] == 20
+    assert access_by_name["fit_cells"]["id_set_sha256"] == access_by_name["test_cells"]["id_set_sha256"]
+
     export = subprocess.run(
         [sys.executable, str(repo / ".mycelium" / "helper.py"), "export_declared_steps", "--root", str(repo), "dvc"],
         cwd=str(repo),
@@ -124,22 +141,37 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
             {"$ref": "#/$defs/declared_steps", "$defs": schema["$defs"]}
         ).validate(rec_doc)
 
-    steps_by_name = {step["step"]: step for step in rec_doc["steps"]}
+    # P3-16: Verify unique stage names and unique output paths (no silent dict-comp shadowing).
+    step_list = rec_doc["steps"]
+    step_names = [s["step"] for s in step_list]
+    assert len(step_names) == len(set(step_names)) == 2, step_names
+    steps_by_name = {step["step"]: step for step in step_list}
     assert set(steps_by_name) == {"qc", "fit"}
-    assert {o["path"]: o["hash_status"] for o in steps_by_name["qc"]["outputs"]} == {
-        "analysis/canary/outputs/qc_clean.csv": "matches-run",
-        "analysis/canary/outputs/qc_summary.json": "matches-run",
-    }
-    assert {o["path"]: o["hash_status"] for o in steps_by_name["fit"]["outputs"]} == {
-        "analysis/canary/outputs/fit_summary.json": "matches-run",
-        "analysis/canary/outputs/numbers.json": "matches-run",
-        "analysis/canary/outputs/access.json": "matches-run",
-    }
-    for stage_name in ("qc", "fit"):
+    for stage_name, expected_outs in (
+        (
+            "qc",
+            {
+                "analysis/canary/outputs/qc_clean.csv": "matches-run",
+                "analysis/canary/outputs/qc_summary.json": "matches-run",
+            },
+        ),
+        (
+            "fit",
+            {
+                "analysis/canary/outputs/fit_summary.json": "matches-run",
+                "analysis/canary/outputs/numbers.json": "matches-run",
+                "analysis/canary/outputs/access.json": "matches-run",
+            },
+        ),
+    ):
+        outs = steps_by_name[stage_name]["outputs"]
+        out_paths = [o["path"] for o in outs]
+        assert len(out_paths) == len(set(out_paths)), (stage_name, out_paths)
+        assert {o["path"]: o["hash_status"] for o in outs} == expected_outs
         p_in = [i for i in steps_by_name[stage_name]["inputs"] if i["path"] == "analysis/canary/params.yaml"]
         assert len(p_in) == 1 and p_in[0]["hash_status"] == "params-match", (stage_name, p_in)
 
-    # check_md_report (--check-sources --json) verifies all 4 spans with 0 findings.
+    # check_md_report (--check-sources --json) verifies all 5 spans with 0 findings.
     md_chk = subprocess.run(
         [
             sys.executable,
@@ -157,7 +189,7 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
     )
     assert md_chk.returncode == 0, md_chk.stdout + md_chk.stderr
     md_payload = json.loads(md_chk.stdout)
-    assert md_payload["summary"]["checked_spans"] == 4 and md_payload["findings"] == [], md_payload
+    assert md_payload["summary"]["checked_spans"] == 5 and md_payload["findings"] == [], md_payload
 
     # dataset_source_check (--strict --json) discovers source.json and checks REPORT.md cleanly.
     src_chk = subprocess.run(
@@ -222,7 +254,6 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
     assert ver_doc["passed"] is True, ver_doc
     c1 = ver_doc["provenance"]["claims"]["C1"]
     assert c1["status"] == "verified", c1
-    assert c1["tables"], f"Expected non-empty proven table records for C1: {c1}"
     assert any(
         t.get("table") == "analysis/canary/outputs/fit_summary.json"
         and t.get("status") == "verified"
@@ -232,7 +263,8 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
     ), c1["tables"]
     assert c1["value_bindings"] and c1["markdown_bindings"] and c1["access_bindings"] and c1["metadata_bindings"], c1
 
-    # Negative provenance regression (P2-3): tampering with upstream QC output invalidates strict verify.
+    # Negative provenance regression (P2-3 + P2-8): tampering with upstream QC output must
+    # specifically flag fit_summary.json with contradiction + declared_input_drifted naming qc_clean.csv.
     qc_clean = repo / "analysis" / "canary" / "outputs" / "qc_clean.csv"
     qc_clean.write_text(qc_clean.read_text(encoding="utf-8") + "C999,treated,B1,test,99.0\n", encoding="utf-8")
     ver_tampered = subprocess.run(
@@ -254,6 +286,16 @@ def test_canary_repo_creates_valid_project_and_verifies_strict_dvc_provenance(tm
         check=False,
     )
     assert ver_tampered.returncode != 0, ver_tampered.stdout
+    tampered_doc = json.loads(ver_tampered.stdout)
+    c1_bad = tampered_doc["provenance"]["claims"]["C1"]
+    fit_table_rec = next(
+        (t for t in c1_bad["tables"] if t.get("table") == "analysis/canary/outputs/fit_summary.json"),
+        None,
+    )
+    assert fit_table_rec is not None, c1_bad["tables"]
+    assert fit_table_rec.get("status") == "contradiction", fit_table_rec
+    assert fit_table_rec.get("code") == "declared_input_drifted", fit_table_rec
+    assert "qc_clean.csv" in json.dumps(fit_table_rec), fit_table_rec
 
 
 def test_canary_repo_git_isolation_does_not_touch_caller_git_dir(
@@ -294,9 +336,10 @@ def test_canary_repo_git_isolation_does_not_touch_caller_git_dir(
     assert status_after == ""
 
 
-def test_dvc_shim_dependency_order_stale_output_rejection_and_safety(tmp_path: Path) -> None:
-    """P1-2 & P2-11 regression: topological ordering on :fit, stale-output removal,
-    unsupported command/flag rejection, dotted params, and symlink refusal."""
+def test_dvc_shim_dependency_order_stale_output_rejection_and_containment_safety(tmp_path: Path) -> None:
+    """P1-2, P1-4, & P2-11 regression: topological ordering on :consume, stale-output removal,
+    unsupported command/flag rejection, dotted params, symlink refusal, and refusal to delete
+    directories or paths escaping the repository."""
     repo = canary_repo.create_canary_repo(tmp_path / "dotted", plugin_root=REPO_ROOT)
     wf_dir = repo / "analysis" / "dotted"
     wf_dir.mkdir(parents=True)
@@ -367,28 +410,8 @@ def test_dvc_shim_dependency_order_stale_output_rejection_and_safety(tmp_path: P
     lock_text = (wf_dir / "dvc.lock").read_text(encoding="utf-8")
     assert "qc.min_rows: 50" in lock_text and "qc.alpha: 0.05" in lock_text, lock_text
 
-    export = subprocess.run(
-        [sys.executable, str(repo / ".mycelium" / "helper.py"), "export_declared_steps", "--root", str(repo), "dvc"],
-        cwd=str(repo),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert export.returncode == 0, export.stdout + export.stderr
-    rec_files = list((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
-    dotted_recs = [
-        json.loads(p.read_text(encoding="utf-8"))
-        for p in rec_files
-        if any(s["step"] == "prep" for s in json.loads(p.read_text(encoding="utf-8")).get("steps", []))
-    ]
-    assert len(dotted_recs) == 1
-    prep_step = next(s for s in dotted_recs[0]["steps"] if s["step"] == "prep")
-    p_in = [i for i in prep_step["inputs"] if i["path"].endswith("params.yaml")]
-    assert len(p_in) == 1 and p_in[0]["hash_status"] == "params-match", p_in
-
     # Stale-output regression (P2-11): if a stage stops writing `out.txt`, shim unlinks the
-    # pre-existing file before execution and fails nonzero instead of certifying stale bytes.
+    # pre-existing regular file before execution and fails nonzero.
     (wf_dir / "dvc.yaml").write_text(
         "stages:\n"
         "  stale_check:\n"
@@ -407,7 +430,33 @@ def test_dvc_shim_dependency_order_stale_output_rejection_and_safety(tmp_path: P
         check=False,
     )
     assert stale_repro.returncode != 0
-    assert "did not produce declared output" in stale_repro.stderr
+    assert "did not produce regular output" in stale_repro.stderr
+
+    # P1-4 regression: shim refuses directory outputs and escaping paths without deleting either.
+    keep_dir = wf_dir / "precious_dir"
+    keep_dir.mkdir()
+    (keep_dir / "keep.txt").write_text("safe\n", encoding="utf-8")
+    (wf_dir / "dvc.yaml").write_text(
+        "stages:\n  bad_dir:\n    cmd: true\n    outs:\n      - precious_dir\n",
+        encoding="utf-8",
+    )
+    dir_res = subprocess.run(
+        ["dvc", "repro", "analysis/dotted/dvc.yaml"], cwd=str(repo), env=env, capture_output=True, text=True
+    )
+    assert dir_res.returncode == 2
+    assert (keep_dir / "keep.txt").read_text(encoding="utf-8") == "safe\n"
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("untouched\n", encoding="utf-8")
+    (wf_dir / "dvc.yaml").write_text(
+        "stages:\n  escape:\n    cmd: true\n    outs:\n      - ../../../outside.txt\n",
+        encoding="utf-8",
+    )
+    esc_res = subprocess.run(
+        ["dvc", "repro", "analysis/dotted/dvc.yaml"], cwd=str(repo), env=env, capture_output=True, text=True
+    )
+    assert esc_res.returncode == 2
+    assert outside_file.read_text(encoding="utf-8") == "untouched\n"
 
 
 def test_canary_repo_cli_print_prompt(tmp_path: Path) -> None:

@@ -150,12 +150,59 @@ def test_codex_yielded_without_completion_stays_open_at_stop(tmp_path: Path) -> 
     assert any("lingering io/open/ markers" in f for f in res.failures), res.failures
 
 
+def test_codex_subagent_yielded_without_task_complete_stays_open_at_stop(tmp_path: Path) -> None:
+    """P2-7 child-specific negative control: a Codex subagent yielded call whose child
+    rollout has item_completed WITHOUT task_complete (mark_idle=False) must remain open
+    across main Stop and fail both require_io_open_empty and require_yielded_expired_reasons."""
+    doc = {
+        "schema_version": replay.SCHEMA_VERSION,
+        "name": "codex-subagent-not-idle",
+        "host": "codex",
+        "repo_files": {},
+        "events": [
+            {"type": "session_start", "session_id": "child-open-1", "source": "startup"},
+            {
+                "type": "bash",
+                "session_id": "child-open-1",
+                "command": "echo main-yielded-ok",
+                "skip_post_tool_use": True,
+            },
+            {
+                "type": "bash",
+                "session_id": "child-open-1",
+                "agent_id": "sub-not-idle-1",
+                "agent_type": "research",
+                "command": "echo child-yielded-still-active",
+                "skip_post_tool_use": True,
+            },
+            {
+                "type": "deliver_codex_completions",
+                "session_id": "child-open-1",
+                "agent_id": "sub-not-idle-1",
+                "mark_idle": False,
+            },
+            {"type": "stop", "session_id": "child-open-1", "retry": False},
+        ],
+        "expectations": {
+            "stop_decisions": [{"session_id": "child-open-1", "index": 0, "decision": "accept"}],
+            "require_io_open_empty": True,
+            "require_yielded_expired_reasons": ["host-completed"],
+        },
+    }
+    res = replay.replay_trace_dict(doc, work_dir=tmp_path / "child-not-idle")
+    assert not res.passed
+    joined = "\n".join(res.failures)
+    assert "lingering io/open/ markers" in joined, joined
+    assert "expected exactly 1 expire record, found 0" in joined, joined
+
+
 def test_replay_git_isolation_and_occupied_symlink_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-1 + P1-2 regression:
+    """P1-1 + P1-2 + P1-3 regression:
     - Inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE never touches a caller sentinel repo.
-    - Existing work_dir/repo or symlinked destinations are refused before writing."""
+    - Existing work_dir/repo, transcripts, codex-home, or symlinked destinations are refused.
+    - Pre-existing top-level transcript files in work_dir are never truncated."""
     sentinel = tmp_path / "sentinel"
     sentinel.mkdir()
     clean_env = replay._isolated_base_env(tmp_path / "sentinel-home")
@@ -188,8 +235,14 @@ def test_replay_git_isolation_and_occupied_symlink_refusal(
         },
     }
     work = tmp_path / "iso-work"
+    work.mkdir()
+    # Pre-existing unrelated file matching old predictable Claude transcript name must survive untouched.
+    bystander = work / "claude-iso-1-transcript.jsonl"
+    bystander.write_text("do-not-truncate\n", encoding="utf-8")
     res = replay.replay_trace_dict(mini_doc, work_dir=work)
     assert res.passed, res.failures
+    assert bystander.read_text(encoding="utf-8") == "do-not-truncate\n"
+    assert (work / "transcripts" / "claude-iso-1-transcript.jsonl").is_file()
     head_after = subprocess.run(
         ["git", "-C", str(sentinel), "rev-parse", "HEAD"], env=clean_env, capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -199,7 +252,7 @@ def test_replay_git_isolation_and_occupied_symlink_refusal(
     with pytest.raises(ValueError, match="occupied or symlinked"):
         replay.replay_trace_dict(mini_doc, work_dir=work)
 
-    # Symlinked work_dir or work_dir/repo must be refused.
+    # Symlinked work_dir, work_dir/repo, work_dir/transcripts, or work_dir/codex-home must be refused.
     link_work = tmp_path / "link-work"
     link_work.symlink_to(tmp_path / "sentinel")
     with pytest.raises(ValueError, match="symlink"):
@@ -210,6 +263,60 @@ def test_replay_git_isolation_and_occupied_symlink_refusal(
     (sym_repo_parent / "repo").symlink_to(sentinel)
     with pytest.raises(ValueError, match="occupied or symlinked"):
         replay.replay_trace_dict(mini_doc, work_dir=sym_repo_parent)
+
+    sym_transcripts_parent = tmp_path / "sym-transcripts-parent"
+    sym_transcripts_parent.mkdir()
+    (sym_transcripts_parent / "transcripts").symlink_to(sentinel)
+    with pytest.raises(ValueError, match="occupied or symlinked"):
+        replay.replay_trace_dict(mini_doc, work_dir=sym_transcripts_parent)
+
+    codex_mini = json.loads(json.dumps(mini_doc))
+    codex_mini["host"] = "codex"
+    sym_codex_parent = tmp_path / "sym-codex-parent"
+    sym_codex_parent.mkdir()
+    (sym_codex_parent / "codex-home").symlink_to(sentinel)
+    with pytest.raises(ValueError, match="occupied or symlinked"):
+        replay.replay_trace_dict(codex_mini, work_dir=sym_codex_parent)
+    assert not (sentinel / "sessions").exists()
+
+
+def test_trace_custom_gitignore_never_tracks_machine_local_settings(tmp_path: Path) -> None:
+    """P2-10 regression: a trace supplying its own .gitignore (both minimal and canary)
+    must still keep .claude/settings.local.json and .dvc/config.local untracked."""
+    for idx, use_canary in enumerate((False, True)):
+        doc = {
+            "schema_version": replay.SCHEMA_VERSION,
+            "name": f"custom-ig-{idx}",
+            "host": "claude",
+            "use_canary_repo": use_canary,
+            "dvc_enabled": use_canary,
+            "repo_files": {
+                ".gitignore": "*.tmp\n",
+            },
+            "events": [
+                {"type": "session_start", "session_id": f"ig-{idx}", "source": "startup"},
+                {"type": "read", "session_id": f"ig-{idx}", "path": ".living/INDEX.md"},
+                {"type": "stop", "session_id": f"ig-{idx}", "retry": False},
+            ],
+            "expectations": {
+                "stop_decisions": [{"session_id": f"ig-{idx}", "index": 0, "decision": "accept"}],
+            },
+        }
+        work = tmp_path / f"ig-work-{idx}"
+        res = replay.replay_trace_dict(doc, work_dir=work)
+        assert res.passed, res.failures
+        tracked = subprocess.run(
+            ["git", "-C", str(work / "repo"), "ls-files"],
+            env=replay._isolated_base_env(tmp_path / f"git-home-{idx}"),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert ".claude/settings.local.json" not in tracked, tracked
+        assert ".dvc/config.local" not in tracked, tracked
+        ig_lines = (work / "repo" / ".gitignore").read_text(encoding="utf-8").splitlines()
+        assert ".claude/settings.local.json" in ig_lines
+        assert ".dvc/config.local" in ig_lines
 
 
 def test_replay_handles_relative_work_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,42 +342,206 @@ def test_replay_handles_relative_work_dir(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs(tmp_path: Path) -> None:
-    """P2-4 + P2-9 unit test: non-Claude/Codex Stop decisions like `continue`, missing
-    `skipped`, and unavailable action observations must all fail."""
+    """P2-5 + P2-6 + P2-7 + P2-9 + P3-16 unit test:
+    - explicit {"decision": None} and unreferenced invalid Stop decisions fail unconditionally
+    - summary.observations_missing, data_commands missing/wrong-session observations, and
+      missing per-call yielded expiry records all fail
+    - duplicate/extra declared stages and outputs fail."""
+    assert replay._classify_stop_decision({}) == "accept"
+    assert replay._classify_stop_decision({"systemMessage": "ok"}) == "accept"
+    assert replay._classify_stop_decision({"decision": "approve"}) == "accept"
+    assert replay._classify_stop_decision({"decision": "block", "reason": "x"}) == "block"
+    assert replay._classify_stop_decision({"decision": None}) == "invalid:None"
+    assert replay._classify_stop_decision({"decision": "continue"}) == "invalid:'continue'"
+
     fake_repo = tmp_path / "fake-repo"
     dl = fake_repo / ".living" / "log" / "data-lineage"
     dl.mkdir(parents=True)
+    decl_dir = fake_repo / ".living" / "log" / "declared-steps" / "dvc"
+    decl_dir.mkdir(parents=True)
+    io_dir = fake_repo / ".mycelium" / "io"
+    io_dir.mkdir(parents=True)
+    # Only c1 expired; c2 missing expire record.
+    (io_dir / "calls.ndjson").write_text(
+        json.dumps({"ev": "expire", "call": "c1", "reason": "host-completed"}) + "\n",
+        encoding="utf-8",
+    )
+
     bad_manifest = {
         "schema": "mycelium.data_lineage.manifest.v2",
         "session_id": "2026-12-20-001",
-        "actions": [{"script": "run.py", "observation_id": "codex:c1"}],
-        "observations": [{"observation_id": "codex:c1", "status": "unavailable", "reason": "no-pre-snapshot"}],
-        "summary": {},
+        "actions": [
+            {
+                "ts": "2026-12-20T00:00:00Z",
+                "script": "run.py",
+                "inputs": [],
+                "outputs": [],
+                "observation_id": "codex:c1",
+                "observation_session": "s1",
+            }
+        ],
+        "data_commands": [
+            {
+                "ts": "2026-12-20T00:00:01Z",
+                "event_id": "dc1",
+                "signals": ["observed-change"],
+                "observation_id": "codex:dc1",
+                "observation_session": "s1",
+            }
+        ],
+        "observations": [
+            {
+                "kind": "observation",
+                "observation_id": "codex:c1",
+                "host": "codex",
+                "host_session_id": "s1",
+                "status": "unavailable",
+                "reason": "no-pre-snapshot",
+            },
+            {
+                "kind": "observation",
+                "observation_id": "codex:dc1",
+                "host": "codex",
+                "host_session_id": "other-session",
+                "status": "no-known-overlap",
+            },
+        ],
+        "summary": {"observations_missing": ["codex:missing-1"]},
         # intentionally missing 'skipped'
     }
     (dl / "2026-12-20-001.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+
+    dummy_sha = "0" * 64
+    bad_decl = {
+        "schema": "mycelium.declared_steps.v1",
+        "tool": "dvc",
+        "source": "dvc.lock",
+        "steps": [
+            {
+                "step_id": "declared:dvc:dvc.yaml:qc",
+                "tool": "dvc",
+                "step": "qc",
+                "workflow_file": "dvc.yaml",
+                "analysis": "canary",
+                "inputs": [],
+                "outputs": [
+                    {"path": "out.csv", "sha256": dummy_sha, "size_bytes": 12, "hash_status": "changed-since-run"},
+                    {"path": "out.csv", "sha256": dummy_sha, "size_bytes": 12, "hash_status": "matches-run"},
+                    {"path": "unexpected.csv", "sha256": dummy_sha, "size_bytes": 12, "hash_status": "matches-run"},
+                ],
+            },
+            {
+                "step_id": "declared:dvc:dvc.yaml:qc",
+                "tool": "dvc",
+                "step": "qc",
+                "workflow_file": "dvc.yaml",
+                "analysis": "canary",
+                "inputs": [],
+                "outputs": [{"path": "out.csv", "sha256": dummy_sha, "size_bytes": 12, "hash_status": "matches-run"}],
+            },
+            {
+                "step_id": "declared:dvc:dvc.yaml:extra",
+                "tool": "dvc",
+                "step": "extra",
+                "workflow_file": "dvc.yaml",
+                "analysis": "canary",
+                "inputs": [],
+                "outputs": [],
+            },
+        ],
+    }
+    (decl_dir / "dvc.json").write_text(json.dumps(bad_decl), encoding="utf-8")
+
     driver = SimpleNamespace(
+        host="codex",
         declared_steps_reminders=0,
         post_action_protocols=0,
-        stop_results={"s1": [{"decision": "continue"}]},
+        stop_results={
+            "s1": [{"decision": None}],
+            "unreferenced": [{"decision": "continue"}],
+        },
         had_observed_call=True,
         helper_observation_ids=set(),
-        yielded_call_ids=[],
-        session_log_ids={},
+        yielded_call_ids=["c1", "c2"],
+        session_log_ids={"s1": "2026-12-20-001"},
+        log_id_to_host_session={"2026-12-20-001": "s1"},
     )
     failures, _ = replay._evaluate_expectations(
         fake_repo,
         driver,  # type: ignore[arg-type]
         {
-            "stop_decisions": [{"session_id": "s1", "index": 0, "decision": "accept"}],
             "expected_manifest_count": 1,
             "require_observations_non_unavailable": True,
+            "require_yielded_expired_reasons": ["host-completed"],
+            "required_declared_stages": {"qc": {"outputs": ["out.csv"]}},
         },
     )
     joined = "\n".join(failures)
+    assert "invalid:None" in joined, joined
     assert "invalid:'continue'" in joined, joined
     assert "missing explicit 'skipped' list" in joined, joined
+    assert "summary.observations_missing invalid or non-empty" in joined, joined
     assert "unavailable observation" in joined, joined
+    assert "host_session_id='other-session' != expected 's1'" in joined, joined
+    assert "data_command[0] missing linked observation for session 's1'" in joined, joined
+    assert "yielded call 'c2' expected exactly 1 expire record, found 0" in joined, joined
+    assert "duplicate declared stage 'qc'" in joined, joined
+    assert "contains duplicate output paths" in joined, joined
+    assert "unexpected extra declared stage(s): ['extra']" in joined, joined
+    assert "unexpected extra output(s): ['unexpected.csv']" in joined, joined
+
+
+def test_cli_sanitizes_timeout_and_schema_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-11 regression: TimeoutExpired and jsonschema errors must never leak raw command text or records."""
+    secret = "SECRET_CMD_TOKEN_98765"
+    trace_file = tmp_path / "timeout_trace.json"
+    trace_file.write_text(
+        json.dumps(
+            {
+                "schema_version": replay.SCHEMA_VERSION,
+                "name": "timeout-probe",
+                "host": "claude",
+                "repo_files": {},
+                "events": [
+                    {"type": "session_start", "session_id": "t1", "source": "startup"},
+                    {"type": "bash", "session_id": "t1", "command": f"echo {secret}"},
+                ],
+                "expectations": {"require_io_notes_empty": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 3 and cmd[1] == "-c" and secret in cmd[2]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = replay.main(["--json", str(trace_file)])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+    rows = json.loads(captured.out)
+    assert rows[0]["passed"] is False
+    assert any("timed out" in f for f in rows[0]["failures"]), rows[0]["failures"]
+
+    # Also verify _format_schema_error omits str(exc) record dumps.
+    class FakeSchemaErr(Exception):
+        absolute_path = ["observations", 0]
+        validator = "required"
+
+        def __str__(self) -> str:
+            return f"SUPER_SECRET_RECORD_DUMP {secret}"
+
+    formatted = replay._format_schema_error(FakeSchemaErr())
+    assert formatted == "validator='required' at observations.0"
+    assert secret not in formatted
 
 
 @pytest.mark.parametrize(

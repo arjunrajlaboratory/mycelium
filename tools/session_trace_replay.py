@@ -193,6 +193,68 @@ def _write_exclusive_file(path: Path, text: str, mode: int = 0o644) -> None:
     os.chmod(str(path), mode)
 
 
+def _append_no_follow(path: Path, text: str) -> None:
+    """Append to an existing regular file without following symlinks."""
+    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _format_schema_error(exc: Exception) -> str:
+    """Format a jsonschema ValidationError with location and validator only (no record dump)."""
+    if hasattr(exc, "absolute_path") and hasattr(exc, "validator"):
+        loc = ".".join(str(p) for p in exc.absolute_path) or "$"
+        return f"validator={exc.validator!r} at {loc}"
+    return type(exc).__name__
+
+
+def _run_git(args: list[str], env: dict[str, str], op: str) -> subprocess.CompletedProcess[str]:
+    """Run git with sanitized failure diagnostics (no raw command/output leaks)."""
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"git {op} timed out after {exc.timeout}s") from None
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {op} failed (rc={proc.returncode})")
+    return proc
+
+
+def _ensure_local_ignores_and_stage(repo_dir: Path, git_env: dict[str, str]) -> None:
+    """Enforce .gitignore exclusions for machine-local settings AFTER overlays, then stage cleanly."""
+    root_ig = _assert_no_symlink_between(repo_dir, ".gitignore")
+    existing_ig = root_ig.read_text(encoding="utf-8") if root_ig.is_file() else ""
+    lines = existing_ig.splitlines()
+    missing_entries = [p for p in (".claude/settings.local.json", ".dvc/config.local") if p not in lines]
+    if missing_entries:
+        sep = "" if not existing_ig or existing_ig.endswith("\n") else "\n"
+        root_ig.write_text(existing_ig + sep + "\n".join(missing_entries) + "\n", encoding="utf-8")
+    _assert_git_points_to_target(repo_dir, git_env)
+    _run_git(["-C", str(repo_dir), "add", "-A"], git_env, "add")
+    _run_git(
+        [
+            "-C",
+            str(repo_dir),
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "-q",
+            "--",
+            ".claude/settings.local.json",
+            ".dvc/config.local",
+        ],
+        git_env,
+        "rm-cached",
+    )
+
+
 def _assert_no_symlink_between(root: Path, rel_path: str) -> Path:
     """Resolve ``root / rel_path`` verifying no path component below ``root`` is a symlink."""
     cur = root
@@ -458,22 +520,10 @@ def validate_trace(doc: Any) -> dict[str, Any]:
 
 
 def _assert_git_points_to_target(target: Path, git_env: dict[str, str]) -> None:
-    top = subprocess.run(
-        ["git", "-C", str(target), "rev-parse", "--show-toplevel"],
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    git_dir = subprocess.run(
-        ["git", "-C", str(target), "rev-parse", "--absolute-git-dir"],
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    top = _run_git(["-C", str(target), "rev-parse", "--show-toplevel"], git_env, "rev-parse-toplevel").stdout.strip()
+    git_dir = _run_git(["-C", str(target), "rev-parse", "--absolute-git-dir"], git_env, "rev-parse-git-dir").stdout.strip()
     if not os.path.samefile(top, target) or not os.path.samefile(git_dir, target / ".git"):
-        raise RuntimeError(f"Git containment check failed for {target}: toplevel={top!r}, git_dir={git_dir!r}")
+        raise RuntimeError(f"Git containment check failed for {target}")
 
 
 def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: Path, home_dir: Path) -> None:
@@ -482,13 +532,7 @@ def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: 
     repo_dir.mkdir(parents=False, exist_ok=False)
     git_env = _isolated_base_env(home_dir)
 
-    subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(repo_dir)],
-        env=git_env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    _run_git(["-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(repo_dir)], git_env, "init")
     _assert_git_points_to_target(repo_dir, git_env)
     for key, val in (
         ("user.name", "Trace Replay"),
@@ -496,44 +540,34 @@ def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: 
         ("commit.gpgsign", "false"),
         ("core.hooksPath", "/dev/null"),
     ):
-        subprocess.run(
-            ["git", "-C", str(repo_dir), "config", key, val],
+        _run_git(["-C", str(repo_dir), "config", key, val], git_env, f"config-{key}")
+
+    try:
+        init_proc = subprocess.run(
+            [sys.executable, str(plugin_root / "skills" / "core" / "scripts" / "init_repo.py"), "--target-dir", str(repo_dir)],
+            cwd=str(repo_dir),
             env=git_env,
-            check=True,
             capture_output=True,
             text=True,
+            timeout=60,
+            check=False,
         )
-
-    init_proc = subprocess.run(
-        [sys.executable, str(plugin_root / "skills" / "core" / "scripts" / "init_repo.py"), "--target-dir", str(repo_dir)],
-        cwd=str(repo_dir),
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"init_repo.py timed out after {exc.timeout}s") from None
     if init_proc.returncode != 0:
         raise RuntimeError(f"init_repo.py failed (rc={init_proc.returncode})")
 
     (repo_dir / ".mycelium" / "plugin-root").write_text(f"{plugin_root}\n", encoding="utf-8")
-
-    # Exclude machine-local Claude hook settings from generated commits.
-    root_ig = repo_dir / ".gitignore"
-    existing_ig = root_ig.read_text(encoding="utf-8") if root_ig.is_file() else ""
-    if ".claude/settings.local.json" not in existing_ig.splitlines():
-        sep = "" if not existing_ig or existing_ig.endswith("\n") else "\n"
-        root_ig.write_text(existing_ig + sep + ".claude/settings.local.json\n", encoding="utf-8")
 
     for rel, text in repo_files.items():
         dst = _assert_no_symlink_between(repo_dir, rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(text, encoding="utf-8")
 
-    _assert_git_points_to_target(repo_dir, git_env)
-    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], env=git_env, check=True, capture_output=True, text=True)
-    subprocess.run(
+    # Apply machine-local exclusions AFTER repo_files so a custom trace .gitignore cannot undo them.
+    _ensure_local_ignores_and_stage(repo_dir, git_env)
+    _run_git(
         [
-            "git",
             "-C",
             str(repo_dir),
             "-c",
@@ -545,10 +579,8 @@ def _init_minimal_repo(repo_dir: Path, repo_files: dict[str, str], plugin_root: 
             "-m",
             "init trace replay repo",
         ],
-        env=git_env,
-        check=True,
-        capture_output=True,
-        text=True,
+        git_env,
+        "commit",
     )
 
 
@@ -556,11 +588,21 @@ class _TraceDriver:
     """Runs trace events through real Mycelium hooks using captured host envelopes."""
 
     def __init__(
-        self, host: str, repo: Path, work_dir: Path, shim_bin: Path, plugin_root: Path, home_dir: Path
+        self,
+        host: str,
+        repo: Path,
+        work_dir: Path,
+        shim_bin: Path,
+        plugin_root: Path,
+        home_dir: Path,
+        transcripts_dir: Path,
+        knowledge_dir: Path,
+        codex_home: Path | None,
     ) -> None:
         self.host = host
         self.repo = repo.resolve()
         self.work_dir = work_dir.resolve()
+        self._transcripts_dir = transcripts_dir.resolve()
         self.hooks_dir = plugin_root.resolve() / "skills" / "core" / "hooks"
         self.bash = _bash_bin()
         self._seq = 0
@@ -573,14 +615,22 @@ class _TraceDriver:
         self._pending_codex_completions: dict[tuple[str, str | None], list[tuple[str, str, int, str]]] = {}
         self.stop_results: dict[str, list[dict[str, Any]]] = {}
         self.session_log_ids: dict[str, str] = {}
+        self.log_id_to_host_session: dict[str, str] = {}
         self.vars: dict[str, str] = {}
         self._transcripts: dict[tuple[str, str | None], Path] = {}
 
         if host == "codex":
-            self._codex_home: Path | None = (self.work_dir / "codex-home").resolve()
-            (self._codex_home / "sessions" / "2026" / "12" / "20").mkdir(parents=True, exist_ok=True)
+            if codex_home is None:
+                raise ValueError("codex_home is required for Codex trace replay")
+            self._codex_home: Path | None = codex_home.resolve()
+            cur = self._codex_home
+            for part in ("sessions", "2026", "12", "20"):
+                cur = cur / part
+                cur.mkdir(parents=False, exist_ok=False)
+            self._codex_sessions_dir: Path | None = cur
         else:
             self._codex_home = None
+            self._codex_sessions_dir = None
 
         self.claude_tpl = json.loads(
             (TESTDATA_DIR / "claude-2.1.325-tool-hooks.json").read_text(encoding="utf-8")
@@ -594,7 +644,7 @@ class _TraceDriver:
             {
                 "PATH": _prep_shim_path(shim_bin, self.env.get("PATH", "")),
                 "MYCELIUM_HOOK_HOST": host,
-                "MYCELIUM_KNOWLEDGE_DIR": str(self.work_dir / "knowledge"),
+                "MYCELIUM_KNOWLEDGE_DIR": str(knowledge_dir.resolve()),
                 "MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1",
             }
         )
@@ -605,27 +655,35 @@ class _TraceDriver:
         key = (sid, agent_id)
         path = self._transcripts.get(key)
         if path is None:
-            if self._codex_home is not None:
-                sess_dir = self._codex_home / "sessions" / "2026" / "12" / "20"
+            if self._codex_sessions_dir is not None:
                 if agent_id is not None:
-                    path = sess_dir / f"rollout-2026-12-20T00-00-00-{agent_id}.jsonl"
-                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path = self._codex_sessions_dir / f"rollout-2026-12-20T00-00-00-{agent_id}.jsonl"
                     meta = {
                         "type": "session_meta",
                         "payload": {"id": agent_id, "session_id": sid},
                     }
-                    path.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+                    _write_exclusive_file(path, json.dumps(meta) + "\n", mode=0o644)
                 else:
-                    path = sess_dir / f"rollout-2026-12-20T00-00-00-{sid}.jsonl"
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text("", encoding="utf-8")
+                    path = self._codex_sessions_dir / f"rollout-2026-12-20T00-00-00-{sid}.jsonl"
+                    _write_exclusive_file(path, "", mode=0o644)
             else:
                 suffix = f"-{agent_id}" if agent_id else ""
-                path = self.work_dir / f"{self.host}-{sid}{suffix}-transcript.jsonl"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("", encoding="utf-8")
+                path = self._transcripts_dir / f"{self.host}-{sid}{suffix}-transcript.jsonl"
+                _write_exclusive_file(path, "", mode=0o644)
             self._transcripts[key] = path
         return path
+
+    def _record_session_log_id(self, sid: str) -> None:
+        active_tmp = self.repo / ".mycelium" / "run" / self.host / sid / "active-session-log.tmp"
+        if active_tmp.is_file():
+            first_line = active_tmp.read_text(encoding="utf-8").splitlines()[0].strip()
+            log_path = Path(first_line) if first_line else None
+            if log_path is not None and log_path.is_file():
+                m_sid = re.search(r"^session_id:\s*(\S+)", log_path.read_text(encoding="utf-8"), re.MULTILINE)
+                if m_sid:
+                    log_id = m_sid.group(1)
+                    self.session_log_ids[sid] = log_id
+                    self.log_id_to_host_session[log_id] = sid
 
     def _turn_id(self, sid: str) -> str:
         return f"turn-{self._turn_seq.get(sid, 1)}"
@@ -641,16 +699,19 @@ class _TraceDriver:
         return out
 
     def _run_hook(self, hook_name: str, payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [self.bash, str(self.hooks_dir / hook_name)],
-            cwd=str(self.repo),
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            env=self.env,
-            timeout=60,
-            check=False,
-        )
+        try:
+            return subprocess.run(
+                [self.bash, str(self.hooks_dir / hook_name)],
+                cwd=str(self.repo),
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=self.env,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"hook {hook_name} timed out after {exc.timeout}s") from None
 
     def _append_codex_item_completed(
         self, sid: str, cmd: str, call_id: str, exit_code: int, turn_id: str, agent_id: str | None = None
@@ -665,8 +726,7 @@ class _TraceDriver:
         item["payload"]["item"]["parsed_cmd"] = [{"type": "unknown", "cmd": cmd}]
         item["payload"]["item"]["status"] = "completed" if exit_code == 0 else "failed"
         item["payload"]["item"]["exit_code"] = exit_code
-        with self._transcript_for(sid, agent_id).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(item) + "\n")
+        _append_no_follow(self._transcript_for(sid, agent_id), json.dumps(item) + "\n")
 
     def _bash_pre_payload(
         self, sid: str, cmd: str, call_id: str, turn_id: str, agent_id: str | None = None, agent_type: str | None = None
@@ -788,7 +848,7 @@ class _TraceDriver:
         if dt.returncode != 0:
             raise RuntimeError(f"mycelium-data-tracker.sh failed (rc={dt.returncode})")
 
-    def run_event(self, ev: dict[str, Any]) -> None:
+    def run_event(self, ev: dict[str, Any], event_idx: int = 0) -> None:
         etype = ev["type"]
         sid = ev["session_id"]
 
@@ -804,14 +864,8 @@ class _TraceDriver:
                 },
             )
             if res.returncode != 0:
-                raise RuntimeError(f"mycelium-health.sh failed (rc={res.returncode})")
-            active_tmp = self.repo / ".mycelium" / "run" / self.host / sid / "active-session-log.tmp"
-            if active_tmp.is_file():
-                log_path = Path(active_tmp.read_text(encoding="utf-8").splitlines()[0].strip())
-                if log_path.is_file():
-                    m_sid = re.search(r"^session_id:\s*(\S+)", log_path.read_text(encoding="utf-8"), re.MULTILINE)
-                    if m_sid:
-                        self.session_log_ids[sid] = m_sid.group(1)
+                raise RuntimeError(f"event[{event_idx}] (session_start): mycelium-health.sh failed (rc={res.returncode})")
+            self._record_session_log_id(sid)
             return
 
         if etype == "bash":
@@ -828,23 +882,26 @@ class _TraceDriver:
                 self._bash_pre_payload(sid, cmd, call_id, turn_id, agent_id=agent_id, agent_type=agent_type),
             )
             if pre.returncode != 0:
-                raise RuntimeError(f"mycelium-io-observer.sh (Pre) failed (rc={pre.returncode})")
+                raise RuntimeError(f"event[{event_idx}] (bash): mycelium-io-observer.sh (Pre) failed (rc={pre.returncode})")
             cmd_env = dict(self.env)
             if ev.get("env"):
                 cmd_env.update(ev["env"])
-            proc = subprocess.run(
-                [self.bash, "-c", cmd],
-                cwd=str(self.repo),
-                env=cmd_env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [self.bash, "-c", cmd],
+                    cwd=str(self.repo),
+                    env=cmd_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"event[{event_idx}] (bash): command timed out after {exc.timeout}s") from None
             expect_exit = ev.get("expect_exit", 0)
             if expect_exit is not None and proc.returncode != expect_exit:
                 raise RuntimeError(
-                    f"Command exited {proc.returncode} (expected {expect_exit}); "
+                    f"event[{event_idx}] (bash): command exited {proc.returncode} (expected {expect_exit}); "
                     f"stdout_bytes={len(proc.stdout)} stderr_bytes={len(proc.stderr)}"
                 )
             if ev.get("skip_post_tool_use"):
@@ -874,8 +931,7 @@ class _TraceDriver:
                     "type": "event_msg",
                     "payload": {"type": "task_complete", "turn_id": self._turn_id(sid)},
                 }
-                with self._transcript_for(sid, agent_id).open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(done_line) + "\n")
+                _append_no_follow(self._transcript_for(sid, agent_id), json.dumps(done_line) + "\n")
             return
 
         if etype == "bash_overlap":
@@ -890,17 +946,25 @@ class _TraceDriver:
                     self.helper_observation_ids.add(f"{self.host}:{cid}")
                 pre = self._run_hook("mycelium-io-observer.sh", self._bash_pre_payload(sid, cmd, cid, turn_id))
                 if pre.returncode != 0:
-                    raise RuntimeError(f"mycelium-io-observer.sh (Pre overlap) failed (rc={pre.returncode})")
-            proc_a = subprocess.run(
-                [self.bash, "-c", cmd_a], cwd=str(self.repo), env=self.env, capture_output=True, text=True, timeout=60
-            )
-            proc_b = subprocess.run(
-                [self.bash, "-c", cmd_b], cwd=str(self.repo), env=self.env, capture_output=True, text=True, timeout=60
-            )
+                    raise RuntimeError(
+                        f"event[{event_idx}] (bash_overlap): mycelium-io-observer.sh (Pre) failed (rc={pre.returncode})"
+                    )
+            try:
+                proc_a = subprocess.run(
+                    [self.bash, "-c", cmd_a], cwd=str(self.repo), env=self.env, capture_output=True, text=True, timeout=60
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"event[{event_idx}] (bash_overlap): command_a timed out after {exc.timeout}s") from None
+            try:
+                proc_b = subprocess.run(
+                    [self.bash, "-c", cmd_b], cwd=str(self.repo), env=self.env, capture_output=True, text=True, timeout=60
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"event[{event_idx}] (bash_overlap): command_b timed out after {exc.timeout}s") from None
             if proc_a.returncode != 0:
-                raise RuntimeError(f"Overlap command_a failed (rc={proc_a.returncode})")
+                raise RuntimeError(f"event[{event_idx}] (bash_overlap): command_a failed (rc={proc_a.returncode})")
             if proc_b.returncode != 0:
-                raise RuntimeError(f"Overlap command_b failed (rc={proc_b.returncode})")
+                raise RuntimeError(f"event[{event_idx}] (bash_overlap): command_b failed (rc={proc_b.returncode})")
             self._finish_bash_post(sid, cmd_a, id_a, turn_id, proc_a)
             self._finish_bash_post(sid, cmd_b, id_b, turn_id, proc_b)
             return
@@ -992,6 +1056,8 @@ class _TraceDriver:
             return
 
         if etype == "stop":
+            # Record active session_log_id before Stop potentially finalizes and clears active-session-log.tmp.
+            self._record_session_log_id(sid)
             # Deliver any queued main-agent yielded completions immediately before Stop so
             # mid-turn PostToolUse cannot race the 15s grace window.
             for cmd, call_id, rc, turn_id in self._pending_codex_completions.pop((sid, None), []):
@@ -1005,14 +1071,14 @@ class _TraceDriver:
             }
             res = self._run_hook("mycelium-stop-check.sh", payload)
             if res.returncode != 0:
-                raise RuntimeError(f"mycelium-stop-check.sh failed (rc={res.returncode})")
+                raise RuntimeError(f"event[{event_idx}] (stop): mycelium-stop-check.sh failed (rc={res.returncode})")
             raw_out = res.stdout.strip()
             if not raw_out:
                 parsed: dict[str, Any] = {}
             else:
                 loaded = json.loads(raw_out)
                 if not isinstance(loaded, dict):
-                    raise RuntimeError(f"Malformed non-object Stop output: {type(loaded).__name__}")
+                    raise RuntimeError(f"event[{event_idx}] (stop): malformed non-object Stop output: {type(loaded).__name__}")
                 parsed = loaded
             self.stop_results.setdefault(sid, []).append(parsed)
             # Only advance turn_id when Stop ACCEPTS; a blocked Stop continues the same turn.
@@ -1030,11 +1096,16 @@ class _TraceDriver:
 
 
 def _classify_stop_decision(row: dict[str, Any]) -> str:
-    """Strictly classify a Claude/Codex mycelium-stop-check.sh JSON response."""
-    if not row:
+    """Strictly classify a Claude/Codex mycelium-stop-check.sh JSON response.
+
+    An absent ``decision`` key (e.g. empty stdout or ``{"systemMessage": ...}``) or
+    ``"approve"`` is acceptance; ``"block"`` is blocking; any other value (including
+    explicit ``{"decision": null}`` or ``"continue"``) is invalid.
+    """
+    if not row or "decision" not in row:
         return "accept"
-    dec = row.get("decision")
-    if dec is None or dec == "approve":
+    dec = row["decision"]
+    if dec == "approve":
         return "accept"
     if dec == "block":
         return "block"
@@ -1081,6 +1152,13 @@ def _evaluate_expectations(
             failures.append("jsonschema is required by MYCELIUM_REQUIRE_JSONSCHEMA=1")
     else:
         schema_defs = json.loads(PROVENANCE_SCHEMA.read_text(encoding="utf-8"))["$defs"]
+
+    # Unconditionally fail if ANY recorded Stop response across ANY session has an invalid decision.
+    for sid, rows in driver.stop_results.items():
+        for idx, row in enumerate(rows):
+            dec = _classify_stop_decision(row)
+            if dec.startswith("invalid:"):
+                failures.append(f"stop[{sid}][{idx}]: invalid Stop decision ({dec})")
 
     for spec in expectations.get("stop_decisions", []):
         sid = spec["session_id"]
@@ -1155,35 +1233,51 @@ def _evaluate_expectations(
                 f"expected_manifest_count={exp_count}, found {len(manifest_paths)}: {[p.name for p in manifest_paths]}"
             )
 
-    manifests: list[dict[str, Any]] = []
+    manifests: list[tuple[str, dict[str, Any]]] = []
     manifest_validator = (
         jsonschema_mod.Draft202012Validator({"$ref": "#/$defs/manifest_v2", "$defs": schema_defs})
         if (jsonschema_mod is not None and schema_defs is not None)
         else None
     )
+    log_id_to_host_session: dict[str, str] = getattr(driver, "log_id_to_host_session", {}) or {}
+    expected_host: str | None = getattr(driver, "host", None)
+
     for mp in manifest_paths:
         m_doc = json.loads(mp.read_text(encoding="utf-8"))
-        manifests.append(m_doc)
+        manifests.append((mp.name, m_doc))
         if manifest_validator is not None:
             try:
                 manifest_validator.validate(m_doc)
             except Exception as exc:
-                failures.append(f"manifest {mp.name} schema validation failed: {exc}")
+                failures.append(f"manifest {mp.name} schema validation failed ({_format_schema_error(exc)})")
         if m_doc.get("schema") != "mycelium.data_lineage.manifest.v2":
             failures.append(f"manifest {mp.name} unexpected schema: {m_doc.get('schema')!r}")
         if "skipped" not in m_doc or not isinstance(m_doc["skipped"], list):
             failures.append(f"manifest {mp.name} missing explicit 'skipped' list")
+        summary_obj = m_doc.get("summary")
+        if not isinstance(summary_obj, dict):
+            failures.append(f"manifest {mp.name} missing summary object")
+        else:
+            obs_missing = summary_obj.get("observations_missing")
+            if not isinstance(obs_missing, list) or obs_missing:
+                count_desc = len(obs_missing) if isinstance(obs_missing, list) else type(obs_missing).__name__
+                failures.append(f"manifest {mp.name} summary.observations_missing invalid or non-empty ({count_desc})")
         if m_doc.get("observations_missing"):
-            failures.append(f"manifest {mp.name} has missing observations: {m_doc['observations_missing']}")
+            failures.append(f"manifest {mp.name} has non-empty top-level observations_missing")
+        m_sid = str(m_doc.get("session_id") or "")
+        if log_id_to_host_session and m_sid not in log_id_to_host_session:
+            failures.append(
+                f"manifest {mp.name} session_id {m_sid!r} does not match any replayed session log ID"
+            )
 
-    skips = [s for m in manifests for s in (m.get("skipped") or [])]
-    actions = [a for m in manifests for a in (m.get("actions") or [])]
-    data_cmds = [d for m in manifests for d in (m.get("data_commands") or [])]
-    observations = [o for m in manifests for o in (m.get("observations") or [])]
-    obs_by_id = {str(o.get("observation_id")): o for o in observations if o.get("observation_id")}
+    manifest_docs = [m for _, m in manifests]
+    skips = [s for m in manifest_docs for s in (m.get("skipped") or [])]
+    actions = [a for m in manifest_docs for a in (m.get("actions") or [])]
+    data_cmds = [d for m in manifest_docs for d in (m.get("data_commands") or [])]
+    observations = [o for m in manifest_docs for o in (m.get("observations") or [])]
     agents_seen = {
         str(agent.get("agent_id") if isinstance(agent, dict) else agent)
-        for m in manifests
+        for m in manifest_docs
         for agent in (m.get("agents_seen") or [])
     }
     metrics["skip_count"] = len(skips)
@@ -1199,15 +1293,60 @@ def _evaluate_expectations(
         failures.append("expected non-empty joined observations in flushed manifest(s), got 0")
 
     if expectations.get("require_observations_non_unavailable"):
-        for act in actions:
-            oid = act.get("observation_id")
-            obs = obs_by_id.get(str(oid)) if oid else None
-            if obs is None:
-                failures.append(f"action {act.get('script')!r} missing linked observation ({oid!r})")
-            elif obs.get("status") == "unavailable":
-                failures.append(
-                    f"action {act.get('script')!r} has unavailable observation (reason={obs.get('reason')!r})"
-                )
+        for m_name, m_doc in manifests:
+            m_sid = str(m_doc.get("session_id") or "")
+            expected_host_sid = log_id_to_host_session.get(m_sid)
+            m_obs = m_doc.get("observations") or []
+            obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            for o in m_obs:
+                oid = str(o.get("observation_id") or "")
+                osid = str(o.get("host_session_id") or "")
+                if not oid:
+                    failures.append(f"manifest {m_name} contains observation without observation_id")
+                    continue
+                if expected_host and o.get("host") != expected_host:
+                    failures.append(
+                        f"manifest {m_name} observation {oid!r} host={o.get('host')!r} != expected {expected_host!r}"
+                    )
+                if expected_host_sid and osid != expected_host_sid:
+                    failures.append(
+                        f"manifest {m_name} observation {oid!r} host_session_id={osid!r} != expected {expected_host_sid!r}"
+                    )
+                key = (osid, oid)
+                if key in obs_by_key:
+                    failures.append(f"manifest {m_name} duplicate observation key {key!r}")
+                else:
+                    obs_by_key[key] = o
+
+            for rec_kind, records in (
+                ("action", m_doc.get("actions") or []),
+                ("data_command", m_doc.get("data_commands") or []),
+            ):
+                for rec_idx, rec in enumerate(records):
+                    oid = rec.get("observation_id")
+                    rec_label = (
+                        f"action[{rec_idx}] ({rec.get('script')!r})"
+                        if rec_kind == "action"
+                        else f"data_command[{rec_idx}]"
+                    )
+                    if not isinstance(oid, str) or not oid:
+                        failures.append(f"manifest {m_name} {rec_label} missing observation_id")
+                        continue
+                    rec_session = rec.get("observation_session")
+                    if expected_host_sid and rec_session is not None and rec_session != expected_host_sid:
+                        failures.append(
+                            f"manifest {m_name} {rec_label} observation_session={rec_session!r} != expected {expected_host_sid!r}"
+                        )
+                    target_sid = expected_host_sid or (str(rec_session) if isinstance(rec_session, str) else "")
+                    obs = obs_by_key.get((target_sid, oid))
+                    if obs is None:
+                        failures.append(
+                            f"manifest {m_name} {rec_label} missing linked observation for session {target_sid!r} ({oid!r})"
+                        )
+                    elif obs.get("status") == "unavailable":
+                        failures.append(
+                            f"manifest {m_name} {rec_label} has unavailable observation (reason={obs.get('reason')!r})"
+                        )
 
     if "max_skips" in expectations and len(skips) > int(expectations["max_skips"]):
         failures.append(f"skip_count={len(skips)} exceeds max_skips={expectations['max_skips']}")
@@ -1276,7 +1415,7 @@ def _evaluate_expectations(
             failures.append(f"unexpected .mycelium/helper.py entries in actions (count={len(helper_actions)})")
 
     if expectations.get("forbid_redacted_summary_paths"):
-        for m_doc in manifests:
+        for m_doc in manifest_docs:
             summary = m_doc.get("summary") or {}
             for bucket in ("unique_inputs", "unique_outputs"):
                 bad = [
@@ -1310,6 +1449,7 @@ def _evaluate_expectations(
                 if (jsonschema_mod is not None and schema_defs is not None)
                 else None
             )
+            all_steps: list[dict[str, Any]] = []
             steps_by_name: dict[str, dict[str, Any]] = {}
             for df in decl_files:
                 d_doc = json.loads(df.read_text(encoding="utf-8"))
@@ -1317,34 +1457,58 @@ def _evaluate_expectations(
                     try:
                         decl_validator.validate(d_doc)
                     except Exception as exc:
-                        failures.append(f"declared_steps {df.name} schema validation failed: {exc}")
+                        failures.append(f"declared_steps {df.name} schema validation failed ({_format_schema_error(exc)})")
                 for st in d_doc.get("steps") or []:
-                    steps_by_name[str(st.get("step"))] = st
+                    all_steps.append(st)
+                    st_name = str(st.get("step") or "")
+                    if st_name in steps_by_name:
+                        failures.append(f"duplicate declared stage {st_name!r} in {df.name}")
+                    else:
+                        steps_by_name[st_name] = st
+                    raw_outs = st.get("outputs") or []
+                    out_paths = [str(o.get("path") or "") for o in raw_outs]
+                    if len(out_paths) != len(set(out_paths)):
+                        failures.append(f"declared stage {st_name!r} contains duplicate output paths")
+                    raw_ins = st.get("inputs") or []
+                    in_paths = [str(i.get("path") or "") for i in raw_ins]
+                    if len(in_paths) != len(set(in_paths)):
+                        failures.append(f"declared stage {st_name!r} contains duplicate input paths")
 
             if expectations.get("require_declared_steps_matches_run"):
-                out_statuses = [o.get("hash_status") for s in steps_by_name.values() for o in (s.get("outputs") or [])]
+                out_statuses = [o.get("hash_status") for s in all_steps for o in (s.get("outputs") or [])]
                 param_statuses = [
                     i.get("hash_status")
-                    for s in steps_by_name.values()
+                    for s in all_steps
                     for i in (s.get("inputs") or [])
                     if str(i.get("path") or "").endswith("params.yaml")
                 ]
-                if not steps_by_name or not out_statuses or not all(st == "matches-run" for st in out_statuses):
+                if not all_steps or not out_statuses or not all(st == "matches-run" for st in out_statuses):
                     failures.append(f"declared steps outputs not all matches-run: {out_statuses}")
                 if not param_statuses or not all(st == "params-match" for st in param_statuses):
                     failures.append(f"declared steps params not all params-match: {param_statuses}")
 
-            for s_name, s_spec in (expectations.get("required_declared_stages") or {}).items():
+            req_stages = expectations.get("required_declared_stages") or {}
+            if req_stages:
+                extra_stages = sorted(set(steps_by_name) - set(req_stages))
+                if extra_stages:
+                    failures.append(f"unexpected extra declared stage(s): {extra_stages}")
+            for s_name, s_spec in req_stages.items():
                 st = steps_by_name.get(s_name)
                 if st is None:
                     failures.append(f"declared stage {s_name!r} missing from exported declared-steps")
                     continue
-                out_map = {str(o.get("path")): o.get("hash_status") for o in (st.get("outputs") or [])}
-                for req_out in s_spec.get("outputs", []):
-                    if out_map.get(req_out) != "matches-run":
-                        failures.append(
-                            f"declared stage {s_name!r} output {req_out!r} status={out_map.get(req_out)!r} != 'matches-run'"
-                        )
+                raw_outs = st.get("outputs") or []
+                out_map = {str(o.get("path")): o.get("hash_status") for o in raw_outs}
+                if "outputs" in s_spec:
+                    expected_outs = set(s_spec["outputs"])
+                    extra_outs = sorted(set(out_map) - expected_outs)
+                    if extra_outs:
+                        failures.append(f"declared stage {s_name!r} has unexpected extra output(s): {extra_outs}")
+                    for req_out in s_spec["outputs"]:
+                        if out_map.get(req_out) != "matches-run":
+                            failures.append(
+                                f"declared stage {s_name!r} output {req_out!r} status={out_map.get(req_out)!r} != 'matches-run'"
+                            )
                 in_map = {str(i.get("path")): i.get("hash_status") for i in (st.get("inputs") or [])}
                 for req_param in s_spec.get("params", []):
                     if in_map.get(req_param) != "params-match":
@@ -1385,17 +1549,35 @@ def _evaluate_expectations(
                 break
 
     if expectations.get("require_yielded_expired_reasons"):
-        expire_reasons = [
-            str(r.get("reason") or "")
-            for r in journal_recs
-            if r.get("ev") == "expire" and r.get("call") in driver.yielded_call_ids
-        ]
-        metrics["yielded_expire_reasons"] = expire_reasons
-        for req_exp in expectations["require_yielded_expired_reasons"]:
-            if req_exp not in expire_reasons:
-                failures.append(
-                    f"expected yielded expire reason {req_exp!r} not found in {expire_reasons}"
-                )
+        req_reasons = set(expectations["require_yielded_expired_reasons"])
+        if not driver.yielded_call_ids:
+            failures.append("require_yielded_expired_reasons set, but no yielded calls were recorded")
+        else:
+            expire_by_call: dict[str, list[str]] = {}
+            yielded_set = set(driver.yielded_call_ids)
+            for r in journal_recs:
+                if r.get("ev") == "expire" and r.get("call") in yielded_set:
+                    expire_by_call.setdefault(str(r["call"]), []).append(str(r.get("reason") or ""))
+            seen_reasons: list[str] = []
+            for cid in driver.yielded_call_ids:
+                reasons = expire_by_call.get(cid, [])
+                if len(reasons) != 1:
+                    failures.append(
+                        f"yielded call {cid!r} expected exactly 1 expire record, found {len(reasons)}"
+                    )
+                else:
+                    seen_reasons.append(reasons[0])
+                    if reasons[0] not in req_reasons:
+                        failures.append(
+                            f"yielded call {cid!r} expired with unexpected reason {reasons[0]!r} "
+                            f"(expected one of {sorted(req_reasons)})"
+                        )
+            metrics["yielded_expire_reasons"] = seen_reasons
+            for req_exp in expectations["require_yielded_expired_reasons"]:
+                if req_exp not in seen_reasons:
+                    failures.append(
+                        f"expected yielded expire reason {req_exp!r} not found in {seen_reasons}"
+                    )
 
     if expectations.get("require_completed_registry"):
         reg = repo / ".living" / "log" / "LOG_REGISTRY.md"
@@ -1406,7 +1588,7 @@ def _evaluate_expectations(
             if reg_text.count("| complete |") != 1 or "| active |" in reg_text:
                 failures.append("LOG_REGISTRY.md not finalized exact-once as complete")
             else:
-                manifest_sids = [str(m.get("session_id")) for m in manifests if m.get("session_id")]
+                manifest_sids = [str(m.get("session_id")) for m in manifest_docs if m.get("session_id")]
                 if not manifest_sids:
                     manifest_sids = list(driver.session_log_ids.values())
                 for log_sid in manifest_sids:
@@ -1448,11 +1630,23 @@ def replay_trace_dict(
         repo = base_dir / "repo"
         shim_bin = base_dir / "shim-bin"
         home_dir = base_dir / "home"
-        for managed in (repo, shim_bin, home_dir):
+        transcripts_dir = base_dir / "transcripts"
+        knowledge_dir = base_dir / "knowledge"
+        codex_home = (base_dir / "codex-home") if doc["host"] == "codex" else None
+
+        managed_paths = [repo, shim_bin, home_dir, transcripts_dir, knowledge_dir]
+        if codex_home is not None:
+            managed_paths.append(codex_home)
+        for managed in managed_paths:
             if managed.is_symlink() or managed.exists():
                 raise ValueError(f"Refusing to overwrite occupied or symlinked replay path: {managed}")
+
         shim_bin.mkdir(parents=False, exist_ok=False)
         home_dir.mkdir(parents=False, exist_ok=False)
+        transcripts_dir.mkdir(parents=False, exist_ok=False)
+        knowledge_dir.mkdir(parents=False, exist_ok=False)
+        if codex_home is not None:
+            codex_home.mkdir(parents=False, exist_ok=False)
 
         if doc.get("use_canary_repo"):
             if str(TOOLS_DIR) not in sys.path:
@@ -1469,11 +1663,9 @@ def replay_trace_dict(
                     dst = _assert_no_symlink_between(repo, rel)
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_text(text, encoding="utf-8")
-                _assert_git_points_to_target(repo, git_env)
-                subprocess.run(["git", "-C", str(repo), "add", "-A"], env=git_env, check=True, capture_output=True, text=True)
-                subprocess.run(
+                _ensure_local_ignores_and_stage(repo, git_env)
+                _run_git(
                     [
-                        "git",
                         "-C",
                         str(repo),
                         "-c",
@@ -1485,10 +1677,8 @@ def replay_trace_dict(
                         "-m",
                         "add trace files",
                     ],
-                    env=git_env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    git_env,
+                    "commit",
                 )
         else:
             _init_minimal_repo(repo, doc.get("repo_files") or {}, root_plugin, home_dir)
@@ -1499,9 +1689,19 @@ def replay_trace_dict(
 
                 canary_repo.make_dvc_shim(shim_bin)
 
-        driver = _TraceDriver(doc["host"], repo, base_dir, shim_bin, root_plugin, home_dir)
-        for ev in doc["events"]:
-            driver.run_event(ev)
+        driver = _TraceDriver(
+            doc["host"],
+            repo,
+            base_dir,
+            shim_bin,
+            root_plugin,
+            home_dir,
+            transcripts_dir,
+            knowledge_dir,
+            codex_home,
+        )
+        for idx, ev in enumerate(doc["events"]):
+            driver.run_event(ev, event_idx=idx)
 
         failures, metrics = _evaluate_expectations(repo, driver, doc.get("expectations") or {})
         return ReplayResult(
@@ -1561,8 +1761,26 @@ def main(argv: list[str] | None = None) -> int:
     for trace_file in trace_files:
         try:
             res = replay_trace_file(trace_file)
+        except TraceValidationError as exc:
+            res = ReplayResult(name=trace_file.stem, host="unknown", passed=False, failures=[f"TraceValidationError: {exc}"])
+        except subprocess.TimeoutExpired as exc:
+            res = ReplayResult(
+                name=trace_file.stem,
+                host="unknown",
+                passed=False,
+                failures=[f"TimeoutExpired: subprocess timed out after {exc.timeout}s"],
+            )
+        except subprocess.CalledProcessError as exc:
+            res = ReplayResult(
+                name=trace_file.stem,
+                host="unknown",
+                passed=False,
+                failures=[f"CalledProcessError: subprocess exited {exc.returncode}"],
+            )
+        except RuntimeError as exc:
+            res = ReplayResult(name=trace_file.stem, host="unknown", passed=False, failures=[f"RuntimeError: {exc}"])
         except Exception as exc:
-            res = ReplayResult(name=trace_file.stem, host="unknown", passed=False, failures=[f"{type(exc).__name__}: {exc}"])
+            res = ReplayResult(name=trace_file.stem, host="unknown", passed=False, failures=[f"{type(exc).__name__}"])
         results.append(res)
 
     if args.as_json:
