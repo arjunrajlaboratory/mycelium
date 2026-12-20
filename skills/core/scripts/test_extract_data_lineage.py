@@ -338,6 +338,89 @@ def test_empty_manifest_reports_no_fabricated_telemetry() -> None:
     assert m["summary"]["total_action_count"] == 0
 
 
+def test_build_manifest_excludes_redacted_placeholder_from_unique_io(
+    tmp_path: Path,
+) -> None:
+    """Missing/un-evidenced inputs and outputs are redacted to `<v>` on the
+    action record by commit_event(), but must not leak into summary
+    unique_inputs / unique_outputs as a bogus `<v>` path."""
+    real_in = "a" * 64
+    real_out = "b" * 64
+    events_file = tmp_path / "events.ndjson"
+    _write_events(
+        events_file,
+        [
+            {
+                "ts": "2026-12-20T14:00:00Z",
+                "bash_cmd": "python3 run.py",
+                "bash_exit": 0,
+                "script": str(tmp_path / "run.py"),
+                "script_sha256": "c" * 64,
+                "inputs": [
+                    {
+                        "path": str(tmp_path / "data" / "real.csv"),
+                        "rel_path": "data/real.csv",
+                        "sha256": real_in,
+                    },
+                    {
+                        "path": str(tmp_path / "data" / "missing_token.csv"),
+                        "rel_path": "data/missing_token.csv",
+                        "_missing": True,
+                        "source": "inferred-static",
+                    },
+                ],
+                "outputs": [
+                    {
+                        "path": str(tmp_path / "out" / "real.parquet"),
+                        "rel_path": "out/real.parquet",
+                        "sha256": real_out,
+                    },
+                    {
+                        "path": str(tmp_path / "out" / "missing.parquet"),
+                        "rel_path": "out/missing.parquet",
+                        "_missing": True,
+                        "source": "inferred-static",
+                    },
+                ],
+            }
+        ],
+    )
+    m = extract(events_file, "2026-12-20-001", str(tmp_path))
+    action = m["actions"][0]
+    assert any(r.get("path") == "<v>" for r in action["inputs"])
+    assert any(r.get("path") == "<v>" for r in action["outputs"])
+    assert m["summary"]["unique_inputs"] == [
+        {"path": str(tmp_path / "data" / "real.csv"), "sha256": real_in}
+    ]
+    assert m["summary"]["unique_outputs"] == [
+        {"path": str(tmp_path / "out" / "real.parquet"), "sha256": real_out}
+    ]
+
+    # Legacy `<redacted>` placeholders are excluded too, and lineage_index._frame
+    # ignores both `<v>` and `<redacted>` placeholders.
+    import lineage_index as li
+
+    legacy_m = build_manifest(
+        [
+            _minimal_event(
+                "2026-12-20T14:01:00Z",
+                inputs=[{"path": "<redacted>", "sha256": None}],
+                outputs=[{"path": "<redacted>", "sha256": None}],
+            )
+        ],
+        "2026-12-20-002",
+        str(tmp_path),
+        [],
+    )
+    assert legacy_m["summary"]["unique_inputs"] == []
+    assert legacy_m["summary"]["unique_outputs"] == []
+    assert li._frame("<v>", "<v>", str(tmp_path), str(tmp_path)) == (None, "none")
+    assert li._frame("<redacted>", "<redacted>", str(tmp_path), str(tmp_path)) == (
+        None,
+        "none",
+    )
+
+
 # ---------- extract (end-to-end) ----------
 
 

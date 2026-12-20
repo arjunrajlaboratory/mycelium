@@ -49,9 +49,7 @@ import validate_structure as vs  # noqa: E402
 # Single-block insertion is safer than rewriting Quick Orientation in
 # repos with heavily-customized CLAUDE.md files.
 LEGACY_RECALL_COMMAND = "python3 skills/core/scripts/recall_lessons.py"
-PLUGIN_RECALL_COMMAND = (
-    'python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py"'
-)
+PLUGIN_RECALL_COMMAND = "python3 .mycelium/helper.py recall_lessons"
 KNOWLEDGE_INDEX_CALLOUT = f"""\
 > **Knowledge index (read first):** [`.living/INDEX.md`](.living/INDEX.md) is an auto-generated map of tag clusters, most-recent entries, and a tag → entry-ID inverted index. The SessionStart hook keeps it fresh — trust it. For targeted lookup: `{PLUGIN_RECALL_COMMAND} --living-dir .living/ --tag <tag>` (also `--id L-42`, `--since YYYY-MM-DD`).
 """

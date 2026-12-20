@@ -243,8 +243,11 @@ def _frame(raw: Any, rel: Any, record_root: Any, root_real: str,
     `unresolved`, and is never joined to a repository path.
     """
     if isinstance(rel, str) and rel:
-        return rel, "repo"
-    if not isinstance(raw, str) or not raw:
+        if rel not in ("<v>", "<redacted>"):
+            return rel, "repo"
+        if not isinstance(raw, str) or not raw or raw in ("<v>", "<redacted>"):
+            return None, "none"
+    if not isinstance(raw, str) or not raw or raw in ("<v>", "<redacted>"):
         return None, "none"
     if framed_at_hook or ".." in Path(raw).parts or not os.path.isabs(raw):
         return raw, "unresolved"

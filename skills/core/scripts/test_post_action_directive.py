@@ -158,7 +158,7 @@ def test_directive_keeps_the_facts_the_agent_cannot_get_elsewhere(tmp_path, host
     assert "ANALYSIS_MANIFEST.md" in context
     assert "todo/" in context
     # The checked writer and the exact-title rule, with its reason.
-    assert "record_living_entry.py" in context and " global " in context
+    assert ".mycelium/helper.py record_living_entry" in context and " global " in context
     # The audit matches titles the way the writer de-duplicates them, not by grep.
     assert "verbatim" in context and "case and punctuation" in context
     assert "grep" not in context

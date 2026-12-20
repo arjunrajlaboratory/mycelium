@@ -601,7 +601,7 @@ def test_the_session_start_command_runs_as_printed(tmp_path, folder):
 
     project, stdout = _session_start(tmp_path, "claude", folder=folder)
     command = _printed_command(_science_lines(stdout)[0])
-    assert "setup_claude_science.py" in command and command.endswith(" status")
+    assert ".mycelium/helper.py setup_claude_science" in command and command.endswith(" status")
     env = dict(os.environ)
     env.pop("CLAUDECODE", None)  # so the stand-in host is not needed
     elsewhere = tmp_path / "elsewhere"

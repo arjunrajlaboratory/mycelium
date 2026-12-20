@@ -1903,6 +1903,7 @@ def build_manifest(
     timed_action_count = 0
     known_exit_count = 0
     failed_action_count = 0
+    commit_placeholders = (_lr().COMMIT_VALUE, _lr().REDACTED)
     for e in sorted_events:
         # Prefer the script path; fall back to a label for inline `-c` / `-e`
         # invocations so the summary records every action, not just file-backed
@@ -1932,11 +1933,21 @@ def build_manifest(
                 warnings.append(rendered)
         for rec in e["inputs"]:
             key = rec.get("path", "")
-            if key and key not in unique_inputs:
+            if (
+                isinstance(key, str)
+                and key
+                and key not in commit_placeholders
+                and key not in unique_inputs
+            ):
                 unique_inputs[key] = {"path": key, "sha256": rec.get("sha256")}
         for rec in e["outputs"]:
             key = rec.get("path", "")
-            if key and key not in unique_outputs:
+            if (
+                isinstance(key, str)
+                and key
+                and key not in commit_placeholders
+                and key not in unique_outputs
+            ):
                 unique_outputs[key] = {"path": key, "sha256": rec.get("sha256")}
 
     git_sha = next((e.get("git_sha") for e in sorted_events if e.get("git_sha")), None)

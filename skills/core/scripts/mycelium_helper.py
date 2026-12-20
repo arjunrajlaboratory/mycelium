@@ -217,6 +217,65 @@ def _read_regular_nofollow(path: Path, limit: int) -> bytes | None:
             pass
 
 
+def is_mycelium_plugin_root(root: Path) -> bool:
+    """True when ``root`` holds a non-symlink regular Claude or Codex plugin
+    manifest naming ``mycelium`` — matching `.mycelium/helper.py`'s runtime check.
+
+    Opens the manifest directory with ``O_NOFOLLOW | O_DIRECTORY`` and reads
+    ``plugin.json`` via ``dir_fd`` to prevent lstat-to-open symlink races.
+    """
+    try:
+        if ".." in root.parts:
+            return False
+    except ValueError:
+        return False
+    dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for rel in _PLUGIN_MANIFEST_RELPATHS:
+        dir_name, file_name = rel.split("/", 1)
+        dir_fd = -1
+        file_fd = -1
+        try:
+            dir_fd = os.open(root / dir_name, dir_flags)
+            if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+                continue
+            file_fd = os.open(file_name, leaf_flags, dir_fd=dir_fd)
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > PLUGIN_MANIFEST_MAX_BYTES:
+                continue
+            chunks: list[bytes] = []
+            total = 0
+            oversized = False
+            while True:
+                chunk = os.read(file_fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > PLUGIN_MANIFEST_MAX_BYTES:
+                    oversized = True
+                    break
+                chunks.append(chunk)
+            if oversized:
+                continue
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        finally:
+            if file_fd >= 0:
+                try:
+                    os.close(file_fd)
+                except OSError:
+                    pass
+            if dir_fd >= 0:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+        if isinstance(data, dict) and data.get("name") == "mycelium":
+            return True
+    return False
+
+
 def verify_helper_launcher(
     launcher_path: Path, *, helper_token: str | None = None
 ) -> tuple[bool, Path | None]:
@@ -271,11 +330,20 @@ def verify_helper_launcher(
     if not stripped or "\n" in stripped or "\r" in stripped or "\0" in stripped:
         return False, None
     plugin_root = Path(stripped)
-    if not plugin_root.is_absolute():
+    if not plugin_root.is_absolute() or ".." in plugin_root.parts:
         return False, None
     scripts_dir = plugin_root / "skills" / "core" / "scripts"
     dispatcher = scripts_dir / "mycelium_helper.py"
     try:
+        for dir_path in (
+            plugin_root,
+            plugin_root / "skills",
+            plugin_root / "skills" / "core",
+            scripts_dir,
+        ):
+            d_st = os.lstat(dir_path)
+            if stat.S_ISLNK(d_st.st_mode) or not stat.S_ISDIR(d_st.st_mode):
+                return False, None
         disp_st = os.lstat(dispatcher)
         if stat.S_ISLNK(disp_st.st_mode) or not stat.S_ISREG(disp_st.st_mode):
             return False, None

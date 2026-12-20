@@ -108,15 +108,19 @@ STATE_OPS=(
 # command that triggered the reopen ran a modified launcher, repairing it
 # before `--append-to` extraction would suppress the event.
 if [[ "$REOPEN" != true ]]; then
-  STATE_OPS+=(seed:helper)
+  STATE_OPS+=(seed:helper check:helper)
 fi
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
   # The marker (op 6) and owner (op 7) reads never fail, so a failure there
   # means the process died with both locks held. An unread owner is treated
   # as invalid, which never supersedes another root. An unread marker is
   # harmless only when there is no marker file to read; otherwise leave the
-  # existing transaction exactly as it is.
-  if (( MYCELIUM__STATE_FAILED == 7 )) \
+  # existing transaction exactly as it is. Ops 8+ (seed:helper, check:helper)
+  # are advisory: fall closed to direct bundled script paths if they die.
+  if (( MYCELIUM__STATE_FAILED >= 8 )); then
+    MYCELIUM_HELPER_VERIFIED=false
+    _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
+  elif (( MYCELIUM__STATE_FAILED == 7 )) \
     || { (( MYCELIUM__STATE_FAILED == 6 )) \
       && [[ ! -f "$STATE_DIR/active-session-log.tmp" ]]; }; then
     if (( MYCELIUM__STATE_FAILED == 6 )); then
@@ -875,7 +879,7 @@ _science_keep_recorded() {
 }
 if [[ "$(mycelium_hook_host)" == "claude" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" \
   && -f "$_SCIENCE_HELPER" ]] && _science_plugin_on_in_settings && ! _science_keep_recorded; then
-  _SCIENCE_CMD="python3 $(printf '%q' "$_SCIENCE_HELPER") --target-dir $(printf '%q' "$REPO_ROOT") status"
+  _SCIENCE_CMD="python3 $(mycelium_helper_cmd setup_claude_science "$_SCIENCE_HELPER") --target-dir $(printf '%q' "$REPO_ROOT") status"
   _ADVISORY_AT=${#MESSAGES}
   MESSAGES="${MESSAGES}CLAUDE SCIENCE: If this session lists anything named \`claude-science\`, or you cannot tell, run Mycelium's \`setup_claude_science.py status\` check once before any analysis. The full command is \`${_SCIENCE_CMD}\`; do what it prints. The name can be on a skill, an agent type, a tool or an MCP server. Exit 2 means the Claude Science core plugin is enabled in this repository with no recorded answer: ask the user its question first, and never turn the plugin off without their yes. Until they answer, and whatever they answer, run analysis as scripts through the shell or the repository's workflow tool, not in that plugin's cells: Mycelium does not record what runs there. If nothing in this session has that name, skip this.${MYCELIUM_NL}${MYCELIUM_NL}"
   note_advisory "$_ADVISORY_AT"

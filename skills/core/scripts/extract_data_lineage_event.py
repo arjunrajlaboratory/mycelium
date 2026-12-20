@@ -561,7 +561,7 @@ def _is_verified_helper_launcher_call(
     ok, plugin_root = _mh.verify_helper_launcher(unresolved, helper_token=token)
     if not ok or plugin_root is None:
         return False
-    return _is_mycelium_plugin_root(plugin_root)
+    return _mh.is_mycelium_plugin_root(plugin_root)
 
 
 # Same-command variable assignments used to resolve Mycelium's own helpers

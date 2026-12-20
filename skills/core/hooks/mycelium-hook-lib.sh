@@ -31,6 +31,8 @@ MYCELIUM__STATE_REASON=""
 # environment names someone else's lock: never let a release remove it.
 MYCELIUM_STOP_LOCK_DIR=""
 MYCELIUM_SESSION_LOCK_DIR=""
+MYCELIUM_HELPER_VERIFIED=""
+_MYCELIUM_HELPER_CHECKED_ROOT=""
 
 # mycelium__state REPO_ROOT PAYLOAD OP...: run the ops in order and stop at
 # the first failure. Applies the assignments the ops make (STATE_DIR,
@@ -92,6 +94,10 @@ mycelium__state() {
           case "$a" in
             STATE_DIR|MYCELIUM_SHARED_STATE_DIR|MYCELIUM_SESSION_SCOPED|MYCELIUM_SESSION_HOST|MYCELIUM_HOST_SESSION_ID|MYCELIUM_ACTIVE_FLAT_FALLBACK)
               printf -v "$a" '%s' "$b"
+              ;;
+            MYCELIUM_HELPER_VERIFIED)
+              printf -v "$a" '%s' "$b"
+              _MYCELIUM_HELPER_CHECKED_ROOT="$repo_root"
               ;;
           esac
           ;;
@@ -253,6 +259,52 @@ mycelium_payload_owns_active_session() {
   mycelium__state "$1" "$2" owns
 }
 
+# Render a value as one shell word for a command the agent will run: paths and
+# front-matter text are data, never syntax (quotes, backticks, $(...)).
+mycelium_shell_word() { printf '%q' "$1"; }
+
+# Verify once per hook process whether REPO_ROOT/.mycelium/helper.py is intact
+# and dispatches to this active bundle. Runs in a subshell so parent lock and
+# marker state (MYCELIUM__STATE_HELD, STATE_DIR, etc.) are untouched.
+mycelium_check_helper_launcher() {
+  local repo_root="${1:-${REPO_ROOT:-}}"
+  if [[ -z "$repo_root" ]]; then
+    MYCELIUM_HELPER_VERIFIED=false
+    _MYCELIUM_HELPER_CHECKED_ROOT=""
+    return 0
+  fi
+  if [[ "$_MYCELIUM_HELPER_CHECKED_ROOT" == "$repo_root" ]]; then
+    return 0
+  fi
+  MYCELIUM_HELPER_VERIFIED=$(
+    MYCELIUM_HELPER_VERIFIED=false
+    mycelium__state "$repo_root" "" check:helper >/dev/null 2>&1 || MYCELIUM_HELPER_VERIFIED=false
+    printf '%s' "$MYCELIUM_HELPER_VERIFIED"
+  )
+  [[ "$MYCELIUM_HELPER_VERIFIED" == true ]] || MYCELIUM_HELPER_VERIFIED=false
+  _MYCELIUM_HELPER_CHECKED_ROOT="$repo_root"
+}
+
+# Print the shell-quoted invocation target for an allowlisted Mycelium helper:
+# `<quoted REPO_ROOT/.mycelium/helper.py> <name>` when verified, otherwise
+# `<quoted fallback_script>`. Call mycelium_check_helper_launcher first in the
+# parent shell so repeated $(mycelium_helper_cmd ...) calls spawn no Python.
+mycelium_helper_cmd() {
+  local helper_name="$1"
+  local fallback_script="$2"
+  local repo_root="${3:-${REPO_ROOT:-}}"
+  if [[ -n "$repo_root" ]]; then
+    if [[ "$_MYCELIUM_HELPER_CHECKED_ROOT" != "$repo_root" ]]; then
+      mycelium_check_helper_launcher "$repo_root"
+    fi
+    if [[ "$MYCELIUM_HELPER_VERIFIED" == true ]]; then
+      printf '%s %s' "$(mycelium_shell_word "${repo_root}/.mycelium/helper.py")" "$(mycelium_shell_word "$helper_name")"
+      return 0
+    fi
+  fi
+  mycelium_shell_word "$fallback_script"
+}
+
 # Identity-free payloads keep compatibility with hosts predating session IDs,
 # including their markerless activity enforcement, so they may initialize the
 # shared state. An identified payload cannot create markerless state: it
@@ -300,10 +352,11 @@ mycelium_prepare_post_tool_state() {
 MYCELIUM_POST_TOOL_UNRECORDED=0
 mycelium_prepare_locked_post_tool_state() {
   local allow_reopen="${3:-}"
+  local check_helper="${4:-}"
   local status=0
   MYCELIUM_POST_TOOL_UNRECORDED=0
   mycelium__post_tool_prepare_mode "$2" || return 1
-  mycelium__prepare_locked_post_tool_state_once "$1" "$2" || status=$?
+  mycelium__prepare_locked_post_tool_state_once "$1" "$2" "$check_helper" || status=$?
   if (( status == 0 )); then
     return 0
   fi
@@ -316,7 +369,7 @@ mycelium_prepare_locked_post_tool_state() {
   mycelium_reopen_post_tool_transaction "$1" "$2" || return 1
   mycelium__post_tool_prepare_mode "$2" || return 1
   status=0
-  mycelium__prepare_locked_post_tool_state_once "$1" "$2" || status=$?
+  mycelium__prepare_locked_post_tool_state_once "$1" "$2" "$check_helper" || status=$?
   if (( status == 2 )); then
     MYCELIUM_POST_TOOL_UNRECORDED=1
     mycelium__record_unrecorded_event "$1" "$2"
@@ -605,15 +658,31 @@ mycelium__checked_shared_state_dir() {
 # died. A failed revalidation (5-7) is Stop having accepted meanwhile, a
 # no-op; those ops also reassign STATE_DIR, so no evidence is written there.
 mycelium__prepare_locked_post_tool_state_once() {
-  if ! mycelium__state "$1" "$2" \
-    "prepare:$MYCELIUM__PREPARE_MODE" select:read-only owns \
-    lock:session \
-    prepare:read-only select:read-only owns \
-    marker; then
+  local check_helper="${3:-}"
+  local -a ops=(
+    "prepare:$MYCELIUM__PREPARE_MODE" select:read-only owns
+    lock:session
+    prepare:read-only select:read-only owns
+    marker
+  )
+  if [[ "$check_helper" == check-helper ]]; then
+    ops+=(check:helper)
+  fi
+  if ! mycelium__state "$1" "$2" "${ops[@]}"; then
     if (( MYCELIUM__STATE_FAILED == 8 )); then
       # Authorized and locked; only the marker read died. The old helper
       # read a crashed marker reader as an invalid marker and carried on.
       mycelium__state_marker_unread
+      if [[ "$check_helper" == check-helper ]]; then
+        MYCELIUM_HELPER_VERIFIED=false
+        _MYCELIUM_HELPER_CHECKED_ROOT="$1"
+      fi
+      return 0
+    fi
+    if [[ "$check_helper" == check-helper ]] && (( MYCELIUM__STATE_FAILED == 9 )); then
+      # Authorized, locked, and marker read; helper verification falls closed.
+      MYCELIUM_HELPER_VERIFIED=false
+      _MYCELIUM_HELPER_CHECKED_ROOT="$1"
       return 0
     fi
     mycelium__state_release_held

@@ -570,3 +570,305 @@ def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analys
             repo, f"python3 .mycelium/helper.py {helper_name} --help", "--check-execution"
         )
         assert proc.returncode == 1, (helper_name, proc.stdout, proc.stderr)
+
+
+def _run_state_check_helper(
+    repo: Path,
+    *,
+    requested_state: str = "",
+    shared_state: str = "",
+    state_script: Path | None = None,
+) -> tuple[int, dict[str, str], list[str]]:
+    script = state_script or (HOOKS_DIR / "mycelium_hook_state.py")
+    res = subprocess.run(
+        [
+            sys.executable, "-I", "-S", str(script),
+            "1234", "claude", "ok", "sid-check",
+            str(repo), "", shared_state, requested_state, str(PLUGIN_ROOT),
+            "check:helper",
+        ],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    fields = res.stdout.split("\x00")
+    assigned: dict[str, str] = {}
+    i = 0
+    while i < len(fields):
+        if fields[i] == "set" and i + 2 < len(fields):
+            assigned[fields[i + 1]] = fields[i + 2]
+            i += 3
+        else:
+            i += 1
+    return res.returncode, assigned, fields
+
+
+def test_check_helper_state_op_verifies_and_fails_closed(tmp_path: Path) -> None:
+    """`mycelium_hook_state.py` `check:helper` emits MYCELIUM_HELPER_VERIFIED=true
+    only when `.mycelium/helper.py` is SHA-256 verified and dispatches to THIS active
+    plugin install; all tampered, symlinked, stale-bundle, or custom-state-dir cases
+    fail closed to `false` without aborting the batch."""
+    import shutil
+
+    repo = _make_repo(tmp_path)
+
+    # Positive: seeded launcher pointing to active PLUGIN_ROOT verifies cleanly.
+    rc, assigned, fields = _run_state_check_helper(repo)
+    assert rc == 0 and "fail" not in fields and "end" in fields
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "true"
+
+    # Negative 1: custom MYCELIUM_STATE_DIR override pointing elsewhere fails closed.
+    custom_dir = repo / ".mycelium-alt"
+    custom_dir.mkdir()
+    _, assigned, _ = _run_state_check_helper(repo, requested_state=str(custom_dir))
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+
+    # Negative 1b: symlinked ancestor in MYCELIUM_STATE_DIR or symlinked MYCELIUM_SHARED_STATE_DIR
+    # pointing back to .mycelium must fail closed even though os.stat agrees with .mycelium.
+    alias_dir = repo / "alias"
+    alias_dir.symlink_to(repo)
+    _, assigned, _ = _run_state_check_helper(repo, requested_state="alias/.mycelium")
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+    shared_link = repo / ".mycelium-link"
+    shared_link.symlink_to(repo / ".mycelium")
+    _, assigned, _ = _run_state_check_helper(repo, shared_state=str(shared_link))
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+
+    # Negative 1c: symlinked plugin-root alias or `..` traversal pointing to active PLUGIN_ROOT
+    # must fail closed.
+    plugin_alias = tmp_path / "plugin_alias"
+    plugin_alias.symlink_to(PLUGIN_ROOT)
+    (repo / ".mycelium" / "plugin-root").write_text(f"{plugin_alias}\n", encoding="utf-8")
+    _, assigned, _ = _run_state_check_helper(repo)
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}/skills/..\n", encoding="utf-8")
+    _, assigned, _ = _run_state_check_helper(repo)
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}\n", encoding="utf-8")
+
+    # Negative 2: stale plugin-root pointing to a DIFFERENT valid Mycelium install fails closed.
+    other_bundle = tmp_path / "other_mycelium"
+    (other_bundle / ".claude-plugin").mkdir(parents=True)
+    (other_bundle / ".claude-plugin" / "plugin.json").write_text('{"name":"mycelium"}\n')
+    (other_bundle / "skills" / "core" / "scripts").mkdir(parents=True)
+    shutil.copy2(
+        SCRIPTS_DIR / "mycelium_helper.py",
+        other_bundle / "skills" / "core" / "scripts" / "mycelium_helper.py",
+    )
+    (repo / ".mycelium" / "plugin-root").write_text(f"{other_bundle}\n", encoding="utf-8")
+    _, assigned, _ = _run_state_check_helper(repo)
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}\n", encoding="utf-8")
+
+    # Negative 3: tampered helper.py (even +1 byte) fails closed.
+    launcher = repo / ".mycelium" / "helper.py"
+    launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES + b"\n")
+    _, assigned, _ = _run_state_check_helper(repo)
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+
+    # Negative 4: symlinked helper.py (pointing to identical bytes) fails closed.
+    decoy = tmp_path / "decoy_helper.py"
+    decoy.write_bytes(mh.LAUNCHER_SHIM_BYTES)
+    launcher.unlink()
+    launcher.symlink_to(decoy)
+    _, assigned, _ = _run_state_check_helper(repo)
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+
+    # Negative 5: missing helper.py fails closed.
+    launcher.unlink()
+    _, assigned, _ = _run_state_check_helper(repo)
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+
+    # Negative 6: partial install missing mycelium_helper.py fails closed without crashing.
+    mh.write_helper_launcher(repo)
+    partial_core = tmp_path / "partial_core_check"
+    shutil.copytree(HOOKS_DIR, partial_core / "hooks")
+    (partial_core / "scripts").mkdir()
+    rc, assigned, fields = _run_state_check_helper(
+        repo, state_script=partial_core / "hooks" / "mycelium_hook_state.py"
+    )
+    assert rc == 0 and "fail" not in fields and "end" in fields
+    assert assigned.get("MYCELIUM_HELPER_VERIFIED") == "false"
+
+
+def test_stop_and_post_action_hooks_prefer_verified_helper_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Both mycelium-post-action.sh and mycelium-stop-check.sh emit verified
+    `.mycelium/helper.py <name>` commands (even when the repo path has spaces),
+    and fail closed to direct bundled scripts whenever helper.py is missing,
+    tampered, or points at a different install."""
+    import re
+    import shlex
+
+    repo = tmp_path / "mycelium spaced repo"
+    (repo / ".living" / "findings").mkdir(parents=True)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n", encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n\n", encoding="utf-8")
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n\n", encoding="utf-8")
+    (repo / "analysis" / "demo").mkdir(parents=True)
+    (repo / "analysis" / "demo" / "fit.py").write_text("print('fit')\n", encoding="utf-8")
+    (repo / "analysis" / "demo" / "dvc.yaml").write_text("stages: {}\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+    sid = "sid-hook-helper"
+    env = dict(os.environ, MYCELIUM_HOOK_HOST="codex", MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1")
+
+    def run_hook(name: str, payload: dict) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [bash_bin, str(HOOKS_DIR / name)],
+            cwd=str(repo),
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+
+    # 1. SessionStart seeds .mycelium/plugin-root and .mycelium/helper.py.
+    start = run_hook("mycelium-health.sh", {"session_id": sid, "cwd": str(repo), "source": "startup"})
+    assert start.returncode == 0, start.stderr
+    assert (repo / ".mycelium" / "helper.py").read_bytes() == mh.LAUNCHER_SHIM_BYTES
+
+    # 2. PostToolUse (mycelium-post-action.sh) emits verified helper.py for all directives.
+    pa = run_hook(
+        "mycelium-post-action.sh",
+        {
+            "session_id": sid,
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_use_id": "call-1",
+            "tool_input": {"command": f"{shlex.quote(sys.executable)} analysis/demo/fit.py"},
+            "tool_response": {"exit_code": 0, "stdout": "fit\n"},
+        },
+    )
+    assert pa.returncode == 0, pa.stderr
+    ctx = json.loads(pa.stdout)["hookSpecificOutput"]["additionalContext"]
+    for helper_name in (
+        "record_living_entry",
+        "upsert_registry_row",
+        "upsert_table_row",
+        "setup_workflow",
+    ):
+        assert f".mycelium/helper.py {helper_name}" in ctx, (helper_name, ctx)
+    for raw_script in (
+        "skills/core/scripts/record_living_entry.py",
+        "skills/core/scripts/upsert_registry_row.py",
+        "skills/core/scripts/upsert_table_row.py",
+        "skills/core/scripts/setup_workflow.py",
+    ):
+        assert raw_script not in ctx, (raw_script, ctx)
+
+    # 3. DVC export directive emits helper.py AND copy-pasting it suppresses duplicate reminder
+    #    even with spaces in the repository path.
+    (repo / ".living" / "workflow.json").write_text('{"tool": "dvc"}\n', encoding="utf-8")
+    pa_dvc = run_hook(
+        "mycelium-post-action.sh",
+        {
+            "session_id": sid,
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_use_id": "call-2",
+            "tool_input": {"command": "dvc repro analysis/demo/dvc.yaml"},
+            "tool_response": {"exit_code": 0, "stdout": ""},
+        },
+    )
+    assert pa_dvc.returncode == 0, pa_dvc.stderr
+    dvc_ctx = json.loads(pa_dvc.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "DECLARED STEPS:" in dvc_ctx
+    assert ".mycelium/helper.py export_declared_steps" in dvc_ctx
+    assert "skills/core/scripts/export_declared_steps.py" not in dvc_ctx
+    m_exp = re.search(r"(python3 [^\n]+?export_declared_steps --root [^\n]+? dvc)(?= \()", dvc_ctx)
+    assert m_exp, dvc_ctx
+    for candidate_export in (
+        f"dvc repro analysis/demo/dvc.yaml && {m_exp.group(1)}",
+        f'dvc repro analysis/demo/dvc.yaml && python3 "{repo}/.mycelium/helper.py" export_declared_steps --root "{repo}" dvc',
+        f"dvc repro analysis/demo/dvc.yaml && python3 '{repo}/.mycelium/helper.py' export_declared_steps --root '{repo}' dvc",
+        f"dvc repro analysis/demo/dvc.yaml\npython3 $'{repo}/.mycelium/helper.py' export_declared_steps --root $'{repo}' dvc",
+    ):
+        pa_dvc_done = run_hook(
+            "mycelium-post-action.sh",
+            {
+                "session_id": sid,
+                "cwd": str(repo),
+                "tool_name": "Bash",
+                "tool_use_id": "call-3",
+                "tool_input": {"command": candidate_export},
+                "tool_response": {"exit_code": 0, "stdout": ""},
+            },
+        )
+        assert pa_dvc_done.returncode == 0, pa_dvc_done.stderr
+        assert "DECLARED STEPS:" not in pa_dvc_done.stdout, (candidate_export, pa_dvc_done.stdout)
+
+    # Lookalike script suffix `my_helper.py` must NOT suppress the DVC export reminder.
+    pa_dvc_lookalike = run_hook(
+        "mycelium-post-action.sh",
+        {
+            "session_id": sid,
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_use_id": "call-3b",
+            "tool_input": {
+                "command": "dvc repro analysis/demo/dvc.yaml && python3 my_helper.py export_declared_steps dvc"
+            },
+            "tool_response": {"exit_code": 0, "stdout": ""},
+        },
+    )
+    assert pa_dvc_lookalike.returncode == 0, pa_dvc_lookalike.stderr
+    assert "DECLARED STEPS:" in pa_dvc_lookalike.stdout
+
+    # 4. Stop block emits verified helper.py command that executes from both repo root
+    #    and a subdirectory, and is suppressed by extract_data_lineage_event.
+    (repo / "analysis" / "demo" / "fit.py").write_text("print('fit v2')\n", encoding="utf-8")
+    stop = run_hook("mycelium-stop-check.sh", {"session_id": sid, "cwd": str(repo)})
+    assert stop.returncode == 0, stop.stderr
+    reason = json.loads(stop.stdout)["reason"]
+    commands = re.findall(r"`([^`]*)`", reason)
+    assert len(commands) == 1, reason
+    cmd_str = commands[0]
+    words = shlex.split(cmd_str)
+    assert words[0] == "python3"
+    assert Path(words[1]).name == "helper.py" and Path(words[1]).parent.name == ".mycelium"
+    assert words[2:4] == ["record_living_entry", "learning"]
+    assert "skills/core/scripts/record_living_entry.py" not in reason
+    for run_cwd in (repo, repo / "analysis" / "demo"):
+        ran = subprocess.run(
+            cmd_str, shell=True, cwd=str(run_cwd), capture_output=True, text=True, timeout=30
+        )
+        assert ran.returncode == 0, (run_cwd, ran.stderr)
+        assert "--title" in ran.stdout and "--why-it-matters" in ran.stdout
+    exe_check = _run_extractor(repo, cmd_str, "--check-execution")
+    assert exe_check.returncode == 1, (cmd_str, exe_check.stdout, exe_check.stderr)
+
+    # 5. Tampering helper.py makes Stop and PostToolUse fail closed to direct bundled scripts.
+    (repo / ".mycelium" / "helper.py").write_bytes(mh.LAUNCHER_SHIM_BYTES + b"# tampered\n")
+    stop_fb = run_hook("mycelium-stop-check.sh", {"session_id": sid, "cwd": str(repo)})
+    assert stop_fb.returncode == 0, stop_fb.stderr
+    reason_fb = json.loads(stop_fb.stdout)["reason"]
+    cmds_fb = re.findall(r"`([^`]*)`", reason_fb)
+    assert len(cmds_fb) == 1, reason_fb
+    words_fb = shlex.split(cmds_fb[0])
+    assert Path(words_fb[1]).name == "record_living_entry.py"
+    ran_fb = subprocess.run(
+        cmds_fb[0], shell=True, cwd=str(repo), capture_output=True, text=True, timeout=30
+    )
+    assert ran_fb.returncode == 0, ran_fb.stderr
+
+    pa_dvc_fb = run_hook(
+        "mycelium-post-action.sh",
+        {
+            "session_id": sid,
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_use_id": "call-4",
+            "tool_input": {"command": "dvc repro analysis/demo/dvc.yaml"},
+            "tool_response": {"exit_code": 0, "stdout": ""},
+        },
+    )
+    assert pa_dvc_fb.returncode == 0, pa_dvc_fb.stderr
+    assert "export_declared_steps.py" in pa_dvc_fb.stdout
+    assert ".mycelium/helper.py export_declared_steps" not in pa_dvc_fb.stdout

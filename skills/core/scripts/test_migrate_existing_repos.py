@@ -62,7 +62,7 @@ class TestReanchorClaudeMd:
         content = (fake_repo / "CLAUDE.md").read_text()
         assert ".living/INDEX.md" in content
         assert "Knowledge index" in content
-        assert '"$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py"' in content
+        assert "python3 .mycelium/helper.py recall_lessons" in content
         assert "python3 skills/core/scripts/recall_lessons.py" not in content
         # Callout sits inside Quick Orientation section, before the numbered list
         assert content.index("Knowledge index") < content.index("Read `.living/` first")

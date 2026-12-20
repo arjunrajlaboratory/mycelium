@@ -48,6 +48,7 @@ explicitly because bash may hold them unexported. The ops are:
     marker-at=PATH    mycelium_read_active_log_marker on PATH
     owner-at=PATH     mycelium_read_session_owner_id on PATH
     seed:helper       best-effort seed/refresh of .mycelium/helper.py (never fails)
+    check:helper      verify .mycelium/helper.py dispatches to this bundle (never fails; sets MYCELIUM_HELPER_VERIFIED)
 
 Output is a sequence of NUL-terminated fields:
 
@@ -1041,6 +1042,71 @@ class State:
         except (OSError, ValueError, ImportError) as exc:
             sys.stderr.write(f"Mycelium: helper launcher not updated: {exc}\n")
 
+    def check_helper(self) -> None:
+        """Verify `.mycelium/helper.py` dispatches to this active plugin install.
+
+        Emits `MYCELIUM_HELPER_VERIFIED` (`true`/`false`) and never fails the
+        state batch. Fails closed on custom `MYCELIUM_STATE_DIR` overrides
+        (including symlinked ancestors), symlinks on `.mycelium`, `helper.py`,
+        `plugin-root`, or intermediate bundle directories, byte mismatch,
+        missing/stale `.mycelium/plugin-root`, or any verification error so
+        callers fall back to direct bundled scripts.
+        """
+        verified = False
+        try:
+            if self.repo_root:
+                scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+                if str(scripts_dir) not in sys.path:
+                    sys.path.insert(0, str(scripts_dir))
+                import mycelium_guards as _mg
+                import mycelium_helper as _mh
+
+                repo_phys = physical_dir(self.repo_root)
+                repo_path = Path(repo_phys)
+                expected_shared = repo_path / ".mycelium"
+                custom_redirect = False
+                for candidate in (self.requested_state, self.shared_state_dir):
+                    if not candidate:
+                        continue
+                    try:
+                        validated = self.validate_requested_state(repo_phys, candidate)
+                    except OpFailed:
+                        custom_redirect = True
+                        break
+                    if (
+                        _mg.same_file(
+                            Path(validated), expected_shared, follow_symlinks=False
+                        )
+                        is not True
+                    ):
+                        custom_redirect = True
+                        break
+                if not custom_redirect:
+                    launcher_path = expected_shared / "helper.py"
+                    ok, plugin_root = _mh.verify_helper_launcher(launcher_path)
+                    active_root = Path(__file__).resolve().parents[3]
+                    active_dispatcher = scripts_dir / "mycelium_helper.py"
+                    if (
+                        ok
+                        and plugin_root is not None
+                        and ".." not in plugin_root.parts
+                        and _mh.is_mycelium_plugin_root(plugin_root)
+                        and _mg.same_file(
+                            plugin_root, active_root, follow_symlinks=False
+                        )
+                        is True
+                        and _mg.same_file(
+                            plugin_root / "skills" / "core" / "scripts" / "mycelium_helper.py",
+                            active_dispatcher,
+                            follow_symlinks=False,
+                        )
+                        is True
+                    ):
+                        verified = True
+        except Exception:
+            verified = False
+        self.assign("MYCELIUM_HELPER_VERIFIED", "true" if verified else "false")
+
     # -- driver -------------------------------------------------------------
 
     def run(self) -> None:
@@ -1068,6 +1134,8 @@ class State:
                     self.owner(op[len("owner-at="):])
                 elif op == "seed:helper":
                     self.seed_helper()
+                elif op == "check:helper":
+                    self.check_helper()
                 else:
                     raise OpFailed
             except Busy:
