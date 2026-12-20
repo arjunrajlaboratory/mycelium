@@ -491,13 +491,17 @@ def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analys
         PLUGIN_ROOT / "skills" / "core" / "references",
         *(p for p in (PLUGIN_ROOT / "skills").glob("*/SKILL.md")),
     ]
+    text_suffixes = {".md", ".template"}
     found: list[tuple[str, str]] = []
     for root in roots:
         paths = [root] if root.is_file() else sorted(root.rglob("*"))
         for path in paths:
-            if not path.is_file():
+            if not path.is_file() or path.suffix not in text_suffixes:
                 continue
-            rel = path.relative_to(PLUGIN_ROOT).as_posix()
+            rel_parts = path.relative_to(PLUGIN_ROOT).parts
+            if any(part == "__pycache__" or part.startswith(".") for part in rel_parts):
+                continue
+            rel = "/".join(rel_parts)
             text = path.read_text(encoding="utf-8")
             for match in rx.finditer(text):
                 token = match.group(1)
@@ -531,8 +535,8 @@ def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analys
     ):
         assert expected in seen_helpers, f"{expected} missing from documented launcher snippets"
 
-    # Active-bundle invariant: review-report validator must NEVER route through .mycelium/helper.py
-    # (which reads .mycelium/plugin-root rather than the active skill bundle).
+    # Active-bundle invariants: review-report validator and convention-pack upgrade
+    # checks must route through the active skill bundle, never .mycelium/helper.py.
     for review_doc in (
         PLUGIN_ROOT / "skills" / "review" / "SKILL.md",
         PLUGIN_ROOT / "skills" / "core" / "references" / "review" / "synthesis.md",
@@ -541,6 +545,9 @@ def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analys
         assert ".mycelium/helper.py validate_review_report" not in review_doc.read_text(
             encoding="utf-8"
         ), review_doc
+    assert ".mycelium/helper.py install_convention" not in (
+        PLUGIN_ROOT / "skills" / "report" / "SKILL.md"
+    ).read_text(encoding="utf-8")
 
     # Newly added allowlist helpers must suppress analysis classification via extractor.
     repo = _make_repo(tmp_path)

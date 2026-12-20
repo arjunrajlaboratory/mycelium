@@ -14,17 +14,21 @@ description: >
 
 ## Bundled paths
 
-In an initialized repository, prefer running bundled Mycelium helper scripts from
-the repository root via `python3 .mycelium/helper.py <helper> [args...]` (for
-example, `python3 .mycelium/helper.py recall_lessons --living-dir .living/ ...`;
-no `P=$(cat .mycelium/plugin-root)` shell variables needed). Resolve non-script
-paths beginning with `skills/`, `network/`, or `todo/` (and pre-init
-`init_repo.py` or `migrate_existing_repos.py` when `.mycelium/helper.py` is not
-yet present) relative to the Mycelium plugin root—two directories above this
-`SKILL.md` (the directory holding `skills/`, `.claude-plugin/`,
-`.codex-plugin/`, or `plugin.json`)—not relative to the user's working
-repository. Keep `.living/`, `.mycelium/`, and project manifest paths relative
-to the user's repository.
+In an initialized repository whose `.mycelium/helper.py` carries Mycelium's
+`# mycelium-helper-launcher-v1` header, prefer running bundled Mycelium helper
+scripts from the repository root via `python3 .mycelium/helper.py <helper> [args...]`
+(for example, `python3 .mycelium/helper.py recall_lessons --living-dir .living/ ...`;
+no `P=$(cat .mycelium/plugin-root)` shell variables needed). If `.mycelium/helper.py`
+is absent, user-authored, or exits with a launcher/missing-dispatcher error on
+stderr (which also returns exit 2 — never treat a launcher error as a `status`
+helper's exit-2 answer), fall back to `python3 "<plugin-root>/skills/core/scripts/<helper>.py" ...`
+from the active skill bundle. Always resolve non-script paths beginning with
+`skills/`, `network/`, or `todo/` (as well as pre-init `init_repo.py`,
+`migrate_existing_repos.py`, `validate_review_report.py`, and convention upgrades)
+relative to the active Mycelium plugin root—two directories above this `SKILL.md`
+(the directory holding `skills/`, `.claude-plugin/`, `.codex-plugin/`, or
+`plugin.json`)—not relative to the user's working repository. Keep `.living/`,
+`.mycelium/`, and project manifest paths relative to the user's repository.
 
 When invoked, identify the mode the user needs, read its full protocol reference
 when indicated, and follow it.

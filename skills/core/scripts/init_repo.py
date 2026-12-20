@@ -368,6 +368,17 @@ def refresh_generated_guidance(content: str, canonical: str) -> str:
 
 
 _WORKFLOW_RULE_PREFIX = "- **Use the repository's workflow tool for kept results.**"
+_LEGACY_WORKFLOW_RULE_LINE = (
+    "- **Use the repository's workflow tool for kept results.** Once per session, "
+    "before running analysis code, run "
+    '`python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/setup_workflow.py" status` '
+    "from the repository root. Exit 2 means the repository has not chosen between "
+    "Snakemake, DVC, and neither: ask the user and follow the instructions it prints "
+    "before you keep any result. With Snakemake or DVC, ask before the repository's "
+    "first run through the tool, and have every kept result come from a declared step "
+    "run through it, as "
+    "`$(cat .mycelium/plugin-root)/skills/core/references/workflow-guide.md` describes\n"
+)
 _RUN_SH_RULE_PREFIX = "- Every analysis must have a `run.sh` or `run.py`"
 _CLAUDE_SCIENCE_RULE_PREFIX = "- **On Claude Code, check the Claude Science core plugin.**"
 
@@ -418,15 +429,21 @@ def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
 
 
 def _insert_generated_rule(
-    content: str, canonical: str, rule_prefix: str, anchor_prefixes: tuple[str, ...]
+    content: str,
+    canonical: str,
+    rule_prefix: str,
+    anchor_prefixes: tuple[str, ...],
+    *,
+    legacy_anchors: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
     """Insert one generated rule line after the first usable anchor line.
 
     Insert only: a repository that already has the rule, edited or not,
-    keeps its text. An anchor is usable when its canonical line appears
-    exactly once outside code fences, verbatim, so the rule lands in the
-    generated list and authored examples are never rewritten. Anchors are
-    tried in order; with none usable the content is returned unchanged.
+    keeps its text. An anchor is usable when its canonical line (or a listed
+    previous canonical spelling) appears exactly once outside code fences,
+    verbatim, so the rule lands in the generated list and authored examples
+    are never rewritten. Anchors are tried in order; with none usable the
+    content is returned unchanged.
     """
     canonical_lines = canonical.splitlines(keepends=True)
     rule = [line for line in canonical_lines if line.startswith(rule_prefix)]
@@ -440,7 +457,8 @@ def _insert_generated_rule(
         anchor = [line for line in canonical_lines if line.startswith(anchor_prefix)]
         if len(anchor) != 1:
             continue
-        matches = [index for index, line in live if line == anchor[0]]
+        candidates = (anchor[0], *((legacy_anchors or {}).get(anchor_prefix, ())))
+        matches = [index for index, line in live if line in candidates]
         if len(matches) == 1:
             current_lines.insert(matches[0] + 1, rule[0])
             return "".join(current_lines)
@@ -457,14 +475,17 @@ def _insert_workflow_rule(content: str, canonical: str) -> str:
 def _insert_claude_science_rule(content: str, canonical: str) -> str:
     """Insert the Claude Science check after the generated workflow rule.
 
-    A repository that rewrote its workflow rule still gets the check, after
-    the generated run.sh rule instead; its workflow rule is left as written.
+    Accepts both the current and pre-launcher canonical workflow rules as
+    anchors without rewriting existing guidance. A repository that rewrote
+    its workflow rule still gets the check, after the generated run.sh rule
+    instead; its workflow rule is left as written.
     """
     return _insert_generated_rule(
         content,
         canonical,
         _CLAUDE_SCIENCE_RULE_PREFIX,
         (_WORKFLOW_RULE_PREFIX, _RUN_SH_RULE_PREFIX),
+        legacy_anchors={_WORKFLOW_RULE_PREFIX: (_LEGACY_WORKFLOW_RULE_LINE,)},
     )
 
 

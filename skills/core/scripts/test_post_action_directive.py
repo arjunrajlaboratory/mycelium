@@ -231,8 +231,8 @@ def test_skill_section_is_the_single_full_description():
     skill = SKILL.read_text(encoding="utf-8")
     section = skill[skill.index("## Post-Action Hook Protocol"):skill.index("## Automated Enforcement")]
     # The items the two copies used to disagree on are all in the skill.
-    for item in ("validate_structure.py", "todo/", ".living/findings/", "FINDINGS_REGISTRY.md",
-                 "LOG_REGISTRY", "record_living_entry.py"):
+    for item in (".mycelium/helper.py validate_structure", "todo/", ".living/findings/", "FINDINGS_REGISTRY.md",
+                 "LOG_REGISTRY", ".mycelium/helper.py record_living_entry"):
         assert item in section, item
     # Stated as a completion criterion, without boosters or the placeholder.
     assert "Before the turn ends" in section

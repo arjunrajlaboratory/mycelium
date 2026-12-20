@@ -1025,7 +1025,7 @@ class TestMigrateOne:
             for line in canonical.splitlines()
             if line.startswith(WORKFLOW_PREFIX)
         )
-        assert "setup_workflow.py" in workflow_line
+        assert "python3 .mycelium/helper.py setup_workflow status" in workflow_line
         old = canonical.replace(workflow_line + "\n", "", 1)
         assert WORKFLOW_PREFIX not in old
         guidance_path.write_text(old, encoding="utf-8")
@@ -1120,7 +1120,7 @@ class TestMigrateOne:
         canonical = guidance_path.read_text(encoding="utf-8")
         lines = canonical.splitlines()
         rule = next(line for line in lines if line.startswith(CLAUDE_SCIENCE_PREFIX))
-        assert "setup_claude_science.py" in rule
+        assert "python3 .mycelium/helper.py setup_claude_science status" in rule
         workflow = next(line for line in lines if line.startswith(WORKFLOW_PREFIX))
         assert lines.index(rule) == lines.index(workflow) + 1
         old = canonical.replace(rule + "\n", "", 1)
@@ -1133,6 +1133,41 @@ class TestMigrateOne:
 
         repaired = guidance_path.read_text(encoding="utf-8")
         assert repaired == canonical
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+
+    def test_adds_claude_science_check_after_legacy_workflow_rule_when_run_sh_customized(
+        self, fake_repo: Path
+    ) -> None:
+        """An existing repo with the pre-launcher canonical workflow rule and a
+        customized run.sh rule still receives the Claude Science rule without
+        rewriting its existing workflow or run.sh guidance."""
+        import init_repo
+
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        lines = canonical.splitlines(keepends=True)
+        science_line = next(l for l in lines if l.startswith(CLAUDE_SCIENCE_PREFIX))
+        workflow_line = next(l for l in lines if l.startswith(WORKFLOW_PREFIX))
+        run_sh_line = next(l for l in lines if l.startswith(RUN_SH_PREFIX))
+        legacy_doc = canonical.replace(science_line, "", 1)
+        legacy_doc = legacy_doc.replace(workflow_line, init_repo._LEGACY_WORKFLOW_RULE_LINE, 1)
+        custom_run_sh = "- Every analysis has a custom reproduction entry point\n"
+        legacy_doc = legacy_doc.replace(run_sh_line, custom_run_sh, 1)
+        guidance_path.write_text(legacy_doc, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo, dry_run=True) is True
+        assert guidance_path.read_text(encoding="utf-8") == legacy_doc
+        assert mig.ensure_cross_agent_guidance(fake_repo) is True
+
+        repaired = guidance_path.read_text(encoding="utf-8")
+        repaired_lines = repaired.splitlines(keepends=True)
+        assert init_repo._LEGACY_WORKFLOW_RULE_LINE in repaired_lines
+        assert custom_run_sh in repaired_lines
+        assert science_line in repaired_lines
+        assert repaired_lines.index(science_line) == (
+            repaired_lines.index(init_repo._LEGACY_WORKFLOW_RULE_LINE) + 1
+        )
         assert mig.ensure_cross_agent_guidance(fake_repo) is False
 
     def test_guidance_older_than_both_rules_gets_both_in_order(
