@@ -1,0 +1,80 @@
+{
+  "schema_version": "mycelium.session_trace.v1",
+  "name": "codex-post-note-work-and-stop-retry",
+  "description": "Anonymized Codex trace verifying PR #297 post-note work ordering and PR #299 verified Stop launcher prompt: editing .living/decisions.md before running a script must block Stop, emit .mycelium/helper.py record_living_entry, and accept once that exact command is executed.",
+  "host": "codex",
+  "repo_files": {
+    "data/raw/sample.csv": "id,score\n1,2.0\n2,3.0\n",
+    "analysis/demo/postcheck.py": "import json\nfrom pathlib import Path\nrows = Path('data/raw/sample.csv').read_text(encoding='utf-8').splitlines()\nPath('analysis/demo/postcheck.json').write_text(json.dumps({'rows': len(rows) - 1}) + '\\n', encoding='utf-8')\n"
+  },
+  "events": [
+    {
+      "type": "session_start",
+      "session_id": "trace-codex-2",
+      "source": "startup"
+    },
+    {
+      "type": "edit",
+      "session_id": "trace-codex-2",
+      "path": ".living/decisions.md",
+      "append": "\n### [2026-12-20] Preliminary decision before postcheck\n- **Decision**: Run postcheck after initial draft.\n"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-2",
+      "command": "python3 analysis/demo/postcheck.py"
+    },
+    {
+      "type": "stop",
+      "session_id": "trace-codex-2",
+      "retry": false,
+      "record_stop_command_as": "stop_cmd"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-2",
+      "command": "{stop_cmd_prefix} --title 'Post-note script triggers Stop retry' --category gotcha --rule 'Record a learning after scripts run past the last .living/ edit.' --what-happened 'postcheck.py ran after .living/decisions.md was edited.' --why-it-matters 'Prevents unrecorded post-note runs.' --resolution 'Executed exact Stop-emitted helper command.' --tag demo --mitigation-type structural --candidate 'test_session_trace_replay.py'"
+    },
+    {
+      "type": "write_handoff",
+      "session_id": "trace-codex-2"
+    },
+    {
+      "type": "stop",
+      "session_id": "trace-codex-2",
+      "retry": true
+    }
+  ],
+  "expectations": {
+    "stop_decisions": [
+      {
+        "session_id": "trace-codex-2",
+        "index": 0,
+        "decision": "block",
+        "forbid_substrings": [
+          "skills/core/scripts/record_living_entry.py"
+        ],
+        "require_helper_command": true
+      },
+      {
+        "session_id": "trace-codex-2",
+        "index": 1,
+        "decision": "accept"
+      }
+    ],
+    "expected_manifest_count": 1,
+    "max_skips": 0,
+    "required_scripts": [
+      "analysis/demo/postcheck.py"
+    ],
+    "require_observations_non_unavailable": true,
+    "forbid_helper_skips": true,
+    "forbid_helper_actions": true,
+    "forbid_redacted_summary_paths": true,
+    "require_io_notes_empty": true,
+    "require_io_open_empty": true,
+    "require_zero_inline_note_hashes": true,
+    "require_completed_registry": true,
+    "require_handoff_marker": "Replayed sanitized session trace through Mycelium hooks."
+  }
+}

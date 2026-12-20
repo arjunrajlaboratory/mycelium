@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Deterministic full-stack E2E lifecycle suite, sanitized session-trace replay,
+  and tiny scientific canary repo builder
+  (`skills/core/scripts/test_e2e_full_lifecycle.py`,
+  `tools/session_trace_replay.py`, `tools/test_session_trace_replay.py`,
+  `skills/core/scripts/testdata/traces/*.json`, `tools/canary_repo.py`,
+  `tools/test_canary_repo.py`, `skills/lifecycle-audit/SKILL.md`).**
+  - Adds a `pytest.mark.platform` full-stack integration suite driving real
+    Claude Code, Codex, and Antigravity App hooks (with real captured host
+    envelopes and synthetic App WAL step store, zero mocked hooks) across a
+    disposable 60-row 2-stage DVC + BioLean canary repository: `SessionStart`,
+    unpaired vs paired `dvc repro` + `.mycelium/helper.py export_declared_steps`,
+    `check_md_report --check-sources`, `dataset_source_check --strict`,
+    `claim_ledger` (`sync-declared-deps`, `run-checks`, `verify --provenance-mode
+    strict` proving `declared_tool_verified` DVC table producers, `plan-review`,
+    `validate_review_report --seal-sidecar`, `ingest-review --require-sidecar`,
+    `gate-crystallize`), real `agent_id` subagents (including Codex child-rollout
+    reconciliation at main `Stop`) plus concurrent root-session isolation,
+    deterministic yielded calls closed by `Stop`, Antigravity compaction
+    `CHECKPOINT`, post-note work ordering before `Stop`, verified
+    `.mycelium/helper.py` Stop retry, non-fallback handoff + exact registry
+    finalization, and strict manifest / non-unavailable observation invariants
+    (`0` skipped calls, `0` `<v>` summary leaks, `0` lingering `io/notes/` or
+    `io/open/` files, `0` inline `note_hashes`).
+  - Adds `tools/session_trace_replay.py` (`mycelium.session_trace.v1`) and 4
+    anonymized trace fixtures under `skills/core/scripts/testdata/traces/`
+    replaying real-world multi-event failure shapes (overlapping + main/subagent
+    yielded Codex calls, post-note Stop retry, dynamic shell-variable wrapper vs
+    helper calls + `<v>` summary redaction, and Claude unpaired/paired DVC
+    export + `agent_id` subagent + `PostToolUseFailure` + concurrent root
+    isolation) through the real hooks (parametrized in
+    `test_e2e_full_lifecycle.py` for parallel/sharded CI execution, with fast
+    schema, security/isolation, negative, and CLI tests in
+    `tools/test_session_trace_replay.py`).
+  - Adds `tools/canary_repo.py` (`create_canary_repo` using `setup_workflow
+    choose dvc`, batch-adjusted held-out OLS benchmark, offline topological
+    schema-2.0 `make_dvc_shim` with stale-output removal, and CLI `--target-dir`
+    / `--print-prompt` BioLean smoke prompt) to generate a sub-2-second
+    synthetic scientific repository for fast live-host BioLean smoke runs and
+    `/mycelium:lifecycle-audit` sessions.
+
 ### Changed
 
 - **Runtime hooks and generated guidance prefer verified `.mycelium/helper.py`

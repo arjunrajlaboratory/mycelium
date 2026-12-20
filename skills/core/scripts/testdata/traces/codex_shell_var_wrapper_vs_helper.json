@@ -1,0 +1,81 @@
+{
+  "schema_version": "mycelium.session_trace.v1",
+  "name": "codex-shell-var-wrapper-vs-helper-and-redacted-summary",
+  "description": "Anonymized Codex trace contrasting .mycelium/helper.py (zero skips) against a user shell-variable wrapper (bounded unresolved-variable skip) while verifying missing inferred inputs redact to <v> on the action record without leaking <v> into summary.unique_inputs.",
+  "host": "codex",
+  "repo_files": {
+    ".living/learnings.md": "# Learnings\n\n### [2026-12-19] Seed demo learning\n- **Category**: tip\n- **Rule**: Keep trace replay learnings concise.\n- **What happened**: Seed entry for recall_lessons.\n- **Why it matters**: Gives recall_lessons a tagged match.\n- **Resolution**: Included in synthetic fixture.\n- **Tags**: [demo]\n- **mitigation_type**: structural\n- **structural_mitigation_candidate**: test_session_trace_replay.py\n",
+    "data/raw/real.csv": "id,x\n1,4.2\n",
+    "analysis/demo/run_dynamic.py": "from pathlib import Path\nPath('analysis/demo/dynamic_out.txt').write_text(Path('data/raw/real.csv').read_text(encoding='utf-8'), encoding='utf-8')\n",
+    "analysis/demo/reads_optional.py": "import os\nfrom pathlib import Path\nreal = Path('data/raw/real.csv').read_text(encoding='utf-8')\nif os.path.exists('data/raw/optional_missing.csv'):\n    open('data/raw/optional_missing.csv').read()\nPath('analysis/demo/summary_out.txt').write_text(real, encoding='utf-8')\n"
+  },
+  "events": [
+    {
+      "type": "session_start",
+      "session_id": "trace-codex-3",
+      "source": "startup"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-3",
+      "command": "export PATH=\"$PWD/.venv/bin:$PATH\"; python3 .mycelium/helper.py recall_lessons --living-dir .living --tag demo"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-3",
+      "command": "python3 \"$SCRIPT_DIR/run_dynamic.py\"",
+      "env": {
+        "SCRIPT_DIR": "analysis/demo"
+      }
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-3",
+      "command": "python3 analysis/demo/reads_optional.py"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-3",
+      "command": "python3 .mycelium/helper.py record_living_entry learning --living-dir .living --title 'Optional missing paths redact without leaking to summary' --category gotcha --rule 'Keep redacted placeholders out of manifest summary buckets.' --what-happened 'Dynamic shell wrapper produced unresolved-variable while optional_missing.csv redacted to <v>.' --why-it-matters 'Manifest summaries stay clean while preserving explicit shell-var skip telemetry.' --resolution 'Verified helper zero-skip and summary redaction filter.' --tag demo --mitigation-type structural --candidate 'test_session_trace_replay.py'"
+    },
+    {
+      "type": "write_handoff",
+      "session_id": "trace-codex-3"
+    },
+    {
+      "type": "stop",
+      "session_id": "trace-codex-3",
+      "retry": false
+    }
+  ],
+  "expectations": {
+    "stop_decisions": [
+      {
+        "session_id": "trace-codex-3",
+        "index": 0,
+        "decision": "accept"
+      }
+    ],
+    "expected_manifest_count": 1,
+    "max_skips": 1,
+    "required_skip_reasons": [
+      "script-unreadable"
+    ],
+    "required_skip_details": [
+      "unresolved-variable"
+    ],
+    "required_scripts": [
+      "analysis/demo/reads_optional.py"
+    ],
+    "require_observations_non_unavailable": true,
+    "forbid_helper_skips": true,
+    "forbid_helper_actions": true,
+    "forbid_redacted_summary_paths": true,
+    "require_redacted_action_io_exercised": true,
+    "require_io_notes_empty": true,
+    "require_io_open_empty": true,
+    "require_zero_inline_note_hashes": true,
+    "require_completed_registry": true,
+    "require_handoff_marker": "Replayed sanitized session trace through Mycelium hooks."
+  }
+}
