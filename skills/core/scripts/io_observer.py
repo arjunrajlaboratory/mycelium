@@ -365,6 +365,236 @@ def snapshot_path(state_dir: Path, host: str, session: str, call_id: str) -> Pat
     )
 
 
+NOTE_HASHES_MAX_BYTES = 64 * 1024
+
+
+def note_hashes_path(state_dir: Path, host: str, session: str, call_id: str) -> Path:
+    """Disposable per-call Pre reflection-hash sidecar (stored under `io/notes/`, never `io/pre/` or `calls.ndjson`)."""
+    return (
+        state_dir
+        / "io"
+        / "notes"
+        / _safe_component(host)
+        / _safe_component(session)
+        / f"{_safe_component(call_id)}.json"
+    )
+
+
+def write_note_hashes(path: Path, payload: dict[str, Any], *, io_root: Path) -> None:
+    """Write a per-call note-hash sidecar atomically, refusing symlinks."""
+    _check_dir(io_root, path.parent)
+    if os.path.lexists(path):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise OSError(f"refusing unsafe note sidecar: {path}")
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw) > NOTE_HASHES_MAX_BYTES:
+        raise OSError("note sidecar exceeds size cap")
+    fd, temp = tempfile.mkstemp(prefix=".notes.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def read_note_hashes(path: Path, *, io_root: Path) -> dict[str, Any] | None:
+    """Read a per-call note-hash sidecar with O_NOFOLLOW and a strict size bound."""
+    if not _io_dir_chain_safe(io_root, path.parent):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > NOTE_HASHES_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > NOTE_HASHES_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def is_unconfirmed_background(iv: Interval) -> bool:
+    """True for a background/detached writer that lacks host completion tracking."""
+    return bool((iv.detached or (iv.background and not iv.task)) and iv.end_reason != "denied")
+
+
+def done_note_hashes_path(path: Path) -> Path:
+    """Retired path for a completed call's note-hash sidecar."""
+    return path.with_name(path.name + ".done")
+
+
+def _note_hashes_for_snap(snap_file: Path, *, io_root: Path) -> Path | None:
+    if not snap_file.name.endswith(".snap"):
+        return None
+    stem = snap_file.name[: -len(".snap")]
+    try:
+        rel_parent = snap_file.parent.relative_to(io_root / "pre")
+    except ValueError:
+        return None
+    if len(rel_parent.parts) != 2:
+        return None
+    return io_root / "notes" / rel_parent / f"{stem}.json"
+
+
+def _retire_note_hashes(snap_file: Path, *, io_root: Path) -> None:
+    """Retire a completed call's note-hash sidecar to `.json.done` under `io/notes/`.
+
+    Updates mtime to Post completion time so `sweep_stale_snapshots()` retires it
+    after `DONE_SNAPSHOT_MAX_AGE_SECONDS` even for long-running Bash calls, while
+    parallel PostToolUse hooks can still read it via `read_note_hashes_for_call()`.
+    """
+    nh_file = _note_hashes_for_snap(snap_file, io_root=io_root)
+    if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
+        return
+    with contextlib.suppress(OSError):
+        info = os.lstat(nh_file)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return
+        os.utime(nh_file, None)
+        os.replace(nh_file, done_note_hashes_path(nh_file))
+
+
+def _unlink_note_hashes(snap_file: Path, *, io_root: Path) -> None:
+    nh_file = _note_hashes_for_snap(snap_file, io_root=io_root)
+    if nh_file is None or not _io_dir_chain_safe(io_root, nh_file.parent):
+        return
+    for candidate in (nh_file, done_note_hashes_path(nh_file)):
+        with contextlib.suppress(OSError):
+            info = os.lstat(candidate)
+            if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+                os.unlink(candidate)
+
+
+def _cleanup_done_note_hashes(
+    state_dir: Path, host: str, session: str, *, io_root: Path
+) -> None:
+    """Remove completed `.json.done` sidecars for a session under `io/notes/` at turn end."""
+    session_dir = io_root / "notes" / _safe_component(host) / _safe_component(session)
+    if not _io_dir_chain_safe(io_root, session_dir):
+        return
+    try:
+        for entry in os.scandir(session_dir):
+            if not entry.name.endswith(".json.done"):
+                continue
+            with contextlib.suppress(OSError):
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+                    os.unlink(entry.path)
+        with contextlib.suppress(OSError):
+            os.rmdir(session_dir)
+    except OSError:
+        pass
+
+
+NOTE_SWEEP_MAX_ENTRIES = 128
+NOTE_SWEEP_BUDGET_SECONDS = 0.05
+
+
+def _sweep_stale_note_hashes(
+    state_dir: Path,
+    *,
+    keep: Path | None = None,
+    now: float | None = None,
+    max_entries: int = NOTE_SWEEP_MAX_ENTRIES,
+    deadline: float | None = None,
+) -> None:
+    """Retire aged note-hash sidecars and temp files under `io/notes/` within bounded work."""
+    io_root = state_dir / "io"
+    base = io_root / "notes"
+    if not _io_dir_chain_safe(io_root, base):
+        return
+    now = time.time() if now is None else now
+    scanned = 0
+    try:
+        with os.scandir(base) as host_iter:
+            for host_entry in host_iter:
+                if scanned >= max_entries or (deadline is not None and time.monotonic() >= deadline):
+                    return
+                if not host_entry.is_dir(follow_symlinks=False):
+                    continue
+                scanned += 1
+                try:
+                    with os.scandir(host_entry.path) as session_iter:
+                        for session_entry in session_iter:
+                            if scanned >= max_entries or (
+                                deadline is not None and time.monotonic() >= deadline
+                            ):
+                                return
+                            if not session_entry.is_dir(follow_symlinks=False):
+                                continue
+                            scanned += 1
+                            completed_session = True
+                            try:
+                                with os.scandir(session_entry.path) as item_iter:
+                                    for item in item_iter:
+                                        if scanned >= max_entries or (
+                                            deadline is not None and time.monotonic() >= deadline
+                                        ):
+                                            completed_session = False
+                                            return
+                                        scanned += 1
+                                        path = Path(item.path)
+                                        if keep is not None and path == keep:
+                                            continue
+                                        try:
+                                            info = item.stat(follow_symlinks=False)
+                                        except OSError:
+                                            continue
+                                        if not stat.S_ISREG(info.st_mode):
+                                            continue
+                                        if item.name.startswith(".notes.") or item.name.endswith(".done"):
+                                            if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
+                                                with contextlib.suppress(OSError):
+                                                    os.unlink(path)
+                                        elif item.name.endswith(".json"):
+                                            if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
+                                                with contextlib.suppress(OSError):
+                                                    os.unlink(path)
+                            except OSError:
+                                continue
+                            if completed_session:
+                                with contextlib.suppress(OSError):
+                                    os.rmdir(session_entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def read_note_hashes_for_call(
+    state_dir: Path, host: str, session: str, call_id: str, *, io_root: Path
+) -> dict[str, Any] | None:
+    """Read a call's note-hash sidecar, whether live or already retired by `post()`."""
+    live = note_hashes_path(state_dir, host, session, call_id)
+    found = read_note_hashes(live, io_root=io_root)
+    if found is not None:
+        return found
+    return read_note_hashes(done_note_hashes_path(live), io_root=io_root)
+
+
 def write_snapshot(
     path: Path, snapshot: Snapshot, meta: dict[str, Any], *, io_root: Path
 ) -> None:
@@ -1458,7 +1688,29 @@ def journal_event(
             # be gone, so the index proves nothing it cannot see past it.
             floor = max([horizon] + [r.get("floor", 0) for r in records
                                      if r.get("ev") == "floor"])
-            kept.insert(0, {"seq": 0, "ev": "floor", "call": "", "floor": floor, "jid": jid})
+            # Preserve the newest non-denied unconfirmed background/detached writer
+            # timestamp ONLY for intervals actually discarded by compaction (plus
+            # prior floor timestamps); retained intervals remain in the journal
+            # and transition normally once Post/denial arrives.
+            bg_walls = [
+                iv.pre_wall_ns
+                for iv in intervals.values()
+                if iv.call not in keep
+                and is_unconfirmed_background(iv)
+                and type(iv.pre_wall_ns) is int
+            ] + [
+                r[k]
+                for r in records
+                if r.get("ev") == "floor"
+                for k in ("unconfirmed_bg_wall_ns", "detached_wall_ns")
+                if type(r.get(k)) is int
+            ]
+            floor_rec: dict[str, Any] = {
+                "seq": 0, "ev": "floor", "call": "", "floor": floor, "jid": jid,
+            }
+            if bg_walls:
+                floor_rec["unconfirmed_bg_wall_ns"] = max(bg_walls)
+            kept.insert(0, floor_rec)
             if not kept or kept[-1]["seq"] != seq:
                 # The counter lives in the file: keep the newest line so
                 # sequence numbers never restart after compaction.
@@ -1752,6 +2004,7 @@ def _retry_pending_owner_dead(state_dir: Path, *, deadline: float | None = None)
                     )
                     if snap.exists() and not snap.is_symlink() and stat.S_ISREG(os.lstat(snap).st_mode):
                         os.unlink(snap)
+                    _unlink_note_hashes(snap, io_root=io_root)
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(p).st_mode):
                     os.unlink(p)
@@ -1858,6 +2111,7 @@ def _publish_expired(
                     )
                     if snap_safe and stat.S_ISREG(os.lstat(snap).st_mode):
                         os.unlink(snap)
+                    _unlink_note_hashes(snap, io_root=io_root)
         else:
             for interval, rec, _, _ in group:
                 with contextlib.suppress(OSError):
@@ -2378,6 +2632,7 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                 # claims it) instead of the gap disappearing here.
                 _write_unresolved_stand_in(snap, {"call": call, "reason": "turn-ended"})
                 os.unlink(snap)
+                _unlink_note_hashes(snap, io_root=io_root)
             except OSError:
                 obs_ok = False
         if not obs_ok:
@@ -2396,6 +2651,7 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(marker_path).st_mode):
                     os.unlink(marker_path)
+    _cleanup_done_note_hashes(state_dir, host, session, io_root=io_root)
     return completed
 
 
@@ -3364,6 +3620,7 @@ def close_codex_completed(
                     if snap_exists:
                         with contextlib.suppress(OSError):
                             os.unlink(snap)
+                        _unlink_note_hashes(snap, io_root=io_root)
                 to_publish.append((call, bound, repo_root, agent, stand_in_snap))
 
     for call, bound, repo_root, stand_in_agent, entry_path in retries:
@@ -3488,6 +3745,7 @@ def close_denied(state_dir: Path, *, host: str, session: str, transcript: Any,
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(snap).st_mode):
                     os.unlink(snap)
+            _unlink_note_hashes(snap, io_root=io_root)
     return closed
 
 
@@ -3721,6 +3979,7 @@ def pre(
     owner_start: str | None = None,
     owner_domain: str | None = None,
     turn_id: str | None = None,
+    session_dir: str | None = None,
 ) -> None:
     """Open the call's interval; for Bash, snapshot the watched scope.
 
@@ -3751,11 +4010,13 @@ def pre(
     )
     seq: int | None = None
     journal_error: str | None = None
+    journal_meta: dict[str, Any] = {}
     try:
         seq, _, _ = journal_event(
             state_dir, "pre", call_id, host=host, session=session, agent=agent,
             tool=tool, background=background, detached=detached,
             command_checked=command_checked,
+            meta=journal_meta,
             owner_pid=resolved_pid, owner_start=resolved_start,
             owner_domain=resolved_domain,
             turn_id=turn_id, current_owner=current_owner,
@@ -3766,6 +4027,45 @@ def pre(
         if journal_error is not None:
             raise LockTimeout(journal_error)
         return
+    # Record a bounded pre-call reflection fingerprint in a disposable per-call
+    # sidecar (never inline in calls.ndjson) so PostToolUse can detect notes
+    # written during this foreground Bash call without moving Stop's baseline
+    # past them. Taken after journal_event so concurrent Pre calls overlap it.
+    if (
+        tool == "Bash"
+        and not background
+        and agent is None
+        and command_checked
+        and seq is not None
+        and isinstance(journal_meta.get("journal_id"), str)
+    ):
+        with contextlib.suppress(Exception):
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            from session_file_changes import bash_note_snapshot
+
+            snap_notes = bash_note_snapshot(
+                repo_root,
+                session_dirs=(session_dir,) if session_dir else (),
+            )
+            if snap_notes is not None:
+                notes, nested_roots = snap_notes
+                write_note_hashes(
+                    note_hashes_path(state_dir, host, session, call_id),
+                    {
+                        "version": 1,
+                        "host": host,
+                        "session": session,
+                        "call": call_id,
+                        "jid": journal_meta["journal_id"],
+                        "pre_seq": seq,
+                        "repo_root": str(repo_root),
+                        "nested_roots": nested_roots,
+                        "note_hashes": notes,
+                    },
+                    io_root=io_root,
+                )
     taken_ns = time.time_ns()
     snap = walk(repo_root, seconds=walk_seconds)
     write_snapshot(
@@ -4324,6 +4624,7 @@ def post(
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(snap_file).st_mode):
                     os.unlink(snap_file)
+            _unlink_note_hashes(snap_file, io_root=state_dir / "io")
         return observation
     if loaded is None or journal_error is not None:
         # Without the snapshot there is no "before"; without the journal
@@ -4348,6 +4649,7 @@ def post(
         # config proofs entirely, not retired for the extractor.
         with contextlib.suppress(OSError):
             os.unlink(snap_file)
+        _unlink_note_hashes(snap_file, io_root=state_dir / "io")
         return observation
     if own is None or meta.get("journal_error"):
         # This call's own Pre never reached the journal, so which calls
@@ -5373,9 +5675,10 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
             command_checked = isinstance(command, str) and bool(command.strip())
             detached = command_checked and starts_background_job(command)
             background = tool_input.get("run_in_background") is True or detached
+        pre_cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
         pre(state_dir, host=host, session=session, call_id=call_id, tool=tool, agent=agent,
             repo_root=repo_root, snapshot=is_bash, background=background, detached=detached,
-            command_checked=command_checked, turn_id=turn_id)
+            command_checked=command_checked, turn_id=turn_id, session_dir=pre_cwd)
     elif event in ("PostToolUse", "PostToolUseFailure") and not is_bash:
         edited = None
         edit_result = "success"
@@ -5773,9 +6076,19 @@ def sweep_stale_snapshots(
     base = state_dir / "io" / "pre"
     now = time.time() if now is None else now
     swept = 0
+    io_root = state_dir / "io"
+    keep_notes = _note_hashes_for_snap(keep, io_root=io_root) if keep is not None else None
+    note_deadline = time.monotonic() + NOTE_SWEEP_BUDGET_SECONDS
     try:
         hosts = list(os.scandir(base))
     except OSError:
+        _sweep_stale_note_hashes(
+            state_dir,
+            keep=keep_notes,
+            now=now,
+            max_entries=NOTE_SWEEP_MAX_ENTRIES,
+            deadline=note_deadline,
+        )
         return 0
     for host_entry in hosts:
         if not host_entry.is_dir(follow_symlinks=False):
@@ -5918,11 +6231,19 @@ def sweep_stale_snapshots(
                         io_root=state_dir / "io",
                     )
                     os.unlink(path)
+                    _unlink_note_hashes(path, io_root=state_dir / "io")
                     swept += 1
                 except OSError:
                     continue
             with contextlib.suppress(OSError):
                 os.rmdir(session_entry.path)  # only succeeds when empty
+    _sweep_stale_note_hashes(
+        state_dir,
+        keep=keep_notes,
+        now=now,
+        max_entries=NOTE_SWEEP_MAX_ENTRIES,
+        deadline=note_deadline,
+    )
     _sweep_temp_files(state_dir / "io", now)
     with contextlib.suppress(OSError):
         _retry_pending_owner_dead(state_dir)
@@ -6112,6 +6433,7 @@ def _publish(
                 io_root=state_dir / "io")
     with contextlib.suppress(OSError):
         os.replace(snap_file, done_snapshot_path(snap_file))
+    _retire_note_hashes(snap_file, io_root=state_dir / "io")
 
 
 # --------------------------------------------------------------------------
@@ -6204,6 +6526,9 @@ def main(argv: list[str] | None = None) -> int:
                             session=args.session,
                             transcript=payload.get("transcript_path"),
                         )
+                    _cleanup_done_note_hashes(
+                        args.state_dir, args.host, args.session, io_root=args.state_dir / "io"
+                    )
             return 0
         if isinstance(payload, dict) and payload.get("session_id") == args.session:
             # Refused calls close as denied before the rest close as turn-ended.

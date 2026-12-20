@@ -602,3 +602,539 @@ def test_a_scope_change_is_not_a_deletion(tmp_path: Path) -> None:
         return
     assert not any(e["path"] == "data/processed/x.csv" for e in changes["deleted"])
     assert "data/processed/x.csv" in changes.get("coverage_changed", [])
+
+
+def test_note_evidence_is_call_scoped_sidecar_and_rejects_all_overlaps(tmp_path: Path) -> None:
+    import session_file_changes as changes
+
+    root = tmp_path / "repo"
+    state = root / ".mycelium"
+    notes = root / ".living"
+    state.mkdir(parents=True)
+    notes.mkdir(parents=True)
+    key = ("codex", "session", "run-empty")
+
+    # Empty initial .living/ ({}): creating the first reflection file earns credit.
+    io.pre(
+        state, host=key[0], session=key[1], call_id=key[2], tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    # Must NOT bloat calls.ndjson with inline note_hashes.
+    journal_text = io.journal_path(state).read_text(encoding="utf-8")
+    assert "note_hashes" not in journal_text
+    assert io.note_hashes_path(state, *key).is_file()
+
+    assert not changes.notes_during_bash(root, *key)
+    (notes / "INDEX.md").write_text("machine generated", encoding="utf-8")
+    assert not changes.notes_during_bash(root, *key)
+    (notes / "learnings.md").write_text("first learning\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, *key)
+
+    # Works even if io_observer.post() ran BEFORE post-action (parallel PostToolUse),
+    # as long as no later call started after post_seq.
+    io.post(state, host=key[0], session=key[1], call_id=key[2], tool="Bash", repo_root=root, bash_cmd="true")
+    assert changes.notes_during_bash(root, *key)
+
+    # Once a later call starts after own closed, fail closed (later call could have written the note).
+    io.pre(
+        state, host=key[0], session=key[1], call_id="run-next", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    assert not changes.notes_during_bash(root, *key)
+
+    # Touch-only (unchanged bytes) does not earn credit; new finding file does.
+    (notes / "learnings.md").touch()
+    assert not changes.notes_during_bash(root, "codex", "session", "run-next")
+    (notes / "findings").mkdir()
+    (notes / "findings" / "study.md").write_text("a finding\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, "codex", "session", "run-next")
+    assert not changes.notes_during_bash(root, "codex", "other", "run-next")
+    assert not changes.notes_during_bash(root, "codex", "session", "other")
+
+    # Concurrent call in the SAME session MUST fail closed (no cross-credit).
+    io.pre(
+        state, host="codex", session="session", call_id="concurrent-same-session", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    assert not changes.notes_during_bash(root, "codex", "session", "run-next")
+    assert not changes.notes_during_bash(root, "codex", "session", "concurrent-same-session")
+
+
+def test_note_evidence_rejects_foreign_overlap_symlink_and_size_caps(tmp_path: Path) -> None:
+    import session_file_changes as changes
+
+    root = tmp_path / "repo"
+    state = root / ".mycelium"
+    notes = root / ".living"
+    state.mkdir(parents=True)
+    notes.mkdir(parents=True)
+    (notes / "decisions.md").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    assert changes.bash_note_hashes(root) is None
+    (notes / "decisions.md").unlink()
+    (notes / "decisions.md").symlink_to(__file__)
+    assert changes.bash_note_hashes(root) is None
+    (notes / "decisions.md").unlink()
+
+    (notes / "learnings.md").write_text("v1\n", encoding="utf-8")
+    key = ("claude", "s1", "c1")
+    io.pre(
+        state, host=key[0], session=key[1], call_id=key[2], tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    (notes / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, *key)
+
+    # Tampered / symlinked sidecar fails closed.
+    sidecar = io.note_hashes_path(state, *key)
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text(sidecar.read_text(encoding="utf-8"), encoding="utf-8")
+    sidecar.unlink()
+    sidecar.symlink_to(decoy)
+    assert not changes.notes_during_bash(root, *key)
+    sidecar.unlink()
+    sidecar.write_text(decoy.read_text(encoding="utf-8"), encoding="utf-8")
+    assert changes.notes_during_bash(root, *key)
+
+    # Foreign-session overlap fails closed.
+    io.pre(state, host="claude", session="other", call_id="c-other", tool="Bash")
+    assert not changes.notes_during_bash(root, *key)
+
+
+def test_note_evidence_rejects_unjournaled_open_compaction_and_hash_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import session_file_changes as changes
+
+    # 1. Unjournaled open-call marker (e.g. concurrent Pre journal lock timeout) fails closed.
+    root1 = tmp_path / "repo-unjournaled"
+    state1 = root1 / ".mycelium"
+    (root1 / ".living").mkdir(parents=True)
+    state1.mkdir(parents=True)
+    (root1 / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    io.pre(
+        state1, host="codex", session="s1", call_id="c1", tool="Bash",
+        snapshot=True, repo_root=root1, command_checked=True,
+    )
+    (root1 / ".living" / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert changes.notes_during_bash(root1, "codex", "s1", "c1")
+    io.write_open_marker(state1, "codex", "s-other", "c-unreg", tool="Bash", background=False)
+    assert not changes.notes_during_bash(root1, "codex", "s1", "c1")
+    io.clear_open_marker(state1, "codex", "s-other", "c-unreg")
+    assert changes.notes_during_bash(root1, "codex", "s1", "c1")
+
+    # 2. Concurrent call starting DURING post-call note hashing is caught because
+    #    markers/journal are validated AFTER hashing (matching io_observer.post()).
+    real_hashes = changes.bash_note_hashes
+    injected: list[bool] = []
+
+    def _race_during_hash(repo_root: Path, *args, **kwargs):
+        out = real_hashes(repo_root, *args, **kwargs)
+        io.write_open_marker(state1, "codex", "s-race", "c-race", tool="Bash", background=False)
+        injected.append(True)
+        return out
+
+    monkeypatch.setattr(changes, "bash_note_hashes", _race_during_hash)
+    assert not changes.notes_during_bash(root1, "codex", "s1", "c1")
+    assert injected == [True]
+    assert io._open_marker_path(state1, "codex", "s-race", "c-race").is_file()
+    monkeypatch.setattr(changes, "bash_note_hashes", real_hashes)
+    io.clear_open_marker(state1, "codex", "s-race", "c-race")
+
+    # 3. History spanning journal compaction fails closed even when the overlapping
+    #    call that ended earlier was compacted away.
+    root2 = tmp_path / "repo-compacted"
+    state2 = root2 / ".mycelium"
+    (root2 / ".living").mkdir(parents=True)
+    state2.mkdir(parents=True)
+    (root2 / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 2)
+    io.pre(
+        state2, host="codex", session="s1", call_id="cA", tool="Bash",
+        snapshot=True, repo_root=root2, command_checked=True,
+    )
+    io.pre(
+        state2, host="codex", session="s2", call_id="cB", tool="Bash",
+        snapshot=True, repo_root=root2, command_checked=True,
+    )
+    (root2 / ".living" / "learnings.md").write_text("v2 from cB\n", encoding="utf-8")
+    io.post(state2, host="codex", session="s2", call_id="cB", tool="Bash", repo_root=root2, bash_cmd="true")
+    # Closing cA triggers compaction (len > 2), dropping cB and raising floor to cA.post_seq.
+    io.post(state2, host="codex", session="s1", call_id="cA", tool="Bash", repo_root=root2, bash_cmd="true")
+    assert not changes.notes_during_bash(root2, "codex", "s1", "cA")
+
+
+def test_note_sidecar_retirement_sweep_and_custom_state_dir(tmp_path: Path) -> None:
+    import session_file_changes as changes
+
+    root = tmp_path / "repo-sweep"
+    custom_state = root / "custom-state"
+    (root / ".living").mkdir(parents=True)
+    custom_state.mkdir(parents=True)
+    (root / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+
+    # Custom shared state_dir override works end-to-end.
+    io.pre(
+        custom_state, host="claude", session="s1", call_id="c1", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    live_sidecar = io.note_hashes_path(custom_state, "claude", "s1", "c1")
+    done_sidecar = io.done_note_hashes_path(live_sidecar)
+    assert live_sidecar.is_file() and not done_sidecar.exists()
+
+    (root / ".living" / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root, "claude", "s1", "c1")  # wrong default state dir
+    assert changes.notes_during_bash(root, "claude", "s1", "c1", state_dir=custom_state)
+
+    # io.post() retires .notes.json -> .notes.json.done; parallel post-action still reads it.
+    io.post(custom_state, host="claude", session="s1", call_id="c1", tool="Bash", repo_root=root, bash_cmd="true")
+    assert not live_sidecar.exists() and done_sidecar.is_file()
+    assert changes.notes_during_bash(root, "claude", "s1", "c1", state_dir=custom_state)
+
+    # sweep_stale_snapshots() retires aged .notes.json.done and orphaned .notes.json.
+    future = time.time() + io.DONE_SNAPSHOT_MAX_AGE_SECONDS + 10
+    io.sweep_stale_snapshots(custom_state, now=future)
+    assert not done_sidecar.exists()
+
+    io.pre(
+        custom_state, host="claude", session="s1", call_id="c-orphan", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    orphan_sidecar = io.note_hashes_path(custom_state, "claude", "s1", "c-orphan")
+    assert orphan_sidecar.is_file()
+    # Not swept before SNAPSHOT_MAX_AGE_SECONDS; swept once past SNAPSHOT_MAX_AGE_SECONDS.
+    io.sweep_stale_snapshots(custom_state, now=time.time() + io.DONE_SNAPSHOT_MAX_AGE_SECONDS + 10)
+    assert orphan_sidecar.is_file()
+    io.sweep_stale_snapshots(custom_state, now=time.time() + io.SNAPSHOT_MAX_AGE_SECONDS + 10)
+    assert not orphan_sidecar.exists()
+
+
+def test_antigravity_pre_tool_use_withholds_note_recovery_and_skips_unused_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Antigravity excludes `.living/` edits from observed_edit_roots(), so Bash note
+    recovery stays withheld (command_checked=False) and Pre skips writing an unused sidecar."""
+    import json
+
+    import antigravity_hooks as ag
+    import session_file_changes as changes
+
+    root = tmp_path / "ag-repo"
+    (root / ".living").mkdir(parents=True)
+    (root / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    cid = "11111111-1111-1111-1111-111111111111"
+    state_dir = root / ".mycelium" / "antigravity-ide" / cid
+    state_dir.mkdir(parents=True)
+    (state_dir / "native-state.json").write_text(
+        json.dumps(
+            {
+                "schema": ag.STATE_SCHEMA,
+                "conversationId": cid,
+                "turns": {
+                    "1": {
+                        "status": "active",
+                        "actions": {},
+                        "retries": 0,
+                        "context": [],
+                        "uncertain": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ag, "resolve_host", lambda _p, h: h)
+    monkeypatch.setattr(ag, "identity", lambda _p: cid)
+    monkeypatch.setattr(ag, "native_transcript", lambda _p, _c, _h: None)
+    monkeypatch.setattr(ag, "transcript_records", lambda _t: [])
+    monkeypatch.setattr(ag, "roots_for", lambda _p: [root])
+    monkeypatch.setattr(ag, "preflight", lambda _r, _c: state_dir)
+    monkeypatch.setattr(ag, "observer_state_dir", lambda r: r / ".mycelium")
+
+    payload = {
+        "stepIdx": 2,
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": "python3 fit.py", "Cwd": str(root)},
+        },
+    }
+    observed = ag.pre_tool_use(payload, "antigravity-ide")
+    assert observed == [(root, f"{cid}-turn-1", ag.observer_call_id(2))]
+    # No unused note sidecar created when command_checked is False.
+    assert not io.note_hashes_path(
+        root / ".mycelium", "antigravity-ide", f"{cid}-turn-1", ag.observer_call_id(2)
+    ).exists()
+    (root / ".living" / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(
+        root, "antigravity-ide", f"{cid}-turn-1", ag.observer_call_id(2)
+    )
+
+    # Close the Antigravity command interval so the cross-host checks below
+    # isolate the Antigravity native-state.json gate rather than call overlap.
+    io.post(
+        root / ".mycelium", host="antigravity-ide", session=f"{cid}-turn-1",
+        call_id=ag.observer_call_id(2), tool="Bash", repo_root=root, outcome="success",
+    )
+
+    # Cross-host safety: while an Antigravity turn is active in `.mycelium/antigravity-ide/`,
+    # a concurrent Claude Bash call in the same checkout must not credit `.living/` changes
+    # (Antigravity's edit observer excludes `.living/` from `calls.ndjson`).
+    io.pre(
+        root / ".mycelium", host="claude", session="s-cross-active", call_id="c-cross-active", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    (root / ".living" / "learnings.md").write_text("v3 during active ag turn\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root, "claude", "s-cross-active", "c-cross-active")
+    io.post(
+        root / ".mycelium", host="claude", session="s-cross-active", call_id="c-cross-active",
+        tool="Bash", repo_root=root, outcome="success",
+    )
+
+    # Even if Antigravity closes its turn during the Claude call (updating native-state.json
+    # mtime inside the call's window), Claude must still fail closed.
+    io.pre(
+        root / ".mycelium", host="claude", session="s-cross-recent", call_id="c-cross-recent", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    ns_file = state_dir / "native-state.json"
+    ns_file.write_text(
+        json.dumps(
+            {
+                "schema": ag.STATE_SCHEMA,
+                "conversationId": cid,
+                "turns": {
+                    "1": {
+                        "status": "accepted",
+                        "actions": {},
+                        "retries": 0,
+                        "context": [],
+                        "uncertain": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / ".living" / "learnings.md").write_text("v4 closed mid-call\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root, "claude", "s-cross-recent", "c-cross-recent")
+    io.post(
+        root / ".mycelium", host="claude", session="s-cross-recent", call_id="c-cross-recent",
+        tool="Bash", repo_root=root, outcome="success",
+    )
+
+    # Once the accepted Antigravity turn's native-state.json is strictly older than
+    # the new Claude call's start window, clean non-overlapping recovery succeeds again.
+    old_ts = time.time() - 30.0
+    os.utime(ns_file, (old_ts, old_ts))
+    io.pre(
+        root / ".mycelium", host="claude", session="s-cross-after", call_id="c-cross-after", tool="Bash",
+        snapshot=True, repo_root=root, command_checked=True,
+    )
+    (root / ".living" / "learnings.md").write_text("v5 after ag finished\n", encoding="utf-8")
+    assert changes.notes_during_bash(root, "claude", "s-cross-after", "c-cross-after")
+
+
+def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import session_file_changes as changes
+
+    # 1. Potentially active detached background writer (`bash notes.sh &`) fails closed
+    #    even after its shell Post closed its journal interval — AND even after journal
+    #    compaction drops that closed interval and raises floor to the foreground Pre!
+    root_bg = tmp_path / "repo-detached"
+    state_bg = root_bg / ".mycelium"
+    (root_bg / ".living").mkdir(parents=True)
+    state_bg.mkdir(parents=True)
+    (root_bg / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 2)
+    io.pre(
+        state_bg, host="codex", session="s1", call_id="c-bg", tool="Bash",
+        snapshot=True, repo_root=root_bg, background=True, detached=True, command_checked=True,
+    )
+    io.post(
+        state_bg, host="codex", session="s1", call_id="c-bg", tool="Bash",
+        repo_root=root_bg, background=True, bash_cmd="bash notes.sh &",
+    )
+    # This Pre triggers compaction (len > 2), dropping c-bg while preserving detached_wall_ns on floor.
+    io.pre(
+        state_bg, host="codex", session="s1", call_id="c-fg", tool="Bash",
+        snapshot=True, repo_root=root_bg, command_checked=True,
+    )
+    records, _ = io._read_journal_strict(io.journal_path(state_bg))
+    assert not any(r.get("call") == "c-bg" for r in records)
+    assert any(r.get("ev") == "floor" and isinstance(r.get("unconfirmed_bg_wall_ns"), int) for r in records)
+    (root_bg / ".living" / "learnings.md").write_text("from detached job\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root_bg, "codex", "s1", "c-fg")
+
+    # 1b. Non-detached background call without a host task_id (`background=True, detached=False,
+    #     task=None`) is ALSO blocked, while an aged (>OPEN_INTERVAL_MAX_SECONDS) retained
+    #     detached record expires cleanly rather than disabling recovery forever.
+    root_age = tmp_path / "repo-bg-age"
+    state_age = root_age / ".mycelium"
+    (root_age / ".living").mkdir(parents=True)
+    state_age.mkdir(parents=True)
+    (root_age / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 4000)
+    io.pre(
+        state_age, host="claude", session="s1", call_id="c-bg-notask", tool="Bash",
+        snapshot=True, repo_root=root_age, background=True, detached=False, command_checked=True,
+    )
+    io.post(
+        state_age, host="claude", session="s1", call_id="c-bg-notask", tool="Bash",
+        repo_root=root_age, background=True, bash_cmd="python3 train.py",
+    )
+    io.pre(
+        state_age, host="claude", session="s1", call_id="c-fg-after-bg", tool="Bash",
+        snapshot=True, repo_root=root_age, command_checked=True,
+    )
+    (root_age / ".living" / "learnings.md").write_text("v2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(root_age, "claude", "s1", "c-fg-after-bg")
+
+    # Backdate the closed background record by 48h: retained record expires at OPEN_INTERVAL_MAX_SECONDS.
+    jpath = io.journal_path(state_age)
+    import json as _json
+    aged_lines = []
+    old_ns = time.time_ns() - (io.OPEN_INTERVAL_MAX_SECONDS + 3600) * 10**9
+    for line in jpath.read_text(encoding="utf-8").splitlines():
+        rec = _json.loads(line)
+        if rec.get("call") == "c-bg-notask":
+            rec["wall_ns"] = old_ns
+        aged_lines.append(_json.dumps(rec, sort_keys=True) + "\n")
+    jpath.write_text("".join(aged_lines), encoding="utf-8")
+    assert changes.notes_during_bash(root_age, "claude", "s1", "c-fg-after-bg")
+
+    # 2. Eligible subproject notes on the session's path earn credit ONLY when also tracked
+    #    by the active baseline Stop reads; sibling projects and root-only baselines do not.
+    root_sub = tmp_path / "repo-sub"
+    state_sub = root_sub / ".mycelium"
+    (root_sub / ".living").mkdir(parents=True)
+    (root_sub / "proj_a" / ".living").mkdir(parents=True)
+    (root_sub / "proj_b" / ".living").mkdir(parents=True)
+    state_sub.mkdir(parents=True)
+    (root_sub / "proj_a" / ".living" / "learnings.md").write_text("a1\n", encoding="utf-8")
+    (root_sub / "proj_b" / ".living" / "learnings.md").write_text("b1\n", encoding="utf-8")
+    proj_a_dir = str(root_sub / "proj_a")
+    root_only_bl = state_sub / "root-baseline.json"
+    proj_a_bl = state_sub / "proj-a-baseline.json"
+    changes.write_living_snapshot(root_sub, root_only_bl, session_dirs=())
+    changes.write_living_snapshot(root_sub, proj_a_bl, session_dirs=(proj_a_dir,))
+    io.pre(
+        state_sub, host="claude", session="s1", call_id="c-sub", tool="Bash",
+        snapshot=True, repo_root=root_sub, command_checked=True, session_dir=proj_a_dir,
+    )
+    # Updating sibling proj_b must NOT credit a proj_a session.
+    (root_sub / "proj_b" / ".living" / "learnings.md").write_text("b2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=proj_a_bl
+    )
+    # Updating proj_a when Stop's baseline started at repo root (root-only) must NOT credit.
+    (root_sub / "proj_a" / ".living" / "learnings.md").write_text("a2\n", encoding="utf-8")
+    assert not changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=root_only_bl
+    )
+    # Updating eligible proj_a when Stop's baseline tracks proj_a DOES earn credit.
+    assert changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=proj_a_bl
+    )
+
+    # 3. A retained background interval that triggers journal compaction must NOT be baked
+    #    into `floor.unconfirmed_bg_wall_ns`; once denied, later foreground recovery succeeds.
+    root_ret = tmp_path / "repo-bg-retained"
+    state_ret = root_ret / ".mycelium"
+    (root_ret / ".living").mkdir(parents=True)
+    state_ret.mkdir(parents=True)
+    (root_ret / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 4)
+    for i in range(4):
+        io.pre(state_ret, host="claude", session="s1", call_id=f"c-pad-{i}", tool="Bash", snapshot=True, repo_root=root_ret, command_checked=True)
+        io.post(state_ret, host="claude", session="s1", call_id=f"c-pad-{i}", tool="Bash", repo_root=root_ret, outcome="success")
+    # Background Pre triggers compaction while itself being retained (`open`).
+    io.pre(
+        state_ret, host="claude", session="s1", call_id="c-bg-ret", tool="Bash",
+        snapshot=True, repo_root=root_ret, background=True, detached=False, command_checked=True,
+    )
+    recs_ret, _ = io._read_journal_strict(io.journal_path(state_ret))
+    floors_ret = [r for r in recs_ret if r.get("ev") == "floor"]
+    assert floors_ret and all("unconfirmed_bg_wall_ns" not in r for r in floors_ret), floors_ret
+    # Deny that retained background call: it never ran, so subsequent foreground recovery succeeds.
+    refusal_tx = tmp_path / "refusal-tx.jsonl"
+    refusal_tx.write_text(
+        _json.dumps(
+            {
+                "type": "user",
+                "sessionId": "s1",
+                "isSidechain": False,
+                "permissionDecision": {"decision": "reject", "source": "config"},
+                "toolDenialKind": "user-rejected",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "c-bg-ret",
+                            "is_error": True,
+                            "content": "The user doesn't want to proceed with this tool use.",
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert io.close_denied(state_ret, host="claude", session="s1", transcript=str(refusal_tx)) == ["c-bg-ret"]
+    io.pre(
+        state_ret, host="claude", session="s1", call_id="c-fg-ok", tool="Bash",
+        snapshot=True, repo_root=root_ret, command_checked=True,
+    )
+    (root_ret / ".living" / "learnings.md").write_text("v2 after denied bg\n", encoding="utf-8")
+    assert changes.notes_during_bash(root_ret, "claude", "s1", "c-fg-ok")
+
+    # 4. Special baseline files (e.g. a stale FIFO with no writer) must never block recovery:
+    #    skipped completely when no nested roots apply, and rejected non-blockingly when nested.
+    fifo_bl = state_ret / "fifo-baseline.json"
+    os.mkfifo(fifo_bl)
+    assert changes.notes_during_bash(
+        root_ret, "claude", "s1", "c-fg-ok", baseline_path=fifo_bl
+    )
+    # With an eligible nested root, the FIFO baseline fails closed without blocking.
+    assert not changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), baseline_path=fifo_bl
+    )
+
+    # 5. Nested root matching uses filesystem identity (same_file) while keeping Pre spelling.
+    sidecar_sub = io.note_hashes_path(state_sub, "claude", "s1", "c-sub")
+    sc_data = _json.loads(sidecar_sub.read_text(encoding="utf-8"))
+    # Rewrite baseline's nested_living_roots spelling to upper-case alias & confirm same_file match.
+    alias_bl = state_sub / "alias-baseline.json"
+    bl_data = _json.loads(proj_a_bl.read_text(encoding="utf-8"))
+    bl_data["nested_living_roots"] = ["PROJ_A_ALIAS"]
+    alias_bl.write_text(_json.dumps(bl_data), encoding="utf-8")
+    import mycelium_guards as _mg
+    real_same = _mg.same_file
+    monkeypatch.setattr(
+        _mg,
+        "same_file",
+        lambda a, b: True
+        if {Path(a).name, Path(b).name} == {"proj_a", "PROJ_A_ALIAS"}
+        else real_same(a, b),
+    )
+    assert changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), baseline_path=alias_bl
+    )
+    monkeypatch.setattr(_mg, "same_file", real_same)
+    assert sc_data["nested_roots"] == ["proj_a"]
+
+    # 6. Bounded note-sidecar sweep respects max_entries instead of scanning unbounded files.
+    state_sweep = tmp_path / "repo-sweep" / ".mycelium"
+    notes_sess = state_sweep / "io" / "notes" / "claude" / "s-many"
+    notes_sess.mkdir(parents=True, exist_ok=True)
+    stale_t = time.time() - io.DONE_SNAPSHOT_MAX_AGE_SECONDS - 600
+    for i in range(15):
+        p = notes_sess / f"c-{i}.json.done"
+        p.write_text("{}", encoding="utf-8")
+        os.utime(p, (stale_t, stale_t))
+    io._sweep_stale_note_hashes(state_sweep, max_entries=5)
+    remaining = list(notes_sess.glob("*.json.done"))
+    # Host dir (1) + session dir (1) + 3 files = 5 scanned -> 12 remain untouched.
+    assert len(remaining) == 12, len(remaining)

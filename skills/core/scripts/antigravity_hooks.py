@@ -3292,10 +3292,14 @@ def _pre_tool_use(payload, host, deadline):
                 seconds = max(0.01, min(io_observer.DEFAULT_WALK_SECONDS,
                                         deadline - time.monotonic() - PRE_RESERVE_SECONDS))
                 try:
+                    # Leave command_checked=False on Antigravity: observed_edit_roots()
+                    # excludes ordinary `.living/` edits, so concurrent native note
+                    # edits are unobserved and Bash note recovery stays withheld here.
                     io_observer.pre(state_dir, host=host, session=session, call_id=call_id,
                                     tool="Bash" if command is not None else "Write",
                                     repo_root=root, snapshot=command is not None,
-                                    background=detached, detached=detached, walk_seconds=seconds)
+                                    background=detached, detached=detached,
+                                    walk_seconds=seconds)
                 except io_observer.LockTimeout:
                     pass  # the snapshot (if any) is still taken and records the journal gap
                 observed.append((root, session, call_id))

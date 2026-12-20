@@ -100,9 +100,17 @@ trap 'mycelium_release_session_lock; mycelium_release_stop_lock' EXIT
 # output, so it skips the extra walk that names the refused path.
 EXPLAIN="+reason"
 [[ "$REOPEN" == true ]] && EXPLAIN=""
-if ! mycelium__state "$REPO_ROOT" "$INPUT" \
-  "prepare:bootstrap$EXPLAIN" lock:stop "prepare:write$EXPLAIN" select:create lock:session \
-  marker owner; then
+STATE_OPS=(
+  "prepare:bootstrap$EXPLAIN" lock:stop "prepare:write$EXPLAIN"
+  select:create lock:session marker owner
+)
+# Never repair `.mycelium/helper.py` during a PostToolUse reopen: if the
+# command that triggered the reopen ran a modified launcher, repairing it
+# before `--append-to` extraction would suppress the event.
+if [[ "$REOPEN" != true ]]; then
+  STATE_OPS+=(seed:helper)
+fi
+if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
   # The marker (op 6) and owner (op 7) reads never fail, so a failure there
   # means the process died with both locks held. An unread owner is treated
   # as invalid, which never supersedes another root. An unread marker is

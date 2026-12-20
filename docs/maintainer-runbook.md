@@ -948,6 +948,21 @@ probes ran and what they showed. Each recipe below was checked live on
 - **Replacing Python with bash in a hook.** Keep a frozen copy of the old code as
   a test oracle and fuzz both across bash 3.2 and current bash (regression
   pattern 43 lists the traps).
+- **Stop asks twice after recording notes in a wrapper.** Reproduce with a real
+  Bash Pre, a wrapper that performs work and updates `.living/`, and both Post
+  hooks (in either order). Pre records bounded reflection hashes in a disposable
+  per-call sidecar under `.mycelium/io/notes/` (never inline in `calls.ndjson`),
+  and `notes-during-bash` rejects all overlapping calls (including same-session
+  overlaps). Note that Pre/Post snapshots prove only that a note changed during
+  the call, not intra-command order; run the bundled note writer in its own
+  step when strict ordering is required.
+- **Invoking bundled Mycelium helpers without fragile shell preambles.** Use
+  `python3 .mycelium/helper.py <helper> [args...]` (seeded by `init_repo.py`
+  and `SessionStart`). `extract_data_lineage_event.py` recognizes it by exact
+  SHA-256 of `.mycelium/helper.py`, verified `.mycelium/plugin-root`, non-symlink
+  dispatcher/target files, and a literal allowlisted `<helper>` name — even
+  after arbitrary `export PATH=...` / `set -eu` / `printf` preambles. Any
+  tampered, symlinked, dynamic, or unlisted call fails closed.
 - **Silent lineage gaps.** Replay real tool calls from a transcript
   (`~/.claude/projects/<proj>/**/*.jsonl`, or `zstd -dc` Codex rollouts) against
   the historical commit's hooks in a throwaway clone; `tools/lineage_replay.py`

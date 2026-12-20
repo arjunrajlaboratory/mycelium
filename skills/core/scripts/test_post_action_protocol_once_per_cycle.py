@@ -247,3 +247,198 @@ def test_other_session_starts_keep_the_shown_mark(tmp_path, host, source):
     assert (run / "post-action-protocol-shown.tmp").is_file()
     assert _cycle_state(run) == cycle
     assert PROTOCOL not in _run(host, repo, sid, 2)
+
+
+@pytest.mark.parametrize("host", ["codex", "claude"])
+@pytest.mark.parametrize("later", [False, True])
+@pytest.mark.parametrize("data_tracker_first", [False, True])
+def test_shell_writing_notes_does_not_move_baseline_past_them(
+    tmp_path, host, later, data_tracker_first
+):
+    repo = _repo(tmp_path)
+    sid = "notes-in-command"
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('changed')\n")
+    _run(host, repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    (repo / "notes.sh").write_text("echo 'new evidence' >> .living/learnings.md\n")
+    command = "bash review.sh && bash notes.sh"
+    payload = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-2",
+        "tool_input": {"command": command},
+    }
+    _hook(host, "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    # Simulate the wrapper executing: run review.sh && notes.sh
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "new evidence\n"
+    )
+    post_payload = {**payload, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    if data_tracker_first:
+        _hook(host, "mycelium-data-tracker.sh", repo, post_payload)
+        _hook(host, "mycelium-post-action.sh", repo, post_payload)
+    else:
+        _hook(host, "mycelium-post-action.sh", repo, post_payload)
+        _hook(host, "mycelium-data-tracker.sh", repo, post_payload)
+    if later:
+        _run(host, repo, sid, 3)
+    verdict = _stop(host, repo, sid)
+    assert (verdict.get("decision") == "block") == later, verdict
+
+
+@pytest.mark.parametrize("host", ["codex", "claude"])
+def test_same_session_overlap_does_not_earn_bundled_note_credit(tmp_path, host):
+    repo = _repo(tmp_path)
+    sid = "overlap-notes"
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('changed')\n")
+    _run(host, repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    command = "bash review.sh"
+    p_call = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-main",
+        "tool_input": {"command": command},
+    }
+    p_other = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-concurrent",
+        "tool_input": {"command": "echo concurrent"},
+    }
+    _hook(host, "mycelium-io-observer.sh", repo, {**p_call, "hook_event_name": "PreToolUse"})
+    _hook(host, "mycelium-io-observer.sh", repo, {**p_other, "hook_event_name": "PreToolUse"})
+    # Concurrent call writes a note while call-main is open: call-main must NOT skip cycle refresh.
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "from concurrent call\n"
+    )
+    post_main = {**p_call, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    _hook(host, "mycelium-post-action.sh", repo, post_main)
+    _hook(host, "mycelium-data-tracker.sh", repo, post_main)
+    verdict = _stop(host, repo, sid)
+    assert verdict.get("decision") == "block", verdict
+
+
+def test_host_promoted_background_job_cannot_earn_note_credit(tmp_path):
+    """Claude promoting a foreground call to background via backgroundTaskId must not earn credit."""
+    repo = _repo(tmp_path)
+    sid = "bg-promoted"
+    _start("claude", repo, sid)
+    _edit("claude", repo, sid, "print('changed')\n")
+    _run("claude", repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    payload = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-bg",
+        "tool_input": {"command": "bash review.sh"},
+    }
+    _hook("claude", "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "partial note\n"
+    )
+    # PostToolUse reports backgroundTaskId BEFORE data-tracker updates the journal.
+    post_payload = {
+        **payload,
+        "hook_event_name": "PostToolUse",
+        "tool_response": {"backgroundTaskId": "bg-task-1"},
+    }
+    _hook("claude", "mycelium-post-action.sh", repo, post_payload)
+    _hook("claude", "mycelium-data-tracker.sh", repo, post_payload)
+    verdict = _stop("claude", repo, sid)
+    assert verdict.get("decision") == "block", verdict
+
+
+def test_custom_state_dir_and_dvc_export_launcher_aliases(tmp_path, monkeypatch):
+    """Post-action uses configured MYCELIUM_STATE_DIR for notes-during-bash and recognizes launcher export aliases."""
+    repo = _repo(tmp_path)
+    (repo / ".living" / "workflow.json").write_text('{"tool": "dvc"}\n')
+    (repo / "dvc.yaml").write_text("stages:\n  s:\n    cmd: echo hi\n")
+    monkeypatch.setenv("MYCELIUM_STATE_DIR", "custom/state")
+    sid = "custom-state-sid"
+    _start("claude", repo, sid)
+    _edit("claude", repo, sid, "print('changed')\n")
+    _run("claude", repo, sid, 1)
+    (repo / "review.sh").write_text("echo review\n")
+    payload = {
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-custom",
+        "tool_input": {"command": "bash review.sh"},
+    }
+    _hook("claude", "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    (repo / ".living" / "learnings.md").write_text(
+        (repo / ".living" / "learnings.md").read_text() + "custom-state learning\n"
+    )
+    post_payload = {**payload, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    _hook("claude", "mycelium-post-action.sh", repo, post_payload)
+    _hook("claude", "mycelium-data-tracker.sh", repo, post_payload)
+    verdict = _stop("claude", repo, sid)
+    assert verdict.get("decision") != "block", verdict
+
+    # Launcher spellings of export_declared_steps suppress the duplicate advisory DVC
+    # export reminder, while --help / snakemake / echo mentions still show it.
+    import init_repo
+
+    init_repo.write_plugin_root_pointer(repo)
+    for cmd, expect_directive in [
+        ("dvc repro", True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc", False),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc 2>&1", False),
+        ("dvc repro && python3 .mycelium/helper.py export-declared-steps --root . dvc", False),
+        ('dvc repro && python3 ".mycelium/helper.py" "export-declared-steps" dvc', False),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps --help", True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps dvc --help", True),
+        ("dvc repro && python3 .mycelium/helper.py export_declared_steps snakemake", True),
+        ("dvc repro && echo python3 .mycelium/helper.py export_declared_steps dvc", True),
+        ("dvc repro && echo export_declared_steps", True),
+    ]:
+        out = _hook(
+            "claude",
+            "mycelium-post-action.sh",
+            repo,
+            {
+                "session_id": sid,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+                "tool_response": {"exit_code": 0},
+            },
+        )
+        ctx = (
+            json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"]
+            if out.stdout.strip()
+            else ""
+        )
+        assert ("DECLARED STEPS:" in ctx) == expect_directive, (cmd, ctx)
+
+
+def test_subproject_session_bundled_note_recovers_through_shell_hooks(tmp_path):
+    """A session started inside a subproject with its own `.living/` recovers a bundled
+    Bash note through the real shell hooks (`session-file-baseline.json` wiring)."""
+    repo = _repo(tmp_path)
+    sub = repo / "subproject"
+    (sub / ".living").mkdir(parents=True)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (sub / ".living" / name).write_text(f"# Sub {name}\n", encoding="utf-8")
+    (sub / "run.sh").write_text("echo run\n", encoding="utf-8")
+    sid = "subproj-hook-sid"
+    # SessionStart inside subproject writes session-file-baseline.json with nested_living_roots=["subproject"].
+    _hook("claude", "mycelium-health.sh", repo, {"cwd": str(sub), "session_id": sid, "source": "startup"})
+    payload = {
+        "cwd": str(sub),
+        "session_id": sid,
+        "tool_name": "Bash",
+        "tool_use_id": "call-sub-1",
+        "tool_input": {"command": "bash run.sh"},
+    }
+    _hook("claude", "mycelium-io-observer.sh", repo, {**payload, "hook_event_name": "PreToolUse"})
+    (sub / ".living" / "learnings.md").write_text("# Sub learnings\nnew subproject note\n", encoding="utf-8")
+    post_payload = {**payload, "hook_event_name": "PostToolUse", "tool_response": {"exit_code": 0}}
+    _hook("claude", "mycelium-post-action.sh", repo, post_payload)
+    _hook("claude", "mycelium-data-tracker.sh", repo, post_payload)
+    stop_out = _hook("claude", "mycelium-stop-check.sh", repo, {"cwd": str(sub), "session_id": sid, "hook_event_name": "Stop"})
+    verdict = json.loads(stop_out.stdout) if stop_out.stdout.strip() else {}
+    assert verdict.get("decision") != "block", verdict

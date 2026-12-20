@@ -1994,6 +1994,428 @@ def _reflection_entries(recorded: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def bash_note_hashes(
+    repo_root: Path,
+    session_dirs: Iterable[str] = (),
+    *,
+    nested_roots: Iterable[str] | None = None,
+) -> dict[str, str] | None:
+    """Small, bounded subset of Stop's eligible notes for pre/post call comparison.
+
+    Covers the repository root's ``.living/`` plus any eligible nested subproject
+    ``.living/`` roots on the session's ancestor path (never sibling projects).
+    Returns ``{}`` when ``.living/`` exists with no reflection files yet, or
+    ``None`` when ``.living/`` is absent, symlinked, or exceeds safety caps.
+    The full Stop baseline remains authoritative; two snapshots establish only
+    that a reflection file changed during the call, not intra-command order.
+    """
+    root = repo_root / ".living"
+    if root.is_symlink() or not root.is_dir():
+        return None
+    if nested_roots is None:
+        resolved_nested = (
+            discover_nested_living_roots(repo_root, anchors=list(session_dirs))
+            if session_dirs
+            else []
+        )
+    else:
+        resolved_nested = list(nested_roots)
+    living_dirs: list[Path] = [root]
+    for rel_sub in resolved_nested:
+        if not isinstance(rel_sub, str) or not rel_sub or "\0" in rel_sub:
+            return None
+        sub_path = Path(rel_sub)
+        if sub_path.is_absolute() or ".." in sub_path.parts:
+            return None
+        sub_living = repo_root / sub_path / ".living"
+        if sub_living.is_symlink() or not sub_living.is_dir():
+            return None
+        living_dirs.append(sub_living)
+    paths: list[Path] = []
+    findings_seen = 0
+    out: dict[str, str] = {}
+    try:
+        for living_dir in living_dirs:
+            paths.extend(living_dir / name for name in LIVING_FILES)
+            findings = living_dir / "findings"
+            if findings.is_symlink():
+                return None
+            if findings.is_dir():
+                with os.scandir(findings) as entries:
+                    for entry in entries:
+                        findings_seen += 1
+                        if findings_seen > 64:
+                            return None
+                        if entry.is_symlink():
+                            return None
+                        if entry.is_file(follow_symlinks=False):
+                            paths.append(Path(entry.path))
+        budget = 2 * 1024 * 1024
+        for key, path in _reflection_paths(repo_root, paths):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISREG(st.st_mode):
+                return None
+            budget -= st.st_size
+            if budget < 0:
+                return None
+            fp = _content_fingerprint(path, scanned={
+                "mode": st.st_mode, "size": st.st_size, "ino": st.st_ino,
+            })
+            if not fp or fp["kind"] != "file":
+                return None
+            out[key] = fp["sha256"]
+    except OSError:
+        return None
+    return out
+
+
+def bash_note_snapshot(
+    repo_root: Path, session_dirs: Iterable[str] = ()
+) -> tuple[dict[str, str], list[str]] | None:
+    """Capture both bounded note hashes and the eligible nested roots covered."""
+    nested = (
+        discover_nested_living_roots(repo_root, anchors=list(session_dirs))
+        if session_dirs
+        else []
+    )
+    hashes = bash_note_hashes(repo_root, nested_roots=nested)
+    if hashes is None:
+        return None
+    return hashes, nested
+
+
+def notes_during_bash(
+    repo_root: Path,
+    host: str,
+    session: str,
+    call: str,
+    *,
+    state_dir: Path | None = None,
+    session_dirs: Iterable[str] = (),
+    baseline_path: Path | None = None,
+    session_baseline_path: Path | None = None,
+) -> bool:
+    """True when this matched, non-overlapping foreground Bash call changed notes.
+
+    Rejects ALL overlapping calls (journaled same-session/foreign/subagent and
+    unjournaled open markers), potentially active detached background writers,
+    histories spanning journal compaction, missing or tampered sidecars, and
+    post-close races where a later call started before validation. Captures
+    post-call note hashes BEFORE scanning open markers and reading the journal
+    so a concurrent writer starting during hashing is caught. Includes eligible
+    subproject `.living/` roots on the session's path that were also snapshotted
+    at Pre. Two snapshots cannot prove intra-command order; prefer running the
+    bundled note writer in its own step when ordering matters.
+    """
+    import io_observer as io
+    import mycelium_guards
+
+    state = state_dir if state_dir is not None else (repo_root / ".mycelium")
+    journal = io.journal_path(state)
+    io_root = state / "io"
+    if (
+        not (host and session and call)
+        or state.is_symlink()
+        or io_root.is_symlink()
+        or journal.parent.is_symlink()
+    ):
+        return False
+    try:
+        sidecar = io.read_note_hashes_for_call(
+            state, host, session, call, io_root=io_root
+        )
+        if (
+            not isinstance(sidecar, dict)
+            or sidecar.get("version") != 1
+            or sidecar.get("host") != host
+            or sidecar.get("session") != session
+            or sidecar.get("call") != call
+            or not isinstance(sidecar.get("jid"), str)
+            or not sidecar["jid"]
+            or type(sidecar.get("pre_seq")) is not int
+            or sidecar["pre_seq"] <= 0
+            or not isinstance(sidecar.get("repo_root"), str)
+            or mycelium_guards.same_file(repo_root, sidecar["repo_root"]) is not True
+        ):
+            return False
+        raw_nested = sidecar.get("nested_roots", [])
+        if not isinstance(raw_nested, list) or not all(
+            isinstance(r, str) and bool(r) and "\0" not in r for r in raw_nested
+        ):
+            return False
+        before = sidecar.get("note_hashes")
+        if not isinstance(before, dict) or not all(
+            isinstance(k, str)
+            and isinstance(v, str)
+            and len(v) == 64
+            and set(v) <= set("0123456789abcdef")
+            for k, v in before.items()
+        ):
+            return False
+        # Only compare subproject notes roots that were snapshotted at Pre,
+        # eligible for this session's path, AND recorded in the baseline Stop
+        # will actually read (when baseline paths are supplied). Match roots by
+        # filesystem identity so case-only path differences do not drop a valid
+        # subproject root, while retaining the Pre spelling for `before` lookup.
+        def _same_root(a: str, b: str) -> bool:
+            if a == b:
+                return True
+            return mycelium_guards.same_file(repo_root / a, repo_root / b) is True
+
+        def _safe_load_snapshot(path: Path) -> tuple[str, dict[str, Any] | None]:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                sfd = os.open(path, flags)
+            except FileNotFoundError:
+                return "missing", None
+            except OSError:
+                return "invalid", None
+            try:
+                st_b = os.fstat(sfd)
+                if not stat_module.S_ISREG(st_b.st_mode) or st_b.st_size > 8 * 1024 * 1024:
+                    return "invalid", None
+                with os.fdopen(sfd, "rb") as bfh:
+                    sfd = -1
+                    raw_b = bfh.read(8 * 1024 * 1024 + 1)
+                if len(raw_b) > 8 * 1024 * 1024:
+                    return "invalid", None
+                parsed_b = json.loads(raw_b.decode("utf-8"))
+                return ("ok", parsed_b) if isinstance(parsed_b, dict) else ("invalid", None)
+            except (OSError, UnicodeDecodeError, ValueError):
+                return "invalid", None
+            finally:
+                if sfd >= 0:
+                    try:
+                        os.close(sfd)
+                    except OSError:
+                        pass
+
+        post_nested = (
+            discover_nested_living_roots(repo_root, anchors=list(session_dirs))
+            if session_dirs
+            else []
+        )
+        eligible_nested: list[str] = []
+        for pre_rel in raw_nested:
+            if os.path.isabs(pre_rel) or ".." in Path(pre_rel).parts:
+                continue
+            if not any(_same_root(pre_rel, p_rel) for p_rel in post_nested):
+                continue
+            if any(_same_root(pre_rel, kept_rel) for kept_rel in eligible_nested):
+                continue
+            eligible_nested.append(pre_rel)
+        if eligible_nested and (baseline_path is not None or session_baseline_path is not None):
+            active_bl: dict[str, Any] | None = None
+            if baseline_path is not None:
+                st_bl, data_bl = _safe_load_snapshot(baseline_path)
+                if st_bl == "ok":
+                    active_bl = data_bl
+                elif st_bl == "missing" and session_baseline_path is not None:
+                    st_sb, data_sb = _safe_load_snapshot(session_baseline_path)
+                    if st_sb == "ok":
+                        active_bl = data_sb
+            elif session_baseline_path is not None:
+                st_sb, data_sb = _safe_load_snapshot(session_baseline_path)
+                if st_sb == "ok":
+                    active_bl = data_sb
+            if active_bl is not None:
+                bl_roots = _baseline_nested_roots(active_bl)
+                eligible_nested = [
+                    pre_rel
+                    for pre_rel in eligible_nested
+                    if any(_same_root(pre_rel, bl_rel) for bl_rel in bl_roots)
+                ]
+            else:
+                eligible_nested = []
+        eligible_nested.sort()
+        # Capture post-call note hashes BEFORE scanning open markers and reading
+        # the journal (matching io_observer.post() ordering), so a concurrent
+        # call starting before or during hashing cannot slip past overlap checks.
+        after = bash_note_hashes(repo_root, nested_roots=eligible_nested)
+        if not after or not any(before.get(k) != v for k, v in after.items()):
+            return False
+        # Scan open markers BEFORE reading the journal so a call leaving the
+        # marker set to enter the journal cannot fall between the two reads.
+        markers = io.unjournaled_open_calls(
+            state, {}, call, own_host=host, own_session=session
+        )
+        if not io.journal_intact(journal):
+            return False
+        records, torn = io._read_journal_strict(journal)
+        key = io.interval_key(host, session, call)
+        intervals = io._intervals(records)
+        own = intervals.get(key)
+        if (
+            torn
+            or not own
+            or own.expired
+            or own.background
+            or own.tool != "Bash"
+            or own.pre_seq <= 0
+            or own.agent is not None
+            or own.detached
+            or not own.command_checked
+            or not 0 <= time.time_ns() - own.pre_wall_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
+        ):
+            return False
+        starts = [
+            r for r in records
+            if r.get("ev") == "pre"
+            and (r.get("host"), r.get("session"), r.get("call")) == (host, session, call)
+        ]
+        if len(starts) != 1:
+            return False
+        jid = starts[0].get("jid")
+        pre_seq = starts[0].get("seq")
+        if (
+            not isinstance(jid, str)
+            or jid != sidecar["jid"]
+            or type(pre_seq) is not int
+            or pre_seq != own.pre_seq
+            or pre_seq != sidecar["pre_seq"]
+        ):
+            return False
+        # Reject histories spanning journal compaction: a call that overlapped
+        # `own` and ended before the compaction horizon may have been dropped.
+        # Also carry forward any unconfirmed background/detached writer
+        # timestamp across compaction and apply the same OPEN_INTERVAL_MAX_SECONDS
+        # window to both retained and compacted background intervals.
+        journal_floor = 0
+        latest_bg_ns: int | None = None
+        for rec in records:
+            if rec.get("ev") == "floor":
+                fl = rec.get("floor")
+                fl_jid = rec.get("jid")
+                if type(fl) is not int or fl < 0 or (fl_jid is not None and fl_jid != jid):
+                    return False
+                if fl > journal_floor:
+                    journal_floor = fl
+                for bg_key in ("unconfirmed_bg_wall_ns", "detached_wall_ns"):
+                    if bg_key in rec and rec[bg_key] is not None:
+                        d_ns = rec[bg_key]
+                        if type(d_ns) is not int or d_ns < 0:
+                            return False
+                        if latest_bg_ns is None or d_ns > latest_bg_ns:
+                            latest_bg_ns = d_ns
+        if own.pre_seq < journal_floor:
+            return False
+        # Reject ALL overlapping writers — journaled (same-session, foreign,
+        # subagent) AND unjournaled open markers (e.g. journal lock timeouts).
+        if io.overlapping(intervals, key) or io.filter_unjournaled(markers, intervals):
+            return False
+        # Unconfirmed background/detached writers (no host completion task ID)
+        # close at shell Post while their child may still write `.living/`.
+        # Apply the same OPEN_INTERVAL_MAX_SECONDS age bound to both retained
+        # and compacted records.
+        for iv in intervals.values():
+            if io.is_unconfirmed_background(iv):
+                if type(iv.pre_wall_ns) is not int or iv.pre_wall_ns < 0:
+                    return False
+                if latest_bg_ns is None or iv.pre_wall_ns > latest_bg_ns:
+                    latest_bg_ns = iv.pre_wall_ns
+        if latest_bg_ns is not None and (
+            own.pre_wall_ns < latest_bg_ns
+            or own.pre_wall_ns - latest_bg_ns < io.OPEN_INTERVAL_MAX_SECONDS * 10**9
+        ):
+            return False
+        # Cross-host safety: Antigravity's edit observer excludes ordinary
+        # `.living/` edits from `calls.ndjson`. Fail closed if any Antigravity
+        # host state directory has a non-terminal turn, a `native-state.json`
+        # modified during (or within 2s before) this call's interval, or an
+        # unreadable/symlinked state tree.
+        ag_state_roots: list[Path] = []
+        seen_state_reals: set[str] = set()
+        for candidate_state in (state, repo_root / ".mycelium"):
+            if not os.path.lexists(candidate_state):
+                continue
+            try:
+                cs_info = os.lstat(candidate_state)
+            except OSError:
+                return False
+            if stat_module.S_ISLNK(cs_info.st_mode) or not stat_module.S_ISDIR(cs_info.st_mode):
+                return False
+            cs_real = os.path.realpath(candidate_state)
+            if cs_real not in seen_state_reals:
+                seen_state_reals.add(cs_real)
+                ag_state_roots.append(candidate_state)
+        ag_checked = 0
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        for ag_state_root in ag_state_roots:
+            for ag_host in ("antigravity", "antigravity-ide", "antigravity-app", "antigravity-cli"):
+                ag_root = ag_state_root / ag_host
+                if not os.path.lexists(ag_root):
+                    continue
+                if ag_root.is_symlink() or not ag_root.is_dir():
+                    return False
+                for entry in os.scandir(ag_root):
+                    if entry.is_symlink():
+                        return False
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    ag_checked += 1
+                    if ag_checked > 64:
+                        return False
+                    ns_path = Path(entry.path) / "native-state.json"
+                    if not os.path.lexists(ns_path):
+                        return False
+                    try:
+                        fd = os.open(ns_path, open_flags)
+                    except OSError:
+                        return False
+                    try:
+                        st = os.fstat(fd)
+                        if (
+                            not stat_module.S_ISREG(st.st_mode)
+                            or st.st_size > 8 * 1024 * 1024
+                        ):
+                            return False
+                        if st.st_mtime_ns >= own.pre_wall_ns - 2 * 10**9:
+                            return False
+                        with os.fdopen(fd, "rb") as fh:
+                            fd = -1
+                            raw_ns = fh.read(8 * 1024 * 1024 + 1)
+                        if len(raw_ns) > 8 * 1024 * 1024:
+                            return False
+                        ns_data = json.loads(raw_ns.decode("utf-8"))
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        return False
+                    finally:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    if not isinstance(ns_data, dict):
+                        return False
+                    turns = ns_data.get("turns")
+                    if not isinstance(turns, dict) or any(
+                        not isinstance(t, dict)
+                        or t.get("status") not in ("accepted", "incomplete")
+                        for t in turns.values()
+                    ):
+                        return False
+        # If io_observer.post() already closed this interval (parallel PostToolUse),
+        # refuse credit once any later call has started after own.post_seq.
+        if own.post_seq is not None and any(
+            iv.pre_seq > own.post_seq for iv in intervals.values()
+        ):
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def living_touched_since(repo_root: Path, since_ts: int) -> bool:
     """True when a root reflection file was modified after ``since_ts`` seconds.
 
@@ -3287,6 +3709,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="exit 3 when the baseline cannot be read, instead of guessing from mtimes",
     )
 
+    call_parser = subparsers.add_parser("notes-during-bash")
+    call_parser.add_argument("--repo-root", type=Path, required=True)
+    call_parser.add_argument("--state-dir", type=Path, default=None)
+    call_parser.add_argument("--session-dir", action="append", default=[])
+    call_parser.add_argument("--baseline", type=Path, default=None)
+    call_parser.add_argument("--session-baseline", type=Path, default=None)
+    call_parser.add_argument("--identity", nargs=3, required=True)
+
     living_parser = subparsers.add_parser("living-changed")
     living_parser.add_argument("--repo-root", type=Path, required=True)
     living_parser.add_argument("--baseline", type=Path, required=True)
@@ -3325,6 +3755,16 @@ def main() -> int:
 
     if args.command == "living-touched-since":
         return 0 if living_touched_since(repo_root, args.since) else 1
+
+    if args.command == "notes-during-bash":
+        return 0 if notes_during_bash(
+            repo_root,
+            *args.identity,
+            state_dir=args.state_dir,
+            session_dirs=args.session_dir,
+            baseline_path=args.baseline,
+            session_baseline_path=args.session_baseline,
+        ) else 1
 
     if args.command == "living-changed":
         changed = living_changed(repo_root, load_snapshot(args.baseline))

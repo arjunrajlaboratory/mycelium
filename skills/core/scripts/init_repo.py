@@ -53,6 +53,7 @@ MANAGED_INIT_DIRECTORIES = (
 MANAGED_INIT_FILES = (
     ".mycelium/.gitignore",
     ".mycelium/plugin-root",
+    ".mycelium/helper.py",
     ".living/decisions.md",
     ".living/learnings.md",
     ".living/conventions.md",
@@ -264,6 +265,9 @@ def preflight_initialization(target_dir: Path) -> None:
         ensure_safe_project_directory(target_dir, relative_path, create=False)
     for relative_path in MANAGED_INIT_FILES:
         ensure_safe_regular_file(target_dir / relative_path)
+    import mycelium_helper as _mh
+
+    _mh.ensure_writable_helper_launcher(target_dir)
 
     preflight_hook_config_files(target_dir)
 
@@ -313,16 +317,23 @@ def _write_text_if_missing(path: Path, content: str) -> bool:
 
 
 def write_plugin_root_pointer(target_dir: Path) -> bool:
-    """Write the machine-local path used by generated project guidance."""
+    """Write the machine-local pointer and verified helper launcher under `.mycelium/`."""
     state_dir = ensure_safe_project_directory(target_dir, ".mycelium", create=True)
     pointer = state_dir / "plugin-root"
     ensure_safe_regular_file(pointer)
+    ensure_safe_regular_file(state_dir / "helper.py")
+    import mycelium_helper as _mh
+
+    _mh.ensure_writable_helper_launcher(target_dir)
     expected = f"{mycelium_plugin_root()}\n"
     before = pointer.read_text(encoding="utf-8") if pointer.exists() else None
+    changed = False
     if before != expected:
         _atomic_write_text(pointer, expected)
-        return True
-    return False
+        changed = True
+    if _mh.write_helper_launcher(target_dir):
+        changed = True
+    return changed
 
 
 def refresh_generated_guidance(content: str, canonical: str) -> str:
