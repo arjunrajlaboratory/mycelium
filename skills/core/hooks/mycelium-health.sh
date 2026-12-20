@@ -119,6 +119,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
   # are advisory: fall closed to direct bundled script paths if they die.
   if (( MYCELIUM__STATE_FAILED >= 8 )); then
     MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
     _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
   elif (( MYCELIUM__STATE_FAILED == 7 )) \
     || { (( MYCELIUM__STATE_FAILED == 6 )) \
@@ -129,6 +130,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
     MYCELIUM_OWNER_STATE=invalid
     MYCELIUM_OWNER_ID=""
     MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
     _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
   else
     mycelium__state_release_held
@@ -1074,7 +1076,11 @@ PY
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
         _MAP_PIECE="$KNOWLEDGE_SUMMARY"
-        MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}Review relevant clusters before making decisions in those areas.${MYCELIUM_NL}${MYCELIUM_NL}"
+        _RECALL_HINT=""
+        if [ -f "$HERE/../scripts/recall_lessons.py" ]; then
+          _RECALL_HINT=" To fetch matching entries: \`python3 $(mycelium_helper_cmd recall_lessons "$HERE/../scripts/recall_lessons.py") --living-dir $(mycelium_shell_word "$LIVING_DIR") --tag <tag>\` (or \`--id L-N\`)."
+        fi
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}Review relevant clusters before making decisions in those areas.${_RECALL_HINT}${MYCELIUM_NL}${MYCELIUM_NL}"
       fi
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
@@ -1162,7 +1168,11 @@ elif [ "$SOURCE" = "compact" ]; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
         _MAP_PIECE="$KNOWLEDGE_SUMMARY"
-        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}"
+        _RECALL_HINT=""
+        if [ -f "$HERE/../scripts/recall_lessons.py" ]; then
+          _RECALL_HINT="${MYCELIUM_NL}${MYCELIUM_NL}To fetch matching entries: \`python3 $(mycelium_helper_cmd recall_lessons "$HERE/../scripts/recall_lessons.py") --living-dir $(mycelium_shell_word "$LIVING_DIR") --tag <tag>\` (or \`--id L-N\`)."
+        fi
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${_RECALL_HINT}${MYCELIUM_NL}${MYCELIUM_NL}"
       fi
     fi
   fi

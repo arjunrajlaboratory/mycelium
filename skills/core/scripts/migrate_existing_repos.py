@@ -49,10 +49,28 @@ import validate_structure as vs  # noqa: E402
 # Single-block insertion is safer than rewriting Quick Orientation in
 # repos with heavily-customized CLAUDE.md files.
 LEGACY_RECALL_COMMAND = "python3 skills/core/scripts/recall_lessons.py"
+PREVIOUS_PLUGIN_RECALL_COMMAND = (
+    'python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py"'
+)
 PLUGIN_RECALL_COMMAND = "python3 .mycelium/helper.py recall_lessons"
+PREVIOUS_KNOWLEDGE_INDEX_CALLOUT = f"""\
+> **Knowledge index (read first):** [`.living/INDEX.md`](.living/INDEX.md) is an auto-generated map of tag clusters, most-recent entries, and a tag → entry-ID inverted index. The SessionStart hook keeps it fresh — trust it. For targeted lookup: `{PREVIOUS_PLUGIN_RECALL_COMMAND} --living-dir .living/ --tag <tag>` (also `--id L-42`, `--since YYYY-MM-DD`).
+"""
 KNOWLEDGE_INDEX_CALLOUT = f"""\
 > **Knowledge index (read first):** [`.living/INDEX.md`](.living/INDEX.md) is an auto-generated map of tag clusters, most-recent entries, and a tag → entry-ID inverted index. The SessionStart hook keeps it fresh — trust it. For targeted lookup: `{PLUGIN_RECALL_COMMAND} --living-dir .living/ --tag <tag>` (also `--id L-42`, `--since YYYY-MM-DD`).
 """
+
+
+def _repair_recall_commands(content: str) -> str:
+    """Upgrade legacy bare recall commands and the previous managed Knowledge
+    Index callout to the standardized launcher without rewriting unrelated
+    custom prose."""
+    repaired = content.replace(LEGACY_RECALL_COMMAND, PLUGIN_RECALL_COMMAND)
+    repaired = repaired.replace(
+        PREVIOUS_KNOWLEDGE_INDEX_CALLOUT.strip(),
+        KNOWLEDGE_INDEX_CALLOUT.strip(),
+    )
+    return repaired
 
 # Markers used to detect "already migrated" — any of these strings means
 # the CLAUDE.md was upgraded and the callout should be skipped.
@@ -77,7 +95,7 @@ def reanchor_claude_md(repo_path: Path, dry_run: bool = False) -> bool:
         return False
 
     content = claude_md.read_text(encoding="utf-8")
-    repaired_content = content.replace(LEGACY_RECALL_COMMAND, PLUGIN_RECALL_COMMAND)
+    repaired_content = _repair_recall_commands(content)
     if any(marker in content for marker in INDEX_MENTIONED_MARKERS):
         if repaired_content == content:
             return False
@@ -223,7 +241,7 @@ def ensure_cross_agent_guidance(repo_path: Path, dry_run: bool = False) -> bool:
                 if name != "MYCELIUM.md"
             )
             or any(
-                value is not None and LEGACY_RECALL_COMMAND in value
+                value is not None and _repair_recall_commands(value) != value
                 for value in before.values()
             )
             or (
@@ -239,7 +257,7 @@ def ensure_cross_agent_guidance(repo_path: Path, dry_run: bool = False) -> bool:
         if not path.exists():
             continue
         content = path.read_text(encoding="utf-8")
-        repaired = content.replace(LEGACY_RECALL_COMMAND, PLUGIN_RECALL_COMMAND)
+        repaired = _repair_recall_commands(content)
         if repaired != content:
             ir._atomic_write_text(path, repaired)
     after = {path.name: path.read_text() if path.exists() else None for path in paths}

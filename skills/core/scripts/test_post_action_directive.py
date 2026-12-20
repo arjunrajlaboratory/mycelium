@@ -158,7 +158,16 @@ def test_directive_keeps_the_facts_the_agent_cannot_get_elsewhere(tmp_path, host
     assert "ANALYSIS_MANIFEST.md" in context
     assert "todo/" in context
     # The checked writer and the exact-title rule, with its reason.
-    assert ".mycelium/helper.py record_living_entry" in context and " global " in context
+    import re
+    import shlex
+
+    m_writer = re.search(r"Writer:\s*(python3 [^\n]+?) learning,", context)
+    assert m_writer, context
+    writer_argv = shlex.split(m_writer.group(1))
+    assert writer_argv[0] == "python3"
+    assert Path(writer_argv[1]).resolve() == (repo / ".mycelium" / "helper.py").resolve()
+    assert writer_argv[2] == "record_living_entry"
+    assert " global " in context
     # The audit matches titles the way the writer de-duplicates them, not by grep.
     assert "verbatim" in context and "case and punctuation" in context
     assert "grep" not in context

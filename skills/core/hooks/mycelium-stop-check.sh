@@ -379,6 +379,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
     # marker and owner already succeeded with both locks held; a failure on
     # the advisory helper check falls back to the direct bundled script path.
     MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
     _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
   else
     mycelium__state_release_held

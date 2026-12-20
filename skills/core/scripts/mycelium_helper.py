@@ -276,6 +276,20 @@ def is_mycelium_plugin_root(root: Path) -> bool:
     return False
 
 
+def is_safe_helper_target(plugin_root: Path, helper_token: str) -> bool:
+    """True when ``helper_token`` is allowlisted and its bundled script under
+    ``plugin_root/skills/core/scripts/`` is a regular, non-symlink file."""
+    key = normalize_helper_name(helper_token)
+    if key is None:
+        return False
+    target = plugin_root / "skills" / "core" / "scripts" / ALLOWED_HELPERS[key]
+    try:
+        tgt_st = os.lstat(target)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(tgt_st.st_mode) and stat.S_ISREG(tgt_st.st_mode)
+
+
 def verify_helper_launcher(
     launcher_path: Path, *, helper_token: str | None = None
 ) -> tuple[bool, Path | None]:
@@ -348,11 +362,7 @@ def verify_helper_launcher(
         if stat.S_ISLNK(disp_st.st_mode) or not stat.S_ISREG(disp_st.st_mode):
             return False, None
         if helper_token is not None and helper_token not in LAUNCHER_META_FLAGS:
-            key = normalize_helper_name(helper_token)
-            if key is None:
-                return False, None
-            tgt_st = os.lstat(scripts_dir / ALLOWED_HELPERS[key])
-            if stat.S_ISLNK(tgt_st.st_mode) or not stat.S_ISREG(tgt_st.st_mode):
+            if not is_safe_helper_target(plugin_root, helper_token):
                 return False, None
     except OSError:
         return False, None

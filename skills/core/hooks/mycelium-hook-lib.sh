@@ -32,7 +32,16 @@ MYCELIUM__STATE_REASON=""
 MYCELIUM_STOP_LOCK_DIR=""
 MYCELIUM_SESSION_LOCK_DIR=""
 MYCELIUM_HELPER_VERIFIED=""
+MYCELIUM_VERIFIED_HELPERS=""
 _MYCELIUM_HELPER_CHECKED_ROOT=""
+# Snapshot any caller-supplied MYCELIUM_SHARED_STATE_DIR once at hook entry
+# before prepare() overwrites it, and export it when non-empty so reopened
+# SessionStart children and Stop's self-exec preserve the original override.
+if [[ -z "${MYCELIUM__INHERITED_SHARED_STATE_DIR:-}" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" ]]; then
+  MYCELIUM__INHERITED_SHARED_STATE_DIR="$MYCELIUM_SHARED_STATE_DIR"
+  export MYCELIUM__INHERITED_SHARED_STATE_DIR
+fi
+_MYCELIUM_SHARED_STATE_FROM_PREPARE=false
 
 # mycelium__state REPO_ROOT PAYLOAD OP...: run the ops in order and stop at
 # the first failure. Applies the assignments the ops make (STATE_DIR,
@@ -58,7 +67,13 @@ mycelium__state() {
   local offset=0
   local kind="" a="" b="" c="" d=""
   local last_ok=0 failed=0 unsafe=0 busy=0 ended=false
-  local orig_shared="${MYCELIUM_SHARED_STATE_DIR:-}"
+  if [[ -z "${MYCELIUM__INHERITED_SHARED_STATE_DIR:-}" \
+    && "$_MYCELIUM_SHARED_STATE_FROM_PREPARE" != true \
+    && -n "${MYCELIUM_SHARED_STATE_DIR:-}" ]]; then
+    MYCELIUM__INHERITED_SHARED_STATE_DIR="$MYCELIUM_SHARED_STATE_DIR"
+    export MYCELIUM__INHERITED_SHARED_STATE_DIR
+  fi
+  local orig_shared="${MYCELIUM__INHERITED_SHARED_STATE_DIR:-${MYCELIUM_SHARED_STATE_DIR:-}}"
   local idx=0
 
   MYCELIUM__STATE_FAILED=0
@@ -101,12 +116,19 @@ mycelium__state() {
           IFS= read -r -d '' a || break
           IFS= read -r -d '' b || break
           case "$a" in
-            STATE_DIR|MYCELIUM_SHARED_STATE_DIR|MYCELIUM_SESSION_SCOPED|MYCELIUM_SESSION_HOST|MYCELIUM_HOST_SESSION_ID|MYCELIUM_ACTIVE_FLAT_FALLBACK)
+            MYCELIUM_SHARED_STATE_DIR)
+              printf -v "$a" '%s' "$b"
+              _MYCELIUM_SHARED_STATE_FROM_PREPARE=true
+              ;;
+            STATE_DIR|MYCELIUM_SESSION_SCOPED|MYCELIUM_SESSION_HOST|MYCELIUM_HOST_SESSION_ID|MYCELIUM_ACTIVE_FLAT_FALLBACK)
               printf -v "$a" '%s' "$b"
               ;;
             MYCELIUM_HELPER_VERIFIED)
               printf -v "$a" '%s' "$b"
               _MYCELIUM_HELPER_CHECKED_ROOT="$repo_root"
+              ;;
+            MYCELIUM_VERIFIED_HELPERS)
+              printf -v "$a" '%s' "$b"
               ;;
           esac
           ;;
@@ -291,25 +313,41 @@ mycelium_check_helper_launcher() {
   local repo_root="${1:-${REPO_ROOT:-}}"
   if [[ -z "$repo_root" ]]; then
     MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
     _MYCELIUM_HELPER_CHECKED_ROOT=""
     return 0
   fi
   if [[ "$_MYCELIUM_HELPER_CHECKED_ROOT" == "$repo_root" ]]; then
     return 0
   fi
-  MYCELIUM_HELPER_VERIFIED=$(
+  local _checked=""
+  _checked=$(
     MYCELIUM_HELPER_VERIFIED=false
-    mycelium__state "$repo_root" "" check:helper >/dev/null 2>&1 || MYCELIUM_HELPER_VERIFIED=false
-    printf '%s' "$MYCELIUM_HELPER_VERIFIED"
+    MYCELIUM_VERIFIED_HELPERS=""
+    mycelium__state "$repo_root" "" check:helper >/dev/null 2>&1 || {
+      MYCELIUM_HELPER_VERIFIED=false
+      MYCELIUM_VERIFIED_HELPERS=""
+    }
+    printf '%s\n%s' "$MYCELIUM_HELPER_VERIFIED" "$MYCELIUM_VERIFIED_HELPERS"
   )
-  [[ "$MYCELIUM_HELPER_VERIFIED" == true ]] || MYCELIUM_HELPER_VERIFIED=false
+  MYCELIUM_HELPER_VERIFIED="${_checked%%$'\n'*}"
+  if [[ "$_checked" == *$'\n'* ]]; then
+    MYCELIUM_VERIFIED_HELPERS="${_checked#*$'\n'}"
+  else
+    MYCELIUM_VERIFIED_HELPERS=""
+  fi
+  if [[ "$MYCELIUM_HELPER_VERIFIED" != true ]]; then
+    MYCELIUM_HELPER_VERIFIED=false
+    MYCELIUM_VERIFIED_HELPERS=""
+  fi
   _MYCELIUM_HELPER_CHECKED_ROOT="$repo_root"
 }
 
 # Print the shell-quoted invocation target for an allowlisted Mycelium helper:
-# `<quoted REPO_ROOT/.mycelium/helper.py> <name>` when verified, otherwise
-# `<quoted fallback_script>`. Call mycelium_check_helper_launcher first in the
-# parent shell so repeated $(mycelium_helper_cmd ...) calls spawn no Python.
+# `<quoted REPO_ROOT/.mycelium/helper.py> <name>` when both the launcher and
+# the requested helper target are verified, otherwise `<quoted fallback_script>`.
+# Call mycelium_check_helper_launcher first in the parent shell so repeated
+# $(mycelium_helper_cmd ...) calls spawn no Python.
 mycelium_helper_cmd() {
   local helper_name="$1"
   local fallback_script="$2"
@@ -318,7 +356,8 @@ mycelium_helper_cmd() {
     if [[ "$_MYCELIUM_HELPER_CHECKED_ROOT" != "$repo_root" ]]; then
       mycelium_check_helper_launcher "$repo_root"
     fi
-    if [[ "$MYCELIUM_HELPER_VERIFIED" == true ]]; then
+    if [[ "$MYCELIUM_HELPER_VERIFIED" == true \
+      && "${MYCELIUM_VERIFIED_HELPERS:-}" == *" ${helper_name} "* ]]; then
       printf '%s %s' "$(mycelium_shell_word "${repo_root}/.mycelium/helper.py")" "$(mycelium_shell_word "$helper_name")"
       return 0
     fi

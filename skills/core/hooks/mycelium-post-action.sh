@@ -64,15 +64,26 @@ DETECT_ARGS=(
   --bash-cmd "$COMMAND"
   --check-post-action
   --log-command
+  --dvc-export-status
 )
 if [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]]; then
   DETECT_ARGS+=(--bash-exit "$BASH_EXIT")
 fi
-# On a pass the detector prints the run's label for the session log: the
-# repo-relative paths of the scripts it verified, never arguments (the log is
-# committed). The label is ASCII; its formatting never changes the verdict.
-if ! LOG_COMMAND=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
+# On a pass the detector prints `dvc_needs_export=0|1` on line 1 (derived from
+# parsed shell statements) and the run's ASCII session-log label on line 2.
+DVC_NEEDS_EXPORT=0
+if ! _DETECT_OUT=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
   exit 0
+fi
+if [[ "$_DETECT_OUT" == dvc_needs_export=1$'\n'* || "$_DETECT_OUT" == dvc_needs_export=1 ]]; then
+  DVC_NEEDS_EXPORT=1
+  LOG_COMMAND="${_DETECT_OUT#dvc_needs_export=1}"
+  LOG_COMMAND="${LOG_COMMAND#$'\n'}"
+elif [[ "$_DETECT_OUT" == dvc_needs_export=0$'\n'* || "$_DETECT_OUT" == dvc_needs_export=0 ]]; then
+  LOG_COMMAND="${_DETECT_OUT#dvc_needs_export=0}"
+  LOG_COMMAND="${LOG_COMMAND#$'\n'}"
+else
+  LOG_COMMAND="$_DETECT_OUT"
 fi
 LOG_COMMAND="${LOG_COMMAND//$'\n'/ }"
 # Bash 3.2 and 5 differ on a quoted quote in a replacement; a variable is portable.
@@ -273,28 +284,13 @@ fi
 
 # Part 4: a DVC run in a repository that chose a tool goes into the
 # declared-step record. Snakemake exports from its own onsuccess handler; DVC
-# has none, so a run whose command did not export is followed by this line.
-# DVC may be called by path (a venv's bin/dvc), quoted or not.
-# It is advice, matched on the command text: the detector above proved some
-# analysis ran, not which. Experiments run outside the workspace (`--temp`,
-# `--run-all`, `--queue`) get no export line: the workspace lock still
-# describes the previous run until one is applied.
+# has none, so a workspace DVC run whose parsed shell statements did not follow
+# it with `export_declared_steps ... dvc` receives this advice. Experiments run
+# outside the workspace (`--temp`, `--run-all`, `--queue`) and dry runs are
+# excluded by the detector's `--dvc-export-status` flag above.
 EXPORT_DIRECTIVE=""
 EXPORT_HELPER="$HERE/../scripts/export_declared_steps.py"
-DVC_Q="[\"']"
-DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
-DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:];&|()]|$)'
-DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
-_EXPORT_Q_DQ='"(([^"\\]|\\.)*/)?(helper|mycelium_helper)\.py"'
-_EXPORT_Q_SQ="'(([^']|'\"'\"'|'\\\\'')*/)?(helper|mycelium_helper)\\.py'"
-_EXPORT_Q_ANSIC="\\\$'(([^'\\\\]|\\\\.)*/)?(helper|mycelium_helper)\\.py'"
-_EXPORT_Q_BARE='(([^[:space:];&|()"'\''\\]|\\.)*/)?(helper|mycelium_helper)\.py'
-_EXPORT_ROOT_VAL='"([^"\\]|\\.)+"|'\''([^'\'']|'\''"'\''"'\''|'\''\\'\'''\'')+'\''|\$'\''([^'\''\\]|\\.)+'\''|([^[:space:];&|()"'\''\\]|\\.)+'
-EXPORT_LAUNCHER_RE='(^|[;&|][[:space:]]*)([^[:space:];&|()]*[/])?python3?[[:space:]]+('"${_EXPORT_Q_DQ}|${_EXPORT_Q_SQ}|${_EXPORT_Q_ANSIC}|${_EXPORT_Q_BARE}"')[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+('"${_EXPORT_ROOT_VAL}"')|=('"${_EXPORT_ROOT_VAL}"'))[[:space:]]+)?dvc([[:space:]]+[0-9]*[<>][^[:space:];&|()]*)*([[:space:]]*([;&|]|$))'
-if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
-  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE \
-  && "$COMMAND" != *export_declared_steps.py* \
-  && ! "$COMMAND" =~ $EXPORT_LAUNCHER_RE ]]; then
+if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$DVC_NEEDS_EXPORT" == 1 ]]; then
   EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_helper_cmd export_declared_steps "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
 fi
 

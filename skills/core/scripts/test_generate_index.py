@@ -699,7 +699,9 @@ class TestHeuristicSummary:
             ],
         )
         block = gi.build_heuristic_summary(living_dir)
-        assert "python3 .mycelium/helper.py recall_lessons" in block
+        assert "`recall_lessons`" in block
+        assert "python3 .mycelium/helper.py" not in block
+        assert "plugin-root" not in block
         assert "python3 skills/core/scripts/recall_lessons.py" not in block
         # debugging has 3, pytest has 2, asyncio has 2 — all included
         assert "**debugging** (3 entries)" in block

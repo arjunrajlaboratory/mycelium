@@ -1044,17 +1044,21 @@ class State:
             sys.stderr.write(f"Mycelium: helper launcher not updated: {exc}\n")
 
     def check_helper(self, orig_shared: str = "") -> None:
-        """Verify `.mycelium/helper.py` dispatches to this active plugin install.
+        """Verify `.mycelium/helper.py` dispatches to this active plugin install
+        and record which allowlisted helper targets are safe regular files.
 
-        Emits `MYCELIUM_HELPER_VERIFIED` (`true`/`false`) and never fails the
-        state batch. Fails closed on custom `MYCELIUM_STATE_DIR` or inherited
-        `MYCELIUM_SHARED_STATE_DIR` overrides (including raw `..` traversal or
-        symlinked ancestors), symlinks on `.mycelium`, `helper.py`,
-        `plugin-root`, or intermediate bundle directories, byte mismatch,
-        missing/stale `.mycelium/plugin-root`, or any verification error so
-        callers fall back to direct bundled scripts.
+        Emits `MYCELIUM_HELPER_VERIFIED` (`true`/`false`) and
+        `MYCELIUM_VERIFIED_HELPERS` (space-padded allowlisted helper keys) and
+        never fails the state batch. Fails closed on custom `MYCELIUM_STATE_DIR`
+        or inherited `MYCELIUM_SHARED_STATE_DIR` overrides (including raw `..`
+        traversal, control characters, normalization drift, or symlinked
+        ancestors), symlinks on `.mycelium`, `helper.py`, `plugin-root`, or
+        intermediate bundle directories, byte mismatch, missing/stale
+        `.mycelium/plugin-root`, unsafe per-helper targets, or any verification
+        error so callers fall back to direct bundled scripts.
         """
         verified = False
+        verified_helpers: list[str] = []
         try:
             if self.repo_root:
                 scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
@@ -1066,16 +1070,22 @@ class State:
                 repo_phys = physical_dir(self.repo_root)
                 repo_path = Path(repo_phys)
                 expected_shared = repo_path / ".mycelium"
+                inherited_shared = os.environ.get("MYCELIUM__INHERITED_SHARED_STATE_DIR", "")
                 custom_redirect = False
                 for candidate in (
                     self.requested_state,
+                    inherited_shared,
                     orig_shared,
                     self.initial_shared_state_dir,
                     self.shared_state_dir,
                 ):
                     if not candidate:
                         continue
-                    if ".." in Path(candidate).parts:
+                    if "\n" in candidate or "\r" in candidate or "\0" in candidate:
+                        custom_redirect = True
+                        break
+                    raw_path = Path(candidate)
+                    if ".." in raw_path.parts:
                         custom_redirect = True
                         break
                     try:
@@ -1083,8 +1093,13 @@ class State:
                     except OpFailed:
                         custom_redirect = True
                         break
+                    raw_candidate = raw_path if raw_path.is_absolute() else (repo_path / raw_path)
                     if (
                         _mg.same_file(
+                            raw_candidate, expected_shared, follow_symlinks=False
+                        )
+                        is not True
+                        or _mg.same_file(
                             Path(validated), expected_shared, follow_symlinks=False
                         )
                         is not True
@@ -1113,9 +1128,17 @@ class State:
                         is True
                     ):
                         verified = True
+                        for key in sorted(_mh.ALLOWED_HELPERS):
+                            if _mh.is_safe_helper_target(plugin_root, key):
+                                verified_helpers.append(key)
         except Exception:
             verified = False
+            verified_helpers = []
         self.assign("MYCELIUM_HELPER_VERIFIED", "true" if verified else "false")
+        self.assign(
+            "MYCELIUM_VERIFIED_HELPERS",
+            (" " + " ".join(verified_helpers) + " ") if verified and verified_helpers else "",
+        )
 
     # -- driver -------------------------------------------------------------
 

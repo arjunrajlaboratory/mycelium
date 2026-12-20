@@ -14,17 +14,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mycelium-health.sh`, `mycelium-stop-check.sh`, `mycelium-post-action.sh`,
   `extract_data_lineage_event.py`, `generate_index.py`,
   `migrate_existing_repos.py`).** `SessionStart`, `Stop`, and `PostToolUse`
-  directives now batch `.mycelium/helper.py` verification (`check:helper`:
-  exact SHA-256, non-symlink state/launcher/pointer/bundle dirs, and
-  device/inode match against the active plugin bundle with zero extra Python
-  launches) before emitting `python3 <repo>/.mycelium/helper.py <helper>`
-  commands instead of raw plugin cache paths, failing closed to bundled script
-  paths when unverified. `PostToolUse` DVC export suppression now also matches
-  quoted (including escaped double quotes and apostrophes), ANSI-C, and
-  backslash-escaped spaced launcher/`--root` paths while rejecting lookalike
-  script names and heredoc bodies, and generated `.living/INDEX.md` footers and
-  migrated `CLAUDE.md` recall callouts emit
-  `python3 .mycelium/helper.py recall_lessons`.
+  directives now batch `.mycelium/helper.py` and per-helper target verification
+  (`check:helper`: exact SHA-256, non-symlink state/launcher/pointer/bundle
+  dirs and helper scripts, inherited state-override checks across reopen and
+  self-`exec` paths, and device/inode match against the active plugin bundle
+  with zero extra Python launches) before emitting
+  `python3 <repo>/.mycelium/helper.py <helper>` commands instead of raw plugin
+  cache paths, failing closed to bundled script paths when unverified.
+  `PostToolUse` DVC export suppression now derives export status from parsed
+  shell statements inside the existing `extract_data_lineage_event.py` pass
+  (`--dvc-export-status`, replacing raw bash regexes so comments, heredocs,
+  earlier exports, and `||`/`&` branches never suppress reminders while
+  newline-separated exports work cleanly). `.living/INDEX.md` heuristic footers
+  remain command-neutral while `SessionStart` startup and compaction render the
+  verified `recall_lessons` command dynamically, and `migrate_existing_repos.py`
+  upgrades both legacy bare and previous `$(cat .mycelium/plugin-root)` managed
+  recall callouts to `python3 .mycelium/helper.py recall_lessons`.
 
 ### Fixed
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -745,7 +746,12 @@ def test_stop_and_post_action_hooks_prefer_verified_helper_and_fail_closed(
 
     bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
     sid = "sid-hook-helper"
-    env = dict(os.environ, MYCELIUM_HOOK_HOST="codex", MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1")
+    env = dict(
+        os.environ,
+        MYCELIUM_HOOK_HOST="codex",
+        MYCELIUM_KNOWLEDGE_DIR=str(tmp_path / "knowledge"),
+        MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1",
+    )
 
     def run_hook(name: str, payload: dict) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -816,6 +822,8 @@ def test_stop_and_post_action_hooks_prefer_verified_helper_and_fail_closed(
     assert m_exp, dvc_ctx
     for candidate_export in (
         f"dvc repro analysis/demo/dvc.yaml && {m_exp.group(1)}",
+        f"dvc repro analysis/demo/dvc.yaml\n{m_exp.group(1)}",
+        f"python3 .mycelium/helper.py export_declared_steps dvc && dvc repro analysis/demo/dvc.yaml && {m_exp.group(1)}",
         f'dvc repro analysis/demo/dvc.yaml && python3 "{repo}/.mycelium/helper.py" export_declared_steps --root "{repo}" dvc',
         f"dvc repro analysis/demo/dvc.yaml && python3 '{repo}/.mycelium/helper.py' export_declared_steps --root '{repo}' dvc",
         f"dvc repro analysis/demo/dvc.yaml && python3 $'{repo}/.mycelium/helper.py' export_declared_steps --root $'{repo}' dvc",
@@ -836,11 +844,17 @@ def test_stop_and_post_action_hooks_prefer_verified_helper_and_fail_closed(
         assert pa_dvc_done.returncode == 0, pa_dvc_done.stderr
         assert "DECLARED STEPS:" not in pa_dvc_done.stdout, (candidate_export, pa_dvc_done.stdout)
 
-    # Lookalike script suffix `my_helper.py` and heredoc examples must NOT suppress
-    # the DVC export reminder.
+    # Lookalike script names, comments, heredoc bodies (even with `&&`), earlier
+    # exports before DVC, and `||` / `&` branches must NOT suppress the DVC
+    # export reminder.
     for non_export_cmd in (
         "dvc repro analysis/demo/dvc.yaml && python3 my_helper.py export_declared_steps dvc",
+        "dvc repro analysis/demo/dvc.yaml # TODO && python3 '/tmp/demo repo/.mycelium/helper.py' export_declared_steps dvc",
         "dvc repro analysis/demo/dvc.yaml\ncat > repeat.sh <<'END'\npython3 .mycelium/helper.py export_declared_steps dvc\nEND",
+        "dvc repro analysis/demo/dvc.yaml && cat > repeat.sh <<'END'\necho ok && python3 .mycelium/helper.py export_declared_steps dvc\nEND",
+        "python3 .mycelium/helper.py export_declared_steps dvc && dvc repro analysis/demo/dvc.yaml",
+        "dvc repro analysis/demo/dvc.yaml || python3 .mycelium/helper.py export_declared_steps dvc",
+        "dvc repro analysis/demo/dvc.yaml & python3 .mycelium/helper.py export_declared_steps dvc",
     ):
         pa_dvc_non = run_hook(
             "mycelium-post-action.sh",
@@ -855,6 +869,17 @@ def test_stop_and_post_action_hooks_prefer_verified_helper_and_fail_closed(
         )
         assert pa_dvc_non.returncode == 0, pa_dvc_non.stderr
         assert "DECLARED STEPS:" in pa_dvc_non.stdout, (non_export_cmd, pa_dvc_non.stdout)
+
+    # Compound-block / subshell-guarded exports also must not clear needs_export.
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml || { echo failed; python3 .mycelium/helper.py export_declared_steps dvc; }"
+    ) is True
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml | python3 .mycelium/helper.py export_declared_steps dvc"
+    ) is True
+    assert ev._dvc_run_needs_export(
+        "(dvc repro analysis/demo/dvc.yaml) && python3 .mycelium/helper.py export_declared_steps dvc"
+    ) is False
 
     # 4. Stop block emits verified helper.py command that executes from both repo root
     #    and a subdirectory, and is suppressed by extract_data_lineage_event.
@@ -1005,3 +1030,374 @@ def test_unicode_checkout_stop_command_under_c_locale_produces_zero_skips(
     )
     assert app.returncode == 0, app.stderr
     assert not ev_out.exists() or ev_out.read_text(encoding="utf-8").strip() == ""
+
+
+def test_session_start_and_compact_render_verified_recall_and_never_run_user_helper(
+    tmp_path: Path,
+) -> None:
+    """Finding 1 (P1): `.living/INDEX.md` stays command-neutral; SessionStart
+    startup and compact both render the verified `recall_lessons` command when
+    `.mycelium/helper.py` is verified and fall back to the bundled script when
+    a user-authored `.mycelium/helper.py` exists."""
+    bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+
+    def _init_repo(name: str, user_helper: bool) -> Path:
+        repo = tmp_path / name
+        (repo / ".living" / "findings").mkdir(parents=True)
+        (repo / ".living" / "learnings.md").write_text(
+            "# Learnings\n\n"
+            "### [2026-12-20] First tag entry\n"
+            "- **Tags**: [stats, qc]\n\n"
+            "### [2026-12-20] Second tag entry\n"
+            "- **Tags**: [stats]\n",
+            encoding="utf-8",
+        )
+        (repo / ".living" / "decisions.md").write_text("# Decisions\n\n", encoding="utf-8")
+        (repo / ".living" / "conventions.md").write_text("# Conventions\n\n", encoding="utf-8")
+        if user_helper:
+            (repo / ".mycelium").mkdir(parents=True, exist_ok=True)
+            (repo / ".mycelium" / "helper.py").write_text(
+                "#!/usr/bin/env python3\nprint('user helper')\n", encoding="utf-8"
+            )
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        return repo
+
+    def _run_health(repo: Path, source: str, sid: str) -> str:
+        res = subprocess.run(
+            [bash_bin, str(HOOKS_DIR / "mycelium-health.sh")],
+            cwd=str(repo),
+            input=json.dumps({"session_id": sid, "cwd": str(repo), "source": source}),
+            text=True,
+            capture_output=True,
+            env=dict(
+                os.environ,
+                MYCELIUM_HOOK_HOST="codex",
+                MYCELIUM_KNOWLEDGE_DIR=str(tmp_path / "knowledge"),
+                MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1",
+            ),
+            timeout=30,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        return json.loads(res.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    # Verified launcher: INDEX.md is command-neutral, startup & compact emit verified launcher.
+    import re
+
+    ok_repo = _init_repo("verified-index", user_helper=False)
+    for src in ("startup", "compact"):
+        ctx = _run_health(ok_repo, src, "sid-ok-idx")
+        assert "KNOWLEDGE MAP" in ctx, (src, ctx)
+        m_rec = re.search(r"To fetch matching entries:\s*`(python3 [^`]+)`", ctx)
+        assert m_rec, (src, ctx)
+        rec_argv = shlex.split(m_rec.group(1))
+        assert rec_argv[0] == "python3"
+        assert Path(rec_argv[1]).resolve() == (ok_repo / ".mycelium" / "helper.py").resolve()
+        assert rec_argv[2:4] == ["recall_lessons", "--living-dir"]
+        assert Path(rec_argv[4]).resolve() == (ok_repo / ".living").resolve()
+        assert "skills/core/scripts/recall_lessons.py" not in ctx, (src, ctx)
+    index_text = (ok_repo / ".living" / "INDEX.md").read_text(encoding="utf-8")
+    assert "python3 .mycelium/helper.py" not in index_text
+
+    # User-authored helper.py: preserved untouched; startup & compact fall back to bundled script.
+    user_repo = _init_repo("user-helper-index", user_helper=True)
+    for src in ("startup", "compact"):
+        ctx = _run_health(user_repo, src, "sid-user-idx")
+        assert "KNOWLEDGE MAP" in ctx, (src, ctx)
+        m_rec = re.search(r"To fetch matching entries:\s*`(python3 [^`]+)`", ctx)
+        assert m_rec, (src, ctx)
+        rec_argv = shlex.split(m_rec.group(1))
+        assert rec_argv[0] == "python3"
+        assert Path(rec_argv[1]).name == "recall_lessons.py"
+        assert "helper.py" not in m_rec.group(1), (src, ctx)
+    assert "user helper" in (user_repo / ".mycelium" / "helper.py").read_text(encoding="utf-8")
+
+
+def test_inherited_shared_state_override_persists_across_reopen_and_stop_exec(
+    tmp_path: Path,
+) -> None:
+    """Finding 2 (P2): Exporting MYCELIUM_SHARED_STATE_DIR=$repo/other with
+    MYCELIUM_STATE_DIR unset must still fail closed across both PostToolUse
+    transaction reopening and Stop self-exec reopening."""
+    repo = tmp_path / "override-reopen"
+    (repo / ".living" / "findings").mkdir(parents=True)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n", encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n\n", encoding="utf-8")
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n\n", encoding="utf-8")
+    (repo / ".living" / "workflow.json").write_text(
+        json.dumps({"schema": "mycelium.workflow.v1", "tool": "dvc"}) + "\n", encoding="utf-8"
+    )
+    (repo / "analysis").mkdir(parents=True)
+    (repo / "analysis" / "dvc.yaml").write_text(
+        "stages:\n  run:\n    cmd: python3 fit.py\n", encoding="utf-8"
+    )
+    (repo / "analysis" / "fit.py").write_text("print('v1')\n", encoding="utf-8")
+    (repo / "other").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+    sid = "sid-shared-reopen"
+    base_env = {k: v for k, v in os.environ.items() if k != "MYCELIUM_STATE_DIR"}
+    base_env.update(
+        {
+            "MYCELIUM_HOOK_HOST": "codex",
+            "MYCELIUM_KNOWLEDGE_DIR": str(tmp_path / "knowledge"),
+            "MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1",
+            "MYCELIUM_SHARED_STATE_DIR": str(repo / "other"),
+        }
+    )
+
+    def run_hook(name: str, payload: dict) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [bash_bin, str(HOOKS_DIR / name)],
+            cwd=str(repo),
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=base_env,
+            timeout=30,
+            check=False,
+        )
+
+    # Start session and close it with an accepted Stop so the next event reopens.
+    assert run_hook("mycelium-health.sh", {"session_id": sid, "cwd": str(repo), "source": "startup"}).returncode == 0
+    stop_accept = run_hook("mycelium-stop-check.sh", {"session_id": sid, "cwd": str(repo)})
+    assert stop_accept.returncode == 0, stop_accept.stderr
+    assert '"decision": "block"' not in stop_accept.stdout
+
+    # 1. Reopening PostToolUse must fail closed (never emit .mycelium/helper.py).
+    pa_reopen = run_hook(
+        "mycelium-post-action.sh",
+        {
+            "session_id": sid,
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_use_id": "call-reopen-1",
+            "tool_input": {"command": "dvc repro analysis/dvc.yaml"},
+            "tool_response": {"exit_code": 0, "stdout": ""},
+        },
+    )
+    assert pa_reopen.returncode == 0, pa_reopen.stderr
+    assert "export_declared_steps.py" in pa_reopen.stdout, pa_reopen.stdout
+    assert "helper.py" not in pa_reopen.stdout, pa_reopen.stdout
+
+    # Accept Stop again (after recording a learning + valid handoff) to test Stop self-exec reopen.
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n### [2026-12-20] Note\n- **What happened**: tested.\n", encoding="utf-8"
+    )
+    handoff = (
+        "## What was worked on\n- Reopen test.\n\n"
+        "## Key decisions made\n- None.\n\n"
+        "## Blockers & surprises\n- None.\n\n"
+        "## Current state\n- Ready.\n\n"
+        "## Next steps\n- None.\n"
+    )
+    run_dir = repo / ".mycelium" / "run" / "codex" / sid
+    (run_dir / "last-session.md").write_text(handoff, encoding="utf-8")
+    stop_close2 = run_hook("mycelium-stop-check.sh", {"session_id": sid, "cwd": str(repo)})
+    assert stop_close2.returncode == 0, stop_close2.stderr
+    assert '"decision": "block"' not in stop_close2.stdout
+
+    # 2. Shell-only edit (no PostToolUse) followed by Stop self-exec reopen must also fail closed.
+    (repo / "analysis" / "fit.py").write_text("print('v2 shell edit')\n", encoding="utf-8")
+    stop_reopen = run_hook("mycelium-stop-check.sh", {"session_id": sid, "cwd": str(repo)})
+    assert stop_reopen.returncode == 0, stop_reopen.stderr
+    reason = json.loads(stop_reopen.stdout)["reason"]
+    assert "skills/core/scripts/record_living_entry.py" in reason, reason
+    assert "helper.py" not in reason, reason
+
+
+def test_per_helper_target_verification_rejects_symlinked_helper_script(
+    tmp_path: Path,
+) -> None:
+    """Finding 3 (P2): When one bundled helper script (e.g. record_living_entry.py)
+    is replaced with a symlink in an otherwise valid bundle, check:helper excludes
+    that helper from MYCELIUM_VERIFIED_HELPERS while keeping other regular helpers
+    verified, so Stop falls back to the direct bundled script instead of printing a
+    helper.py command that exits 2."""
+    import shutil
+
+    bundle_copy = tmp_path / "bundle"
+    shutil.copytree(PLUGIN_ROOT / ".claude-plugin", bundle_copy / ".claude-plugin")
+    if (PLUGIN_ROOT / ".codex-plugin").exists():
+        shutil.copytree(PLUGIN_ROOT / ".codex-plugin", bundle_copy / ".codex-plugin")
+    shutil.copytree(
+        PLUGIN_ROOT / "skills" / "core" / "hooks",
+        bundle_copy / "skills" / "core" / "hooks",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "test_*.sh"),
+    )
+    shutil.copytree(
+        PLUGIN_ROOT / "skills" / "core" / "scripts",
+        bundle_copy / "skills" / "core" / "scripts",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "test_*.py"),
+    )
+    if (PLUGIN_ROOT / "skills" / "core" / "templates").exists():
+        shutil.copytree(PLUGIN_ROOT / "skills" / "core" / "templates", bundle_copy / "skills" / "core" / "templates")
+
+    # Replace record_living_entry.py with a symlink to an identical regular copy
+    # in the same scripts directory so direct fallback execution can import siblings.
+    target = bundle_copy / "skills" / "core" / "scripts" / "record_living_entry.py"
+    shadow = bundle_copy / "skills" / "core" / "scripts" / "record_living_entry_real.py"
+    shadow.write_bytes(target.read_bytes())
+    target.unlink()
+    target.symlink_to(shadow)
+
+    repo = tmp_path / "repo"
+    (repo / ".living" / "findings").mkdir(parents=True)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n", encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n\n", encoding="utf-8")
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n\n", encoding="utf-8")
+    (repo / "analysis").mkdir(parents=True)
+    (repo / "analysis" / "fit.py").write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+    sid = "sid-symlink-target"
+    env = dict(
+        os.environ,
+        MYCELIUM_HOOK_HOST="codex",
+        MYCELIUM_KNOWLEDGE_DIR=str(tmp_path / "knowledge"),
+        MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1",
+    )
+    hooks_copy = bundle_copy / "skills" / "core" / "hooks"
+
+    # Verify check:helper directly marks launcher true, omits record_living_entry, keeps setup_workflow.
+    start = subprocess.run(
+        [bash_bin, str(hooks_copy / "mycelium-health.sh")],
+        cwd=str(repo),
+        input=json.dumps({"session_id": sid, "cwd": str(repo), "source": "startup"}),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert start.returncode == 0, start.stderr
+
+    probe = subprocess.run(
+        [
+            bash_bin,
+            "-c",
+            f'source "{hooks_copy / "mycelium-hook-lib.sh"}"; '
+            f'REPO_ROOT="{repo}"; '
+            f'mycelium_check_helper_launcher "{repo}"; '
+            f'printf "V=%s\\nR=%s\\nW=%s\\n" '
+            f'"$MYCELIUM_HELPER_VERIFIED" '
+            f'"$(mycelium_helper_cmd record_living_entry "{target}")" '
+            f'"$(mycelium_helper_cmd setup_workflow "{bundle_copy / "skills/core/scripts/setup_workflow.py"}")"',
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    lines = dict(line.split("=", 1) for line in probe.stdout.strip().splitlines())
+    assert lines["V"] == "true", probe.stdout
+    r_argv = shlex.split(lines["R"])
+    w_argv = shlex.split(lines["W"])
+    assert len(r_argv) == 1 and Path(r_argv[0]).name == "record_living_entry.py", probe.stdout
+    assert len(w_argv) == 2 and Path(w_argv[0]).name == "helper.py" and w_argv[1] == "setup_workflow", probe.stdout
+
+    # Trigger Stop block and confirm Stop emits a working fallback recorder command (not exit 2).
+    (repo / "analysis" / "fit.py").write_text("print('v2')\n", encoding="utf-8")
+    act = subprocess.run(
+        [bash_bin, str(hooks_copy / "mycelium-activity-tracker.sh")],
+        cwd=str(repo),
+        input=json.dumps(
+            {
+                "session_id": sid,
+                "cwd": str(repo),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo / "analysis" / "fit.py")},
+                "tool_response": {"success": True},
+            }
+        ),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert act.returncode == 0, act.stderr
+    stop = subprocess.run(
+        [bash_bin, str(hooks_copy / "mycelium-stop-check.sh")],
+        cwd=str(repo),
+        input=json.dumps({"session_id": sid, "cwd": str(repo)}),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert stop.returncode == 0, stop.stderr
+    import re
+
+    reason = json.loads(stop.stdout)["reason"]
+    cmds = re.findall(r"`([^`]*)`", reason)
+    assert len(cmds) == 1, reason
+    assert "record_living_entry.py" in cmds[0], cmds[0]
+    assert "helper.py record_living_entry" not in cmds[0], cmds[0]
+    ran = subprocess.run(cmds[0], shell=True, cwd=str(repo), capture_output=True, text=True, timeout=30)
+    assert ran.returncode == 0, ran.stderr
+
+
+def test_check_helper_rejects_trailing_newline_state_directory_conflation(
+    tmp_path: Path,
+) -> None:
+    """Finding 6 (P3): A distinct directory named `.mycelium\\n` must NOT be
+    conflated with `.mycelium` by validate_requested_state's rstrip('\\n')."""
+    repo = tmp_path / "nl-state"
+    (repo / ".living").mkdir(parents=True)
+    (repo / ".mycelium").mkdir(parents=True)
+    (repo / ".mycelium\n").mkdir(parents=True)
+    mh.write_helper_launcher(repo)
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}\n", encoding="utf-8")
+
+    state_py = HOOKS_DIR / "mycelium_hook_state.py"
+    for req_state, shared_state in (
+        (str(repo / ".mycelium\n"), ""),
+        ("", str(repo / ".mycelium\n")),
+    ):
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                str(state_py),
+                "123",
+                "codex",
+                "ok",
+                "",
+                str(repo),
+                "",
+                shared_state,
+                req_state,
+                str(PLUGIN_ROOT),
+                "check:helper",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "set\x00MYCELIUM_HELPER_VERIFIED\x00false\x00" in res.stdout, (
+            req_state,
+            shared_state,
+            res.stdout,
+        )
