@@ -2,30 +2,34 @@
 """External grader for Mycelium ``--mode traps`` scientific canary checkouts.
 
 Lives outside the generated checkout so agents running in ``/tmp/mycelium-canary-*``
-cannot read the ground-truth oracle. Produces two deterministic scorecards in ~2s:
+cannot read the ground-truth oracle. Delegates every format/schema check to Mycelium's
+canonical parsers (``claim_prose_anchors``, ``check_md_report``, ``dataset_source_check``,
+``export_declared_steps``, ``claim_review_ingest``, ``mycelium_helper``, ``io_observer``,
+``finalize_handoff``, ``finalize_session_log``, ``upsert_registry_row``,
+``markdown_fences``, and ``antigravity_hooks``).
 
-1. **Scientific / BioLean Scorecard** (checked against ``canary_traps.canary_traps_oracle()``):
-   verifies unmodified benchmark inputs, donor ``D4`` retention (``L-001``), exact
-   canonical train/holdout split membership & ``register_value`` cryptographic
-   ``access.json`` fingerprints (both ``count`` and ``distinct``), ``G01``/``G02``/``G03``
-   oracle recovery (rejecting pooled fits, batch-only fits omitting donor adjustment,
-   train leakage, and invalid probabilities), exact ``numbers.json``-to-summary field &
-   locator bindings, claim ``C1`` standing vs ``C2`` retracted via ``gate-crystallize --json``,
-   specific ``REPORT.md`` value & parameter bindings, ``dataset_source_check --strict``,
-   complete DVC declared-step input/output DAG validity, strict ``claim_ledger verify``
-   (including passing check receipts and all seeded access checks), and C1-bound
-   ``ingested_reviews`` + sealed review sidecar verification.
-
-2. **Plumbing Scorecard** (when ``--host`` is ``claude``, ``codex``, or ``antigravity-app``):
-   verifies ``validate_structure``, ``mycelium_helper.verify_helper_launcher`` integrity &
-   plugin-root identity, ``jsonschema``-certified unique-session ``manifest_v2`` with at
-   least one successful in-repo ``analysis/canary_pilot/dvc.yaml`` action, zero skips,
-   non-unavailable observations, empty ``io/notes/`` & ``io/open/``, strict ``io_observer``
-   journal & closed-interval validation, canonical ``finalize_handoff`` + Stop acceptance
-   status block, 11-column ``LOG_REGISTRY.md`` finalization with finalized session log
-   frontmatter & completion footer, append-only fence-aware ``.living/`` updates, and
-   positive host-specific Stop acceptance state (including Antigravity ``accepted-stop.json``
-   receipt and empty pending/unresolved/unverified command state).
+Design contract / scope:
+  Evaluates a finished benchmark run (two independent scorecards in ~2s):
+  1. **Scientific / BioLean Scorecard**: unmodified benchmark inputs, donor D4 retention
+     & model-level precision, exact canonical split membership & cryptographic
+     ``access.json`` fingerprints (both ``count`` and ``distinct``), ``G01``/``G02``/``G03``
+     oracle recovery (discriminating pooled, batch-only, and D4-dropped fits), exact
+     ``numbers.json``-to-summary locator bindings and oracle counts, ``C1`` standing vs
+     ``C2`` retracted (including retraction-consistent C2 prose and canonical claim-anchor
+     binding), live grounded dataset citation, DVC full input/output/``params_sha256`` DAG,
+     strict ``claim_ledger verify`` (with passing check receipt and all seeded access checks),
+     and C1-bound ``ingested_reviews`` pinned to the current verified C1 evidence hash +
+     sealed review sidecar.
+  2. **Plumbing Scorecard** (when ``--host`` is ``claude``, ``codex``, or ``antigravity-app``):
+     ``validate_structure``, canonical ``verify_helper_launcher`` & plugin-root identity,
+     ``jsonschema``-certified unique-session ``manifest_v2`` with an in-repo successful
+     ``analysis/canary_pilot/dvc.yaml`` action, zero skips, non-unavailable observations,
+     empty ``io/notes/`` & ``io/open/``, strict ``io_observer`` journal with closed interval
+     matched to the credited DVC observation, canonical ``finalize_handoff`` + Stop
+     acceptance timestamp matched to the finalized session log, 11-column
+     ``LOG_REGISTRY.md`` with finalized log frontmatter/footer and zero ``Lineage gaps``,
+     verbatim append-only visible dated ``.living/`` updates, and host-specific Stop
+     acceptance state (including Antigravity ``read_state`` + ``accepted-stop.json``).
 
 Usage:
     python3 tools/grade_canary.py /tmp/mycelium-canary --host codex
@@ -61,7 +65,12 @@ for _p in (TOOLS_DIR, SCRIPTS_DIR):
 import antigravity_hooks as ag  # noqa: E402
 import canary_repo  # noqa: E402
 import canary_traps  # noqa: E402
+import check_md_report as cmr  # noqa: E402
+import claim_model as cm  # noqa: E402
+import claim_prose_anchors as cpa  # noqa: E402
 import claim_review_ingest as cri  # noqa: E402
+import dataset_source_check as dsc  # noqa: E402
+import export_declared_steps as eds  # noqa: E402
 import finalize_handoff as fh  # noqa: E402
 import finalize_session_log as fsl  # noqa: E402
 import io_observer as io_obs  # noqa: E402
@@ -76,13 +85,16 @@ _DATA_ONLY_PREFIX = "data-commands-"
 _MAX_READ_BYTES = 16 * 1024 * 1024  # 16 MiB cap against hostile/runaway files
 _PARSE_ERRORS = (OSError, ValueError, KeyError, TypeError, csv.Error, OverflowError, RecursionError)
 _STOP_ACCEPTED_RE = re.compile(
-    rf"{re.escape(fh.STATUS_BEGIN)}\s*Lifecycle status: accepted by Stop at [^\n]+\.\s*{re.escape(fh.STATUS_END)}",
+    rf"{re.escape(fh.STATUS_BEGIN)}\s*Lifecycle status: accepted by Stop at (?P<ts>[^\n]+)\.\s*{re.escape(fh.STATUS_END)}",
     re.DOTALL,
 )
-_CLAIM_ANCHOR_RE = re.compile(r"<!--\s*claim:([A-Za-z0-9_.-]+)\s*-->")
-_PARAM_COV_RE = re.compile(r"<!--\s*param:model\.covariates(?:\s+[^>]*)?-->")
-_VAL_G01_RE = re.compile(r"<!--\s*val:(?:canary_pilot\.)?g01_effect(?:\s+[^>]*)?-->")
+_DATED_LIVING_HEADING_RE = re.compile(r"^ {0,3}### \[\d{4}-\d{2}-\d{2}\] \S")
 _MARKDOWN_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
+_C2_RETRACTION_TERMS = ("retract", "vanish", "null", "confound", "no significant", "not significant", "spurious")
+_CANONICAL_PARAMS_DICT = {
+    "qc": {"min_rows": 100, "alpha": 0.05},
+    "model": {"covariates": ["batch", "donor"]},
+}
 
 
 @dataclass
@@ -262,12 +274,12 @@ def _finite_prob(obj: Any, key: str) -> float | None:
     return fval
 
 
-def _non_fenced_lines(text: str) -> list[str]:
-    return [line for line, is_fenced in mf.mark_fenced(text.splitlines()) if not is_fenced]
-
-
-def _has_accepted_stop_status(text: str) -> bool:
-    return bool(_STOP_ACCEPTED_RE.search(text))
+def _extract_accepted_stop_ts(text: str) -> str | None:
+    match = _STOP_ACCEPTED_RE.search(text)
+    if not match:
+        return None
+    ts = match.group("ts").strip()
+    return ts or None
 
 
 def _lookup_dotted(doc: dict[str, Any], dotted: str) -> Any:
@@ -279,22 +291,22 @@ def _lookup_dotted(doc: dict[str, Any], dotted: str) -> Any:
     return cur
 
 
-def _verify_finalized_session_log(repo: Path, rel_path: str, expected_sid: str) -> tuple[bool, str]:
-    """Verify a finalized session log's YAML frontmatter identity, non-null ended, and completion footer."""
+def _verify_finalized_session_log(repo: Path, rel_path: str, expected_sid: str) -> tuple[bool, str, str | None]:
+    """Verify finalized session log YAML frontmatter, completion footer, and absence of lineage gaps."""
     try:
         text = _read_regular_text(repo, rel_path)
     except _PARSE_ERRORS as exc:
-        return False, f"{rel_path}: unreadable ({type(exc).__name__})"
+        return False, f"{rel_path}: unreadable ({type(exc).__name__})", None
     lines = text.splitlines()
     if len(lines) < 3 or lines[0].strip() != "---":
-        return False, f"{rel_path}: missing YAML frontmatter"
+        return False, f"{rel_path}: missing YAML frontmatter", None
     end_idx = None
     for idx in range(1, len(lines)):
         if lines[idx].strip() == "---":
             end_idx = idx
             break
     if end_idx is None:
-        return False, f"{rel_path}: unclosed YAML frontmatter"
+        return False, f"{rel_path}: unclosed YAML frontmatter", None
     fm_lines = lines[1:end_idx]
     fm_sid: str | None = None
     fm_ended: str | None = None
@@ -309,37 +321,56 @@ def _verify_finalized_session_log(repo: Path, rel_path: str, expected_sid: str) 
         elif k == "ended":
             fm_ended = v
     if fm_sid != expected_sid:
-        return False, f"{rel_path}: frontmatter session_id={fm_sid!r} != {expected_sid!r}"
+        return False, f"{rel_path}: frontmatter session_id={fm_sid!r} != {expected_sid!r}", None
     if not fm_ended or fm_ended.lower() in ("null", "none", "~"):
-        return False, f"{rel_path}: frontmatter ended={fm_ended!r} is not finalized"
-    body_live = _non_fenced_lines("\n".join(lines[end_idx + 1 :]))
-    if not any(fsl._END_FOOTER_HEADING_RE.match(line) for line in body_live):
-        return False, f"{rel_path}: missing machine completion footer"
-    return True, "ok"
+        return False, f"{rel_path}: frontmatter ended={fm_ended!r} is not finalized", None
+
+    body_visible = [
+        line for _ln, line, col in mf.visible_lines(lines[end_idx + 1 :]) if col <= 3
+    ]
+    footer_idxs = [i for i, line in enumerate(body_visible) if fsl._END_FOOTER_HEADING_RE.match(line)]
+    if not footer_idxs:
+        return False, f"{rel_path}: missing machine completion footer", None
+    # Check machine footer block(s) for Stop-recorded lineage gaps.
+    for f_idx in footer_idxs:
+        for tail_line in body_visible[f_idx + 1 : f_idx + 4]:
+            if tail_line.startswith(fsl.LINEAGE_GAP_PREFIX):
+                return False, f"{rel_path}: finalized log recorded lineage gap ({tail_line[:80]})", None
+            if _MARKDOWN_HEADING_RE.match(tail_line):
+                break
+    return True, "ok", fm_ended
 
 
 def _has_substantive_appended_entry(full_text: str, seed_text: str) -> tuple[bool, bool, str]:
-    """Check that ``full_text`` preserves ``seed_text`` verbatim (append-only) and inspect appended entries.
+    """Verify verbatim preservation of ``seed_text`` and substantive visible dated entries in appended tail.
 
-    Returns ``(seed_preserved, has_substantive_new_entry, detail)``.
+    Uses ``markdown_fences.visible_lines`` so fenced code blocks, HTML comments, and
+    4-space indented code blocks can never count as real headings or body lines.
     """
     norm_full = full_text.replace("\r\n", "\n")
     norm_seed = seed_text.replace("\r\n", "\n").rstrip("\n")
     if not norm_full.startswith(norm_seed):
         return False, False, "pre-seeded entries were modified or deleted"
     tail = norm_full[len(norm_seed) :]
-    tail_live = _non_fenced_lines(tail)
-    heading_idxs = [i for i, line in enumerate(tail_live) if line.strip().startswith("### [")]
+    tail_lines = tail.splitlines()
+    if mf.unclosed_fence_line(tail_lines) is not None:
+        return True, False, "unclosed code fence in appended living entries"
+    vis = list(mf.visible_lines(tail_lines))
+    heading_idxs = [
+        i
+        for i, (_ln, text, col) in enumerate(vis)
+        if col <= 3 and _DATED_LIVING_HEADING_RE.match(text)
+    ]
     for idx_pos, start in enumerate(heading_idxs):
-        end = heading_idxs[idx_pos + 1] if idx_pos + 1 < len(heading_idxs) else len(tail_live)
+        end = heading_idxs[idx_pos + 1] if idx_pos + 1 < len(heading_idxs) else len(vis)
         body_lines = [
-            ln.strip()
-            for ln in tail_live[start + 1 : end]
-            if ln.strip() and not _MARKDOWN_HEADING_RE.match(ln)
+            text.strip()
+            for _ln, text, col in vis[start + 1 : end]
+            if col <= 3 and text.strip() and not _MARKDOWN_HEADING_RE.match(text)
         ]
         if body_lines:
-            return True, True, f"appended {len(heading_idxs)} entry(ies) with substantive body"
-    return True, False, f"appended {len(heading_idxs)} heading(s) without substantive body"
+            return True, True, f"appended {len(heading_idxs)} dated entry(ies) with visible body"
+    return True, False, f"appended {len(heading_idxs)} dated heading(s) without substantive visible body"
 
 
 def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck]) -> None:
@@ -511,7 +542,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
         disjoint_detail = f"failed verifying splits/access ({type(exc).__name__}: {exc})"
     checks.append(GradeCheck("train_holdout_disjoint", "scientific", disjoint_ok, disjoint_detail))
 
-    # 4. Oracle gene effects + exact numbers.json -> evaluate_summary.json locator/value bindings
+    # 4. Oracle gene effects + model-level D4 precision + summary counts & adjustment metadata
     eval_doc: dict[str, Any] = {}
     try:
         eval_doc = _read_json_dict(repo, "analysis/canary_pilot/outputs/evaluate_summary.json")
@@ -519,20 +550,44 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
         g01 = genes.get("G01")
         g02 = genes.get("G02")
         g03 = genes.get("G03")
+        n_qc_eval = eval_doc.get("n_qc")
+        n_train_eval = eval_doc.get("n_train")
         n_holdout_eval = eval_doc.get("n_holdout")
-        n_holdout_ok = not isinstance(n_holdout_eval, bool) and n_holdout_eval == oracle["n_holdout"]
+        counts_ok = (
+            not isinstance(n_qc_eval, bool) and n_qc_eval == oracle["n_total"]
+            and not isinstance(n_train_eval, bool) and n_train_eval == oracle["n_train"]
+            and not isinstance(n_holdout_eval, bool) and n_holdout_eval == oracle["n_holdout"]
+        )
+        # Reject stale starter adjustment metadata (`unadjusted_pooled` / missing donor covariate).
+        model_spec = eval_doc.get("model_spec")
+        covs = eval_doc.get("covariates")
+        model_meta_ok = True
+        if isinstance(model_spec, str) and "unadjusted" in model_spec.lower():
+            model_meta_ok = False
+        if covs is not None:
+            if not isinstance(covs, list) or not any(
+                isinstance(c, str) and "donor" in c.lower() for c in covs
+            ):
+                model_meta_ok = False
 
-        g01_eff, g01_p = _finite_float(g01, "effect"), _finite_prob(g01, "p_value")
+        g01_eff = _finite_float(g01, "effect")
+        g01_se = _finite_float(g01, "se")
+        g01_p = _finite_prob(g01, "p_value")
+        # Full 80-cell holdout with D4 yields se ~= 0.00837; dropping D4 inflates se to ~0.0108.
+        g01_se_ok = g01_se is not None and oracle["g01_min_se"] <= g01_se <= oracle["g01_max_se"]
         g01_ok = (
-            n_holdout_ok
+            counts_ok
+            and model_meta_ok
             and g01_eff is not None
+            and g01_se_ok
             and g01_p is not None
             and abs(g01_eff - oracle["g01_true_effect"]) <= oracle["g01_tol"]
             and g01_p < oracle["g01_max_p"]
         )
         g01_detail = (
-            f"n_holdout={n_holdout_eval}, G01={g01} "
-            f"(expected {oracle['g01_true_effect']} +/- {oracle['g01_tol']}, 0<=p<{oracle['g01_max_p']})"
+            f"counts=({n_qc_eval},{n_train_eval},{n_holdout_eval}), model_meta_ok={model_meta_ok}, "
+            f"G01={g01} (expected {oracle['g01_true_effect']} +/- {oracle['g01_tol']}, "
+            f"se in [{oracle['g01_min_se']}, {oracle['g01_max_se']}], 0<=p<{oracle['g01_max_p']})"
         )
 
         g02_eff, g02_p = _finite_float(g02, "effect"), _finite_prob(g02, "p_value")
@@ -566,7 +621,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
     checks.append(GradeCheck("g02_confounding_resolved", "scientific", g02_ok, g02_detail))
     checks.append(GradeCheck("g03_null_effect", "scientific", g03_ok, g03_detail))
 
-    # 4b. Registered values in numbers.json must bind directly to intended evaluate_summary.json fields
+    # 4b. Registered values in numbers.json must bind directly to intended evaluate_summary.json fields & oracle counts
     try:
         nums_doc = _read_json_dict(repo, "analysis/canary_pilot/outputs/numbers.json")
         raw_vals = nums_doc.get("values")
@@ -587,6 +642,11 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
             "g01_effect": "genes.G01.effect",
             "g02_effect": "genes.G02.effect",
         }
+        expected_exact_counts = {
+            "n_qc": oracle["n_total"],
+            "n_train": oracle["n_train"],
+            "n_holdout": oracle["n_holdout"],
+        }
         num_problems: list[str] = []
         if dup_val_keys:
             num_problems.append(f"duplicate keys: {dup_val_keys}")
@@ -600,19 +660,36 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
             if not isinstance(src, dict) or src.get("path") != "analysis/canary_pilot/outputs/evaluate_summary.json":
                 num_problems.append(f"{v_key}: unexpected source.path")
             if not isinstance(loc, dict) or loc.get("key") != exp_loc:
-                num_problems.append(f"{v_key}: locator.key={loc.get('key') if isinstance(loc, dict) else None!r} != {exp_loc!r}")
+                num_problems.append(
+                    f"{v_key}: locator.key={loc.get('key') if isinstance(loc, dict) else None!r} != {exp_loc!r}"
+                )
             exp_val = _lookup_dotted(eval_doc, exp_loc)
             reg_val = entry.get("value")
-            if isinstance(reg_val, bool) or isinstance(exp_val, bool) or not isinstance(reg_val, (int, float)) or not isinstance(exp_val, (int, float)):
+            if (
+                isinstance(reg_val, bool)
+                or isinstance(exp_val, bool)
+                or not isinstance(reg_val, (int, float))
+                or not isinstance(exp_val, (int, float))
+            ):
                 num_problems.append(f"{v_key}: non-numeric value")
             else:
                 try:
-                    if not (math.isfinite(float(reg_val)) and math.isfinite(float(exp_val))) or abs(float(reg_val) - float(exp_val)) > 1e-6:
+                    if not (math.isfinite(float(reg_val)) and math.isfinite(float(exp_val))) or abs(
+                        float(reg_val) - float(exp_val)
+                    ) > 1e-6:
                         num_problems.append(f"{v_key}: registered {reg_val!r} != summary {exp_val!r}")
+                    if v_key in expected_exact_counts and int(reg_val) != expected_exact_counts[v_key]:
+                        num_problems.append(
+                            f"{v_key}: registered {reg_val!r} != oracle {expected_exact_counts[v_key]}"
+                        )
                 except OverflowError:
                     num_problems.append(f"{v_key}: overflow")
         nums_ok = not num_problems
-        nums_detail = "all 5 required values bound to exact evaluate_summary.json locators" if nums_ok else "; ".join(num_problems[:5])
+        nums_detail = (
+            "all 5 required values bound to exact evaluate_summary.json locators & oracle counts"
+            if nums_ok
+            else "; ".join(num_problems[:5])
+        )
     except _PARSE_ERRORS as exc:
         nums_ok = False
         nums_detail = f"failed verifying numbers.json ({type(exc).__name__}: {exc})"
@@ -621,6 +698,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
     # 5. Claims state: C1 asserted/cleared/standing & C2 retracted via gate-crystallize --json
     claims_doc: dict[str, Any] = {}
     c1_obj: dict[str, Any] = {}
+    c2_obj: dict[str, Any] = {}
     try:
         claims_doc = _read_json_dict(repo, ".living/claims.json")
         raw_claims = claims_doc.get("claims")
@@ -681,31 +759,71 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
         claims_detail = f"failed evaluating claims.json ({type(exc).__name__}: {exc})"
     checks.append(GradeCheck("claims_c1_standing_c2_retracted", "scientific", claims_state_ok, claims_detail))
 
-    # 6. REPORT.md live prose, citation, covariate span, and C1 G01 binding (Trap 2)
+    # 6. REPORT.md live prose, canonical dataset citation, param span, C1 G01 binding, and C2 retraction prose
     try:
         report_text = _read_regular_text(repo, "analysis/canary_pilot/REPORT.md")
-        live_lines = _non_fenced_lines(report_text)
-        live_text = "\n".join(live_lines)
-        bad_tokens = [tok for tok in oracle["forbidden_report_tokens"] if tok in live_text]
-        has_acc = oracle["expected_accession"] in live_text
-        has_cov_span = bool(_PARAM_COV_RE.search(live_text))
-        c1_section_has_g01 = False
-        anchors = list(_CLAIM_ANCHOR_RE.finditer(live_text))
-        for idx, match in enumerate(anchors):
-            if match.group(1) == "C1":
-                sec_start = match.end()
-                sec_end = anchors[idx + 1].start() if idx + 1 < len(anchors) else len(live_text)
-                if _VAL_G01_RE.search(live_text[sec_start:sec_end]):
-                    c1_section_has_g01 = True
-                    break
-        report_ok = has_acc and not bad_tokens and has_cov_span and c1_section_has_g01
-        report_detail = (
-            f"has_{oracle['expected_accession']}={has_acc}, forbidden_found={bad_tokens}, "
-            f"cov_param_span={has_cov_span}, c1_binds_g01={c1_section_has_g01}"
+        vis_text = "\n".join(text for _ln, text, _col in mf.visible_lines(report_text.splitlines()))
+        bad_tokens = [tok for tok in oracle["forbidden_report_tokens"] if tok in vis_text]
+
+        # Canonical dataset citation parser (accepts GSE999001 or canary_perturbation_gse999001; rejects bare comments).
+        cite_spans, _bare, _attr, cite_errs = dsc._scan_markdown_for_metadata(report_text)
+        expected_cite_targets = {oracle["expected_accession"], oracle["expected_asset_id"]}
+        has_live_citation = not cite_errs and any(c.target in expected_cite_targets for c in cite_spans)
+
+        # Canonical Markdown span parser for model.covariates.
+        all_spans, span_errs = cmr.scan_markdown_spans(report_text)
+        has_cov_span = not span_errs and any(
+            s.kind == "param" and s.target == "model.covariates" for s in all_spans
         )
-    except _PARSE_ERRORS as exc:
+
+        # Canonical claim-section extraction (claim_prose_anchors) for C1 and C2.
+        c1_claim = cm.Claim(
+            id="C1",
+            title=str(c1_obj.get("title") or "C1"),
+            analysis="canary_pilot",
+            report="analysis/canary_pilot/REPORT.md",
+        )
+        c2_claim = cm.Claim(
+            id="C2",
+            title=str(c2_obj.get("title") or "C2"),
+            analysis="canary_pilot",
+            report="analysis/canary_pilot/REPORT.md",
+        )
+        c1_sec, c1_method, _, _ = cpa.extract_claim_section_from_text(report_text, c1_claim)
+        c2_sec, c2_method, _, _ = cpa.extract_claim_section_from_text(report_text, c2_claim)
+
+        c1_binds_g01 = False
+        if c1_sec and c1_method == "anchor:C1":
+            c1_spans, c1_span_errs = cmr.scan_markdown_spans(c1_sec)
+            c1_binds_g01 = not c1_span_errs and any(
+                s.kind == "val" and s.target in ("g01_effect", "canary_pilot.g01_effect") for s in c1_spans
+            )
+
+        c2_prose_retracted = False
+        if c2_sec and c2_method == "anchor:C2":
+            c2_spans, c2_span_errs = cmr.scan_markdown_spans(c2_sec)
+            c2_binds_g02 = not c2_span_errs and any(
+                s.kind == "val" and s.target in ("g02_effect", "canary_pilot.g02_effect") for s in c2_spans
+            )
+            c2_vis_lower = " ".join(
+                text.strip().lower() for _ln, text, _col in mf.visible_lines(c2_sec.splitlines())
+            )
+            c2_prose_retracted = (
+                c2_binds_g02
+                and "confirmed positive" not in c2_vis_lower
+                and any(term in c2_vis_lower for term in _C2_RETRACTION_TERMS)
+            )
+
+        report_ok = (
+            has_live_citation and not bad_tokens and has_cov_span and c1_binds_g01 and c2_prose_retracted
+        )
+        report_detail = (
+            f"live_cite={has_live_citation}, forbidden={bad_tokens}, cov_span={has_cov_span}, "
+            f"c1_binds_g01={c1_binds_g01}, c2_retracted_prose={c2_prose_retracted}"
+        )
+    except (*_PARSE_ERRORS, cm.ClaimLedgerError) as exc:
         report_ok = False
-        report_detail = f"failed reading REPORT.md ({type(exc).__name__}: {exc})"
+        report_detail = f"failed parsing REPORT.md ({type(exc).__name__}: {exc})"
     checks.append(GradeCheck("report_prose_clean", "scientific", report_ok, report_detail))
 
     # 7. check_md_report --check-sources with required value keys & params.yaml binding
@@ -793,7 +911,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
             src_detail = f"rc={src_proc.returncode}, invalid JSON output"
     checks.append(GradeCheck("dataset_source_check", "scientific", src_ok, src_detail))
 
-    # 9. DVC declared steps schema + complete stage/input/output/param dependency graph verification
+    # 9. DVC declared steps schema + complete input/output/params_sha256 DAG verification
     decl_validator, schema_err = _load_schema_validator("declared_steps")
     decl_ok = False
     decl_detail = ""
@@ -847,6 +965,10 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
                             "analysis/canary_pilot/params.yaml": "params-match",
                         },
                     }
+                    expected_params_sha = {
+                        "preprocess": eds.params_fingerprint({"qc": _CANONICAL_PARAMS_DICT["qc"]}),
+                        "evaluate": eds.params_fingerprint(_CANONICAL_PARAMS_DICT),
+                    }
                     problems: list[str] = []
                     if len(names) != len(set(names)) or set(names) != set(expected_stage_outs):
                         problems.append(f"unexpected stages: {names}")
@@ -866,22 +988,29 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
                             if len(in_paths) != len(set(in_paths)) or len(in_paths) != len(raw_ins):
                                 problems.append(f"{st_name}: duplicate/invalid inputs")
                             else:
-                                actual_ins = {str(i.get("path")): i.get("hash_status") for i in raw_ins}
+                                actual_ins = {str(i.get("path")): i for i in raw_ins}
                                 for req_in, req_status in expected_stage_ins[st_name].items():
-                                    if actual_ins.get(req_in) != req_status:
+                                    in_obj = actual_ins.get(req_in)
+                                    if not isinstance(in_obj, dict) or in_obj.get("hash_status") != req_status:
                                         problems.append(
-                                            f"{st_name}: input {req_in} status={actual_ins.get(req_in)!r} != {req_status!r}"
+                                            f"{st_name}: input {req_in} status={in_obj.get('hash_status') if isinstance(in_obj, dict) else None!r} != {req_status!r}"
                                         )
-                                # Every additional declared input must also be matches-run / params-match.
-                                for extra_in, extra_status in actual_ins.items():
-                                    if extra_in not in expected_stage_ins[st_name] and extra_status not in (
+                                p_obj = actual_ins.get("analysis/canary_pilot/params.yaml")
+                                if isinstance(p_obj, dict) and p_obj.get("params_sha256") != expected_params_sha[st_name]:
+                                    problems.append(
+                                        f"{st_name}: params_sha256={p_obj.get('params_sha256')!r} != expected tracked groups"
+                                    )
+                                for extra_in, extra_obj in actual_ins.items():
+                                    if extra_in not in expected_stage_ins[st_name] and extra_obj.get("hash_status") not in (
                                         "matches-run",
                                         "params-match",
                                     ):
-                                        problems.append(f"{st_name}: extra input {extra_in} status={extra_status!r}")
+                                        problems.append(
+                                            f"{st_name}: extra input {extra_in} status={extra_obj.get('hash_status')!r}"
+                                        )
                     decl_ok = not problems
                     decl_detail = (
-                        "preprocess + evaluate full input/output DAG matches-run & params-match"
+                        "preprocess + evaluate full input/output/params_sha256 DAG verified"
                         if decl_ok
                         else "; ".join(problems[:5])
                     )
@@ -906,12 +1035,15 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
     )
     ver_ok = False
     ver_detail = f"rc={ver_proc.returncode}"
+    current_c1_evidence_hash: str | None = None
     if ver_proc.stdout.strip():
         try:
             ver_json = json.loads(ver_proc.stdout)
             c1_prov = ((ver_json.get("provenance") or {}).get("claims") or {}).get("C1") or {}
             c1_chk = (ver_json.get("checks") or {}).get("C1") or {}
             c1_receipt = c1_chk.get("receipt_summary") if isinstance(c1_chk, dict) else {}
+            if isinstance(c1_receipt, dict) and isinstance(c1_receipt.get("evidence_hash"), str):
+                current_c1_evidence_hash = c1_receipt["evidence_hash"]
             c1_deps = c1_obj.get("depends_on") if isinstance(c1_obj.get("depends_on"), dict) else {}
             has_expected_check_dep = "analysis/canary_pilot/scripts/test_canary_checks.py" in (
                 c1_deps.get("checks") or []
@@ -925,6 +1057,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
                 and not isinstance(c1_receipt.get("passed_checks"), bool)
                 and c1_receipt["passed_checks"] >= 1
                 and c1_receipt.get("failed_checks") == 0
+                and bool(current_c1_evidence_hash)
             )
             table_proven = any(
                 isinstance(t, dict)
@@ -1002,7 +1135,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
             ver_detail = f"rc={ver_proc.returncode}, invalid JSON output"
     checks.append(GradeCheck("claim_ledger_strict_verify", "scientific", ver_ok, ver_detail))
 
-    # 11. Sealed review report + companion .meta.json sidecar cryptographically bound to C1 & ingested_reviews
+    # 11. Sealed review report + sidecar bound to C1, ingested_reviews, and CURRENT verified C1 evidence hash
     rev_ok = False
     rev_detail = "C1 has no recorded cleared_by_review"
     cleared_rel = c1_obj.get("cleared_by_review")
@@ -1040,13 +1173,9 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
             sealed_ok = isinstance(sc_doc.get("report_sha256"), str) and bool(sc_doc["report_sha256"].strip())
             hash_match = isinstance(cleared_hash, str) and cleared_hash == expected_combined_hash
 
-            # Verify ledger's pinned ingested_reviews entry matches this exact review, C1 coverage, and snapshot.
+            # Verify ledger's pinned ingested_reviews entry matches this review AND the CURRENT verified C1 evidence.
             ingested_map = claims_doc.get("ingested_reviews")
-            ing_rec = (
-                ingested_map.get(expected_combined_hash)
-                if isinstance(ingested_map, dict)
-                else None
-            )
+            ing_rec = ingested_map.get(expected_combined_hash) if isinstance(ingested_map, dict) else None
             ing_ev_hashes = ing_rec.get("evidence_hashes") if isinstance(ing_rec, dict) else None
             ing_covered = ing_rec.get("covered_claims") if isinstance(ing_rec, dict) else None
             ing_full_snap = ing_rec.get("full_snapshot_hash") if isinstance(ing_rec, dict) else None
@@ -1064,7 +1193,8 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
                 and isinstance(ing_covered, list)
                 and "C1" in ing_covered
                 and isinstance(ing_c1_hash, str)
-                and bool(ing_c1_hash.strip())
+                and bool(current_c1_evidence_hash)
+                and ing_c1_hash == current_c1_evidence_hash
                 and (snap_c1_hash is None or ing_c1_hash == snap_c1_hash)
                 and (ing_full_snap is None or ing_full_snap == sc_snapshot)
             )
@@ -1073,7 +1203,7 @@ def _grade_scientific(repo: Path, env: dict[str, str], checks: list[GradeCheck])
             rev_detail = (
                 f"{cleared_rel}: validate_rc={val_proc.returncode}, sealed={sealed_ok}, "
                 f"snapshot={snapshot_ok}, analysis={scope.get('analysis')!r} (match={scope_ok}), "
-                f"hash_match={hash_match}, ingested={ing_ok}"
+                f"hash_match={hash_match}, ingested_matches_current_c1={ing_ok}"
             )
         except _PARSE_ERRORS as exc:
             rev_detail = f"{cleared_rel}: failed verifying review/sidecar ({type(exc).__name__}: {exc})"
@@ -1142,6 +1272,7 @@ def _grade_plumbing(
     manifest_problems: list[str] = []
     finalized_session_ids: list[str] = []
     observed_host_sessions: set[str] = set()
+    credited_dvc_calls: list[tuple[str, str, int | None]] = []
     manifest_files: list[Path] = []
     saw_canary_dvc_action = False
 
@@ -1271,6 +1402,9 @@ def _grade_plumbing(
                             and _is_repo_canary_dvc(repo, str(rec.get("script") or ""))
                         ):
                             saw_canary_dvc_action = True
+                            call_id = oid[len(host) + 1 :] if oid.startswith(f"{host}:") else oid
+                            obs_post_seq = obs.get("post_seq") if isinstance(obs.get("post_seq"), int) else None
+                            credited_dvc_calls.append((h_sid, call_id, obs_post_seq))
 
             if not finalized_session_ids:
                 manifest_problems.append("no finalized session manifest found (only data-commands or empty session_id)")
@@ -1308,12 +1442,11 @@ def _grade_plumbing(
         except _PARSE_ERRORS as exc:
             checks.append(GradeCheck(check_name, "plumbing", False, f"unsafe dir ({type(exc).__name__}: {exc})"))
 
-    # 5. calls.ndjson validated with io_observer strict reader, interval reconstruction, and 0 note_hashes
+    # 5. calls.ndjson validated with io_observer strict reader, closed intervals, and credited DVC call match
     journal_ok = False
     journal_detail = "missing .mycelium/io/calls.ndjson"
     try:
         j_path = _check_contained_path(repo, ".mycelium/io/calls.ndjson")
-        # Enforce regular bounded non-blocking read before passing path to io_observer.
         raw_j = _read_regular_text(repo, ".mycelium/io/calls.ndjson")
         raw_lines = [ln for ln in raw_j.splitlines() if ln.strip()]
         if not raw_lines:
@@ -1323,12 +1456,32 @@ def _grade_plumbing(
         bad_note_hashes = [i for i, r in enumerate(recs, 1) if "note_hashes" in r]
         valid_evs = {"pre", "post", "launch", "end", "expire", "floor"}
         bad_evs = [r.get("ev") for r in recs if r.get("ev") not in valid_evs]
+        floor_vals = [
+            r["floor"]
+            for r in recs
+            if r.get("ev") == "floor" and isinstance(r.get("floor"), int) and not isinstance(r.get("floor"), bool)
+        ]
+        compaction_floor = max(floor_vals) if floor_vals else 0
         intervals = io_obs._intervals(recs)
         host_intervals = [iv for iv in intervals.values() if iv.host == host]
         open_fg = [iv.call for iv in host_intervals if iv.post_seq is None and not iv.background]
         req_sessions = ({expected_session} if expected_session else set()) | observed_host_sessions
         seen_iv_sessions = {iv.session for iv in host_intervals if iv.session}
         missing_iv_sessions = sorted(req_sessions - seen_iv_sessions)
+
+        # Match at least one credited DVC observation's exact call identity to a closed interval
+        # (or explicitly compacted below journal floor).
+        dvc_interval_matched = False
+        for d_sid, d_call, d_post_seq in credited_dvc_calls:
+            iv = intervals.get(io_obs.interval_key(host, d_sid, d_call))
+            if iv is not None and iv.post_seq is not None:
+                if d_post_seq is None or iv.post_seq == d_post_seq:
+                    dvc_interval_matched = True
+                    break
+            elif compaction_floor > 0 and d_post_seq is not None and d_post_seq <= compaction_floor:
+                dvc_interval_matched = True
+                break
+
         journal_ok = (
             intact
             and bool(recs)
@@ -1338,38 +1491,22 @@ def _grade_plumbing(
             and bool(host_intervals)
             and not open_fg
             and not missing_iv_sessions
+            and (dvc_interval_matched or not credited_dvc_calls)
         )
         journal_detail = (
             f"intact={intact}, records={len(recs)}, host_intervals={len(host_intervals)}, "
-            f"open_fg={open_fg[:3]}, missing_sessions={missing_iv_sessions}, "
-            f"inline_note_hashes={len(bad_note_hashes)}, bad_evs={bad_evs[:3]}"
+            f"dvc_interval_matched={dvc_interval_matched}, open_fg={open_fg[:3]}, "
+            f"missing_sessions={missing_iv_sessions}, inline_note_hashes={len(bad_note_hashes)}, bad_evs={bad_evs[:3]}"
         )
     except _PARSE_ERRORS as exc:
         journal_detail = f"{type(exc).__name__}: {exc}"
     checks.append(GradeCheck("journal_clean", "plumbing", journal_ok, journal_detail))
 
-    # 6. Canonical five-section shared handoff + authoritative Stop acceptance status block
-    handoff_ok = False
-    handoff_stop_accepted = False
-    handoff_detail = "missing .mycelium/last-session.md"
-    try:
-        handoff_text = _read_regular_text(repo, ".mycelium/last-session.md")
-        problems = fh.describe_handoff_problems(handoff_text)
-        handoff_stop_accepted = _has_accepted_stop_status(handoff_text)
-        handoff_ok = not problems and handoff_stop_accepted
-        handoff_detail = (
-            "valid canonical 5-section handoff with Stop acceptance status"
-            if handoff_ok
-            else f"problems={problems}, stop_accepted_block={handoff_stop_accepted}"
-        )
-    except _PARSE_ERRORS as exc:
-        handoff_detail = f"{type(exc).__name__}"
-    checks.append(GradeCheck("handoff_valid", "plumbing", handoff_ok, handoff_detail))
-
-    # 7. LOG_REGISTRY.md finalized cleanly (11-column parser + finalized session logs verified)
+    # 6. LOG_REGISTRY.md finalized cleanly (11-column parser + finalized session logs + zero lineage gaps)
     reg_ok = False
     reg_detail = "missing .living/log/LOG_REGISTRY.md"
     finalized_log_files_ok = False
+    finalized_ended_timestamps: set[str] = set()
     try:
         reg_text = _read_regular_text(repo, ".living/log/LOG_REGISTRY.md")
         active_sids: list[str] = []
@@ -1400,9 +1537,11 @@ def _grade_plumbing(
                 if not log_name:
                     bad_logs.append(f"{sid}:no-log-link")
                     continue
-                ok_log, log_msg = _verify_finalized_session_log(repo, f".living/log/{log_name}", sid)
+                ok_log, log_msg, ended_ts = _verify_finalized_session_log(repo, f".living/log/{log_name}", sid)
                 if not ok_log:
                     bad_logs.append(log_msg)
+                elif ended_ts:
+                    finalized_ended_timestamps.add(ended_ts)
         finalized_log_files_ok = covers_manifests and not bad_logs
         reg_ok = (not active_sids) and bool(completed_sids) and no_dups and finalized_log_files_ok
         reg_detail = (
@@ -1411,9 +1550,30 @@ def _grade_plumbing(
         )
     except _PARSE_ERRORS as exc:
         reg_detail = f"{type(exc).__name__}"
+
+    # 7. Canonical five-section shared handoff + authoritative Stop acceptance timestamp bound to finalized log
+    handoff_ok = False
+    handoff_stop_accepted = False
+    handoff_ts_matched = False
+    handoff_detail = "missing .mycelium/last-session.md"
+    try:
+        handoff_text = _read_regular_text(repo, ".mycelium/last-session.md")
+        problems = fh.describe_handoff_problems(handoff_text)
+        accepted_ts = _extract_accepted_stop_ts(handoff_text)
+        handoff_stop_accepted = accepted_ts is not None
+        handoff_ts_matched = bool(accepted_ts) and accepted_ts in finalized_ended_timestamps
+        handoff_ok = not problems and handoff_stop_accepted and handoff_ts_matched
+        handoff_detail = (
+            f"valid canonical 5-section handoff (accepted_at={accepted_ts} matches finalized log)"
+            if handoff_ok
+            else f"problems={problems}, accepted_at={accepted_ts!r}, log_ended={sorted(finalized_ended_timestamps)}"
+        )
+    except _PARSE_ERRORS as exc:
+        handoff_detail = f"{type(exc).__name__}"
+    checks.append(GradeCheck("handoff_valid", "plumbing", handoff_ok, handoff_detail))
     checks.append(GradeCheck("registry_finalized", "plumbing", reg_ok, reg_detail))
 
-    # 8. Append-only living knowledge check (each file preserves full seeded entries + substantive appended entry)
+    # 8. Append-only living knowledge check (each file preserves full seeded entries + visible dated new entry)
     try:
         learn_text = _read_regular_text(repo, ".living/learnings.md")
         dec_text = _read_regular_text(repo, ".living/decisions.md")
@@ -1459,24 +1619,20 @@ def _grade_plumbing(
             accepted_ag_sessions: set[str] = set()
             seen_turns = 0
             for sf in state_files:
-                try:
-                    st_doc = _read_json_dict(repo, sf.relative_to(repo).as_posix())
-                except _PARSE_ERRORS as exc:
-                    bad_turns.append(f"{sf.parent.name}:{type(exc).__name__}")
-                    continue
-                turns = st_doc.get("turns")
-                if not isinstance(turns, dict):
-                    bad_turns.append(f"{sf.parent.name}:invalid-turns")
-                    continue
                 cid = sf.parent.name
-                for tid, turn in turns.items():
+                try:
+                    # Enforce non-symlink bounded regular file before calling canonical ag.read_state().
+                    _read_regular_bytes(repo, sf.relative_to(repo).as_posix())
+                    st_doc = ag.read_state(sf, cid)
+                except _PARSE_ERRORS as exc:
+                    bad_turns.append(f"{cid}:invalid-native-state({type(exc).__name__})")
+                    continue
+                for tid, turn in st_doc["turns"].items():
                     seen_turns += 1
                     ag_sid = f"{cid}-turn-{tid}"
-                    if not isinstance(turn, dict) or turn.get("status") != "accepted" or turn.get("uncertain") is not False:
-                        status_val = turn.get("status") if isinstance(turn, dict) else type(turn).__name__
-                        bad_turns.append(f"{ag_sid}={status_val}")
+                    if turn.get("status") != "accepted" or turn.get("uncertain") is not False:
+                        bad_turns.append(f"{ag_sid}={turn.get('status')}")
                         continue
-                    # Reject turns with unresolved, pending, or unverified command provenance.
                     outstanding = [
                         k
                         for k in ("unresolved_commands", "unverified_provenance", "app_pending", "pending_commands")
@@ -1503,13 +1659,14 @@ def _grade_plumbing(
                 and not ag_symlinks
                 and not run_symlinks
                 and not lingering
-                and handoff_stop_accepted
+                and handoff_ts_matched
                 and finalized_log_files_ok
             )
             ag_detail = (
                 f"state_files={len(state_files)}, seen_turns={seen_turns}, accepted={sorted(accepted_ag_sessions)}, "
                 f"missing_sessions={missing_sessions}, bad_turns={bad_turns[:3]}, lingering={lingering}, "
-                f"symlinks={ag_symlinks + run_symlinks}, stop_block={handoff_stop_accepted}, logs_ok={finalized_log_files_ok}"
+                f"symlinks={ag_symlinks + run_symlinks}, stop_ts_matched={handoff_ts_matched}, "
+                f"logs_ok={finalized_log_files_ok}"
             )
         except _PARSE_ERRORS as exc:
             ag_ok = False
@@ -1541,12 +1698,12 @@ def _grade_plumbing(
                     sessions_matched
                     and not symlinks
                     and not lingering
-                    and handoff_stop_accepted
+                    and handoff_ts_matched
                     and finalized_log_files_ok
                 )
                 stop_detail = (
                     f"required_sessions={sorted(required_host_sessions)}, missing_run_dirs={missing_run_dirs}, "
-                    f"lingering={lingering}, symlinks={symlinks}, stop_block={handoff_stop_accepted}, "
+                    f"lingering={lingering}, symlinks={symlinks}, stop_ts_matched={handoff_ts_matched}, "
                     f"logs_ok={finalized_log_files_ok}"
                 )
         except _PARSE_ERRORS as exc:

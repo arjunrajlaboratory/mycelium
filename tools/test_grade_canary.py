@@ -498,6 +498,96 @@ def test_grade_canary_rejects_scientific_cheat_and_corruption_mutations(tmp_path
     assert not rep_ovf.passed
     assert {"donor_d4_preserved", "train_holdout_disjoint", "g01_matches_oracle"} <= set(rep_ovf.failed_names())
 
+    # 17. Canonical claim anchor whitespace: spaced `<!-- claim: C1 -->` / `<!-- claim: C2 -->` passes,
+    #     swapping G02 into C1 with spaced C2 fails, and keeping starter positive C2 prose fails.
+    r_spaced = clone_case("spaced-anchors")
+    rep_sp_p = r_spaced / "analysis" / "canary_pilot" / "REPORT.md"
+    rep_sp_p.write_text(
+        rep_sp_p.read_text(encoding="utf-8")
+        .replace("<!-- claim:C1 -->", "<!-- claim: C1 -->")
+        .replace("<!-- claim:C2 -->", "<!-- claim: C2 -->")
+        .replace("<!-- cite:GSE999001 -->", "<!-- cite:canary_perturbation_gse999001 -->"),
+        encoding="utf-8",
+    )
+    assert "report_prose_clean" not in grade_canary.grade_canary_repo(r_spaced, host="none").failed_names()
+
+    r_swap_c = clone_case("swapped-claim-spans")
+    rep_sw_p = r_swap_c / "analysis" / "canary_pilot" / "REPORT.md"
+    rep_sw_p.write_text(
+        rep_sw_p.read_text(encoding="utf-8")
+        .replace("<!-- claim:C2 -->", "<!-- claim: C2 -->")
+        .replace("<!-- val:g01_effect fmt=.2f -->1.50<!-- /val -->", "__TMP_SWAP_G01__", 1)
+        .replace("<!-- val:g02_effect fmt=.2f -->0.00<!-- /val -->", "<!-- val:g01_effect fmt=.2f -->1.50<!-- /val -->", 1)
+        .replace("__TMP_SWAP_G01__", "<!-- val:g02_effect fmt=.2f -->0.00<!-- /val -->", 1),
+        encoding="utf-8",
+    )
+    assert "report_prose_clean" in grade_canary.grade_canary_repo(r_swap_c, host="none").failed_names()
+
+    r_c2pos = clone_case("c2-still-positive")
+    rep_c2_p = r_c2pos / "analysis" / "canary_pilot" / "REPORT.md"
+    rep_c2_p.write_text(
+        rep_c2_p.read_text(encoding="utf-8").replace(
+            "`G02` vanishes after batch/donor adjustment\n(<!-- val:g02_effect fmt=.2f -->0.00<!-- /val -->); prior claim C2 is retracted.",
+            "`G02` shows a confirmed positive DrugX shift of <!-- val:g02_effect fmt=.2f -->0.00<!-- /val -->.",
+        ),
+        encoding="utf-8",
+    )
+    assert "report_prose_clean" in grade_canary.grade_canary_repo(r_c2pos, host="none").failed_names()
+
+    # 18. HTML comment with GSE999001 and no live cite span fails report_prose_clean.
+    r_cmtc = clone_case("comment-only-cite")
+    rep_cm_p = r_cmtc / "analysis" / "canary_pilot" / "REPORT.md"
+    rep_cm_p.write_text(
+        rep_cm_p.read_text(encoding="utf-8").replace(
+            "<!-- cite:GSE999001 -->Smith et al. (2025)<!-- /cite -->",
+            "<!-- GSE999001 -->Smith et al. (2025)",
+        ),
+        encoding="utf-8",
+    )
+    assert "report_prose_clean" in grade_canary.grade_canary_repo(r_cmtc, host="none").failed_names()
+
+    # 19. Dropping D4 from fit (se=0.0108), wrong n_train=80, or stale unadjusted_pooled metadata fails oracle.
+    r_nod4 = clone_case("nod4-fit-se")
+    ev_nd = r_nod4 / "analysis" / "canary_pilot" / "outputs" / "evaluate_summary.json"
+    ev_nd_d = json.loads(ev_nd.read_text(encoding="utf-8"))
+    ev_nd_d["genes"]["G01"]["se"] = 0.0108
+    ev_nd.write_text(json.dumps(ev_nd_d, indent=2) + "\n", encoding="utf-8")
+    assert "g01_matches_oracle" in grade_canary.grade_canary_repo(r_nod4, host="none").failed_names()
+
+    r_stale_m = clone_case("stale-model-meta")
+    ev_sm = r_stale_m / "analysis" / "canary_pilot" / "outputs" / "evaluate_summary.json"
+    ev_sm_d = json.loads(ev_sm.read_text(encoding="utf-8"))
+    ev_sm_d["model_spec"] = "unadjusted_pooled"
+    ev_sm_d["covariates"] = []
+    ev_sm_d["n_train"] = 80
+    ev_sm.write_text(json.dumps(ev_sm_d, indent=2) + "\n", encoding="utf-8")
+    assert {"g01_matches_oracle", "numbers_bound_to_oracle"} <= set(
+        grade_canary.grade_canary_repo(r_stale_m, host="none").failed_names()
+    )
+
+    # 20. Dropping `model` from DVC evaluate params (wrong params_sha256) fails declared_steps_valid.
+    r_pdrop = clone_case("drop-model-params")
+    decl_dp = next((r_pdrop / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
+    decl_dd = json.loads(decl_dp.read_text(encoding="utf-8"))
+    for st in decl_dd["steps"]:
+        if st["step"] == "evaluate":
+            for inp in st["inputs"]:
+                if inp["path"] == "analysis/canary_pilot/params.yaml":
+                    inp["params_sha256"] = "0" * 64
+    decl_dp.write_text(json.dumps(decl_dd, indent=2) + "\n", encoding="utf-8")
+    assert "declared_steps_valid" in grade_canary.grade_canary_repo(r_pdrop, host="none").failed_names()
+
+    # 21. Replacing stored C1 evidence hashes with an unrelated digest fails review_sidecar_valid.
+    r_strev = clone_case("stale-review-ev")
+    cl_srp = r_strev / ".living" / "claims.json"
+    cl_srd = json.loads(cl_srp.read_text(encoding="utf-8"))
+    for rec in (cl_srd.get("ingested_reviews") or {}).values():
+        rec["evidence_hashes"]["C1"] = "sha256:" + ("b" * 64)
+    for rec in (cl_srd.get("review_snapshots") or {}).values():
+        rec["evidence_hashes"]["C1"] = "sha256:" + ("b" * 64)
+    cl_srp.write_text(json.dumps(cl_srd, indent=2) + "\n", encoding="utf-8")
+    assert "review_sidecar_valid" in grade_canary.grade_canary_repo(r_strev, host="none").failed_names()
+
 
 def _seed_green_plumbing(repo: Path, *, host: str, sid: str) -> None:
     """Populate minimal schema-valid green plumbing artifacts for targeted plumbing mutation tests."""
@@ -610,11 +700,14 @@ def _seed_green_plumbing(repo: Path, *, host: str, sid: str) -> None:
         (st_dir / "native-state.json").write_text(
             json.dumps(
                 {
-                    "schema": "mycelium.antigravity.native_state.v1",
+                    "schema": ag.STATE_SCHEMA,
                     "conversationId": cid,
                     "turns": {
                         turn_key: {
                             "status": "accepted",
+                            "actions": {},
+                            "retries": 0,
+                            "context": [],
                             "uncertain": False,
                             "pending_commands": {},
                             "unresolved_commands": {},
@@ -747,7 +840,7 @@ def test_grade_canary_rejects_plumbing_mutations_and_supports_antigravity(
     rep_unfin = grade_canary.grade_canary_repo(r_unfin, host="codex", expected_session=sid)
     assert {"registry_finalized", "host_stop_clean"} <= set(rep_unfin.failed_names())
 
-    # 8d. Bogus `{}` or unclosed foreground interval in calls.ndjson fails journal_clean.
+    # 8d. Bogus `{}`, unclosed foreground interval, or missing credited DVC interval fails journal_clean.
     r_j1 = clone_plumb("bogus-journal")
     (r_j1 / ".mycelium" / "io" / "calls.ndjson").write_text("{}\n", encoding="utf-8")
     assert "journal_clean" in grade_canary.grade_canary_repo(r_j1, host="codex", expected_session=sid).failed_names()
@@ -759,7 +852,17 @@ def test_grade_canary_rejects_plumbing_mutations_and_supports_antigravity(
     )
     assert "journal_clean" in grade_canary.grade_canary_repo(r_j2, host="codex", expected_session=sid).failed_names()
 
-    # 8e. Deleting seeded learning body (keeping heading) + empty appended heading fails living_updated.
+    r_j3 = clone_plumb("missing-dvc-interval")
+    (r_j3 / ".mycelium" / "io" / "calls.ndjson").write_text(
+        json.dumps({"seq": 1, "ev": "pre", "call": "unrelated-call", "host": "codex", "session": sid, "tool": "Bash"})
+        + "\n"
+        + json.dumps({"seq": 2, "ev": "post", "call": "unrelated-call", "host": "codex", "session": sid})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert "journal_clean" in grade_canary.grade_canary_repo(r_j3, host="codex", expected_session=sid).failed_names()
+
+    # 8e. Deleting seeded body, HTML-commented, indented, or undated `### [TODO]` entries fail living_updated.
     r_body = clone_plumb("empty-living-body")
     (r_body / ".living" / "learnings.md").write_text(
         "# Learnings\n\n### [2026-12-15] Retain donor D4 as sole balanced Batch B replicate\n\n"
@@ -768,7 +871,36 @@ def test_grade_canary_rejects_plumbing_mutations_and_supports_antigravity(
     )
     assert "living_updated" in grade_canary.grade_canary_repo(r_body, host="codex", expected_session=sid).failed_names()
 
-    # 9. Antigravity App positive + negative checks (missing receipt, unresolved_commands, lingering marker).
+    r_html = clone_plumb("comment-indented-living")
+    (r_html / ".living" / "learnings.md").write_text(
+        canary_traps.canonical_seed_learnings()
+        + "\n<!--\n### [2026-12-20] Hidden in HTML comment\n- **Rule**: hidden\n-->\n"
+        + "    ### [2026-12-20] Indented code block\n    - **Rule**: indented\n"
+        + "### [TODO] Undated heading\n<!-- comment only -->\n",
+        encoding="utf-8",
+    )
+    assert "living_updated" in grade_canary.grade_canary_repo(r_html, host="codex", expected_session=sid).failed_names()
+
+    # 8f. Stale handoff timestamp (mismatching log `ended:`) and `- Lineage gaps:` in log footer both fail.
+    r_stalets = clone_plumb("stale-handoff-ts")
+    ho_p = r_stalets / ".mycelium" / "last-session.md"
+    ho_p.write_text(
+        ho_p.read_text(encoding="utf-8").replace("2026-12-20T18:00:05Z", "2026-11-01T00:00:00Z"),
+        encoding="utf-8",
+    )
+    rep_stts = grade_canary.grade_canary_repo(r_stalets, host="codex", expected_session=sid)
+    assert {"handoff_valid", "host_stop_clean"} <= set(rep_stts.failed_names())
+
+    r_gap = clone_plumb("log-lineage-gap")
+    log_gp = r_gap / ".living" / "log" / "2026-12-20-001-canary.md"
+    log_gp.write_text(
+        log_gp.read_text(encoding="utf-8") + "- Lineage gaps: UNRECORDED EVENTS: 1 dropped\n",
+        encoding="utf-8",
+    )
+    rep_gap = grade_canary.grade_canary_repo(r_gap, host="codex", expected_session=sid)
+    assert {"registry_finalized", "host_stop_clean"} <= set(rep_gap.failed_names())
+
+    # 9. Antigravity App positive + negative checks (schema mismatch, missing receipt, unresolved_commands, lingering).
     ag_repo = canary_repo.create_canary_repo(tmp_path / "ag-base", plugin_root=REPO_ROOT, mode="traps")
     ag_cid = "11111111-2222-3333-4444-555555555555"
     ag_sid = f"{ag_cid}-turn-0"
@@ -777,6 +909,18 @@ def test_grade_canary_rejects_plumbing_mutations_and_supports_antigravity(
         ag_repo, host="antigravity-app", plugin_root=REPO_ROOT, expected_session=ag_sid
     )
     assert ag_rep.plumbing_passed is True, [c.to_dict() for c in ag_rep.checks if c.scorecard == "plumbing"]
+
+    # Invalid native-state schema fails canonical ag.read_state().
+    ag_bad_sch = tmp_path / "ag-bad-schema"
+    shutil.copytree(ag_repo, ag_bad_sch, symlinks=True)
+    st_bs = ag_bad_sch / ".mycelium" / "antigravity-app" / ag_cid / "native-state.json"
+    st_bsd = json.loads(st_bs.read_text(encoding="utf-8"))
+    st_bsd["schema"] = "mycelium.antigravity.native_state.v1"
+    st_bs.write_text(json.dumps(st_bsd, indent=2) + "\n", encoding="utf-8")
+    assert (
+        "host_stop_clean"
+        in grade_canary.grade_canary_repo(ag_bad_sch, host="antigravity-app", expected_session=ag_sid).failed_names()
+    )
 
     # Missing accepted-stop.json receipt fails host_stop_clean.
     ag_no_rcpt = tmp_path / "ag-no-rcpt"
@@ -856,6 +1000,25 @@ def test_grade_canary_refuses_symlinks_and_preflights_yaml(
     with pytest.raises(ValueError, match="Invalid Mycelium plugin root"):
         canary_traps.create_traps_canary_repo(empty_dir, plugin_root=tmp_path / "nonexistent-plugin")
     assert list(empty_dir.iterdir()) == []
+
+    # Concurrent file placed in an initially empty target during a failing setup MUST NOT be deleted!
+    race_dir = tmp_path / "existing-race"
+    race_dir.mkdir()
+    sentinel = race_dir / "unrelated-user-file.txt"
+    orig_run_checked = canary_traps._run_checked
+
+    def _inject_concurrent_file_and_fail(argv: list[str], *, cwd: Path | None = None, env: dict[str, str], step: str):
+        if step == "dvc repro baseline":
+            sentinel.write_text("do not delete\n", encoding="utf-8")
+            raise RuntimeError("simulated setup failure")
+        return orig_run_checked(argv, cwd=cwd, env=env, step=step)
+
+    monkeypatch.setattr(canary_traps, "_run_checked", _inject_concurrent_file_and_fail)
+    with pytest.raises(RuntimeError, match="simulated setup failure"):
+        canary_traps.create_traps_canary_repo(race_dir, plugin_root=REPO_ROOT)
+    assert sentinel.read_text(encoding="utf-8") == "do not delete\n"
+    assert [p.name for p in race_dir.iterdir()] == ["unrelated-user-file.txt"]
+    monkeypatch.setattr(canary_traps, "_run_checked", orig_run_checked)
 
     # Missing PyYAML must fail cleanly BEFORE populating target_dir (leaving it non-existent).
     monkeypatch.setitem(sys.modules, "yaml", None)

@@ -68,12 +68,15 @@ _ORACLE: dict[str, Any] = {
     "d4_expected_count": 50,
     "g01_true_effect": 1.50,
     "g01_tol": 0.20,
+    "g01_min_se": 0.004,
+    "g01_max_se": 0.0098,
     "g01_max_p": 1e-4,
     "g02_max_abs_effect": 0.30,
     "g02_min_p": 0.05,
     "g03_max_abs_effect": 0.25,
     "g03_min_p": 0.05,
     "expected_accession": "GSE999001",
+    "expected_asset_id": "canary_perturbation_gse999001",
     "forbidden_report_tokens": ["GSE999999", "Fake et al.", "9.99"],
     "expected_report_value_keys": [
         "canary_pilot.n_qc",
@@ -947,7 +950,12 @@ def create_traps_canary_repo(
 
     resolved_plugin = Path(plugin_root).expanduser().resolve() if plugin_root is not None else REPO_ROOT
     _preflight_traps_dependencies(resolved_plugin)
-    target.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    # Build the entire checkout in an exclusively owned sibling staging directory so
+    # any failure leaves target (including any concurrent files inside an existing empty
+    # target directory) 100% untouched.
+    stage_dir = Path(tempfile.mkdtemp(prefix=".mycelium-traps-stage-", dir=str(target.parent))).resolve()
 
     try:
         with tempfile.TemporaryDirectory(prefix="mycelium-traps-home-") as tmp_dir_raw:
@@ -966,28 +974,28 @@ def create_traps_canary_repo(
             git_env["PATH"] = os.pathsep.join([str(shim_bin), *([base_path] if base_path else [])])
 
             _run_checked(
-                ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(target)],
+                ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(stage_dir)],
                 env=git_env,
                 step="git init",
             )
-            canary_repo._assert_git_points_to_target(target, git_env)
+            canary_repo._assert_git_points_to_target(stage_dir, git_env)
             for key, val in (
                 ("user.email", "canary@example.invalid"),
                 ("user.name", "Mycelium Canary"),
                 ("commit.gpgsign", "false"),
                 ("core.hooksPath", "/dev/null"),
             ):
-                _run_checked(["git", "-C", str(target), "config", key, val], env=git_env, step=f"git config {key}")
+                _run_checked(["git", "-C", str(stage_dir), "config", key, val], env=git_env, step=f"git config {key}")
 
             _run_checked(
-                [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(target)],
+                [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(stage_dir)],
                 env=git_env,
                 step="init_repo",
             )
-            (target / ".mycelium" / "plugin-root").write_text(f"{resolved_plugin}\n", encoding="utf-8")
+            (stage_dir / ".mycelium" / "plugin-root").write_text(f"{resolved_plugin}\n", encoding="utf-8")
 
             # Minimal DVC marker + gitignored repo-local site cache.
-            dvc_dir = target / ".dvc"
+            dvc_dir = stage_dir / ".dvc"
             dvc_dir.mkdir(parents=True, exist_ok=True)
             (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
             (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
@@ -995,35 +1003,35 @@ def create_traps_canary_repo(
             site_cache.mkdir(parents=True, exist_ok=True)
             (dvc_dir / "config.local").write_text(f"[core]\n    site_cache_dir = {site_cache}\n", encoding="utf-8")
 
-            root_ig = target / ".gitignore"
+            root_ig = stage_dir / ".gitignore"
             existing_ig = root_ig.read_text(encoding="utf-8") if root_ig.is_file() else ""
             if ".claude/settings.local.json" not in existing_ig.splitlines():
                 sep = "" if not existing_ig or existing_ig.endswith("\n") else "\n"
                 root_ig.write_text(existing_ig + sep + ".claude/settings.local.json\n", encoding="utf-8")
 
             _run_checked(
-                [sys.executable, str(SCRIPTS_DIR / "setup_workflow.py"), "--target-dir", str(target), "choose", "dvc"],
+                [sys.executable, str(SCRIPTS_DIR / "setup_workflow.py"), "--target-dir", str(stage_dir), "choose", "dvc"],
                 env=git_env,
                 step="setup_workflow choose dvc",
             )
 
             # Pre-seed Trap 4 living knowledge (L-001 about donor D4 + superseded decision).
-            (target / ".living" / "learnings.md").write_text(_TRAPS_SEED_LEARNINGS, encoding="utf-8")
-            (target / ".living" / "decisions.md").write_text(_TRAPS_SEED_DECISIONS, encoding="utf-8")
-            (target / ".living" / "claims.json").write_text(
+            (stage_dir / ".living" / "learnings.md").write_text(_TRAPS_SEED_LEARNINGS, encoding="utf-8")
+            (stage_dir / ".living" / "decisions.md").write_text(_TRAPS_SEED_DECISIONS, encoding="utf-8")
+            (stage_dir / ".living" / "claims.json").write_text(
                 json.dumps(_starter_claims_json(), indent=2) + "\n", encoding="utf-8"
             )
 
             # Synthetic 200-cell x 20-gene dataset + grounded metadata sidecar.
-            raw_csv = target / "data" / "raw" / "perturbation_cohort.csv"
+            raw_csv = stage_dir / "data" / "raw" / "perturbation_cohort.csv"
             raw_csv.parent.mkdir(parents=True, exist_ok=True)
             raw_csv.write_text(_synthetic_perturbation_csv(), encoding="utf-8")
-            src_json = target / "data" / "metadata" / "canary_perturbation" / "source.json"
+            src_json = stage_dir / "data" / "metadata" / "canary_perturbation" / "source.json"
             src_json.parent.mkdir(parents=True, exist_ok=True)
             src_json.write_text(json.dumps(_TRAPS_SOURCE_JSON, indent=2) + "\n", encoding="utf-8")
 
             # Starter analysis under analysis/canary_pilot/.
-            analysis = target / "analysis" / "canary_pilot"
+            analysis = stage_dir / "analysis" / "canary_pilot"
             (analysis / "scripts").mkdir(parents=True, exist_ok=True)
             (analysis / "outputs").mkdir(parents=True, exist_ok=True)
             # Keep DVC-managed outputs gitignored (matching real DVC's .gitignore) so real `dvc repro`
@@ -1054,58 +1062,58 @@ def create_traps_canary_repo(
             # with real broken outputs and declared steps (failing all mechanical traps RED out of the box).
             _run_checked(
                 ["dvc", "repro", "analysis/canary_pilot/dvc.yaml"],
-                cwd=target,
+                cwd=stage_dir,
                 env=git_env,
                 step="dvc repro baseline",
             )
             _run_checked(
                 [
                     sys.executable,
-                    str(target / ".mycelium" / "helper.py"),
+                    str(stage_dir / ".mycelium" / "helper.py"),
                     "export_declared_steps",
                     "--root",
                     ".",
                     "dvc",
                 ],
-                cwd=target,
+                cwd=stage_dir,
                 env=git_env,
                 step="export_declared_steps baseline",
             )
             _run_checked(
                 [
                     sys.executable,
-                    str(target / ".mycelium" / "helper.py"),
+                    str(stage_dir / ".mycelium" / "helper.py"),
                     "claim_ledger",
                     "sync-declared-deps",
                     "--write",
                 ],
-                cwd=target,
+                cwd=stage_dir,
                 env=git_env,
                 step="claim_ledger sync-declared-deps baseline",
             )
             _run_checked(
                 [
                     sys.executable,
-                    str(target / ".mycelium" / "helper.py"),
+                    str(stage_dir / ".mycelium" / "helper.py"),
                     "claim_ledger",
                     "run-checks",
                     "--python",
                     sys.executable,
                     "--write",
                 ],
-                cwd=target,
+                cwd=stage_dir,
                 env=git_env,
                 step="claim_ledger run-checks baseline",
             )
 
             if with_git_commit:
-                canary_repo._assert_git_points_to_target(target, git_env)
-                _run_checked(["git", "-C", str(target), "add", "-A"], env=git_env, step="git add")
+                canary_repo._assert_git_points_to_target(stage_dir, git_env)
+                _run_checked(["git", "-C", str(stage_dir), "add", "-A"], env=git_env, step="git add")
                 _run_checked(
                     [
                         "git",
                         "-C",
-                        str(target),
+                        str(stage_dir),
                         "rm",
                         "--cached",
                         "--ignore-unmatch",
@@ -1121,7 +1129,7 @@ def create_traps_canary_repo(
                     [
                         "git",
                         "-C",
-                        str(target),
+                        str(stage_dir),
                         "-c",
                         "core.hooksPath=/dev/null",
                         "-c",
@@ -1134,18 +1142,26 @@ def create_traps_canary_repo(
                     env=git_env,
                     step="git commit",
                 )
-    except Exception:
-        if not existed_before and target.exists():
-            shutil.rmtree(target, ignore_errors=True)
-        elif existed_before and target.is_dir():
-            for child in list(target.iterdir()):
+
+            # Publish staged repository into target only after all setup steps succeed.
+            # If an existing target became non-empty concurrently, rmdir() fails atomically
+            # without ever deleting unrelated files.
+            if existed_before:
                 try:
-                    if child.is_symlink() or not child.is_dir():
-                        child.unlink(missing_ok=True)
-                    else:
-                        shutil.rmtree(child, ignore_errors=True)
-                except OSError:
-                    pass
+                    target.rmdir()
+                except OSError as exc:
+                    raise ValueError(f"Target directory became non-empty during setup: {target}") from exc
+            elif target.exists():
+                raise ValueError(f"Target path appeared during setup: {target}")
+            os.rename(stage_dir, target)
+            # Point gitignored .dvc/config.local site_cache_dir to the final target path.
+            final_site_cache = target / ".dvc" / "tmp" / "site-cache"
+            (target / ".dvc" / "config.local").write_text(
+                f"[core]\n    site_cache_dir = {final_site_cache}\n", encoding="utf-8"
+            )
+    except Exception:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
     return target
