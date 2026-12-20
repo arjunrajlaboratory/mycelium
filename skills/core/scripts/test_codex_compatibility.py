@@ -627,6 +627,7 @@ def test_init_uses_plugin_bundled_codex_hooks_and_agent_guidance(tmp_path, capsy
     ).read_text()
     guidance = (repo / "MYCELIUM.md").read_text()
     assert "$(cat .mycelium/plugin-root)" in guidance
+    assert "python3 .mycelium/helper.py " in guidance
     assert "python3 skills/core/scripts/" not in guidance
     assert "plugin-bundled Codex command hooks" in guidance
     assert ".codex/hooks.json` contains their registrations" not in guidance
@@ -2396,16 +2397,19 @@ def _analysis_events(repo: Path) -> list[dict]:
 
 def test_documented_data_contract_command_opens_no_bookkeeping(tmp_path):
     """The data-contract guide's run command is a managed utility, not analysis."""
+    import mycelium_helper as mh
+
     guide = (
         PLUGIN_ROOT / "skills" / "core" / "references" / "data-contract-check.md"
     ).read_text()
     block = guide.split("## 2. Run it", 1)[1].split("```bash\n", 1)[1]
     command = block.split("\n```", 1)[0].replace("\\\n", " ")
-    assert "data_contract_check.py" in command
+    assert "data_contract_check" in command
     repo = _repo(tmp_path)
     state = repo / ".mycelium"
     state.mkdir()
     (state / "plugin-root").write_text(f"{PLUGIN_ROOT}\n")
+    mh.write_helper_launcher(repo)
     payload = {
         "cwd": str(repo),
         "tool_name": "Bash",
@@ -2427,7 +2431,7 @@ def test_documented_data_contract_command_opens_no_bookkeeping(tmp_path):
     script = repo / "analysis" / "check.py"
     script.parent.mkdir()
     script.write_text("import pandas as pd\npd.read_csv('input.csv')\n")
-    user_command = command.split('"', 2)[0] + "analysis/check.py " + command.split('" ', 1)[1]
+    user_command = "python3 analysis/check.py --contract analysis/x/data_contract.json"
     result = _run_hook(
         "mycelium-post-action.sh",
         repo,

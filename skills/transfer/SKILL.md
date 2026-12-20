@@ -11,7 +11,9 @@ description: >
 
 Resolve bundled `skills/` paths relative to the Mycelium plugin root (two
 directories above this `SKILL.md`). Resolve project and `.living/` paths
-relative to the repositories being scanned.
+relative to the repositories being scanned. Confirm `.mycelium/helper.py` is
+Mycelium's intact `# mycelium-helper-shim:v1` shim. If missing, modified, or
+dispatch fails, use the bundled script.
 
 Scan recent learnings across all subprojects, identify actionable cross-pollination opportunities, and **automatically apply** transfers to target projects' `.living/learnings.md` files. Generates an audit report afterward. This command is designed to run AS a subagent (background task), not in the main context.
 
@@ -145,18 +147,18 @@ Alongside subproject cross-pollination, copy objectively verified, portable lear
 
 ```bash
 # Preview objective local & cross-project promotion candidates (read-only):
-python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" promote --repo . --json
+python3 .mycelium/helper.py federated_recall promote --repo . --json
 
 # Apply deduplicated promotions into ~/.mycelium/knowledge/ as Status: unreviewed
 # (refuses unless MYCELIUM_GLOBAL_RECALL=1, or --confirm after the user explicitly agrees):
-python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" promote --repo . --apply --json
+python3 .mycelium/helper.py federated_recall promote --repo . --apply --json
 
 # Classify ~/.mycelium/knowledge/ by status, scope, portability and evidence (read-only by default);
 # --apply upgrades only entries with exact re-run credits from 2+ projects (same guard as above):
-python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" triage-global --json
+python3 .mycelium/helper.py federated_recall triage-global --json
 
 # Audit global entries against global-recall-ledger.json:
-python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" audit-global --json
+python3 .mycelium/helper.py federated_recall audit-global --json
 ```
 
 ## Constraints

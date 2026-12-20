@@ -728,9 +728,9 @@ entry.
 sessions for one checkout:
 
 ```bash
-python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" query --hash <sha256>
-python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" query --path data/processed/x.csv
-python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" query --event <event_id>
+python3 .mycelium/helper.py lineage_index query --hash <sha256>
+python3 .mycelium/helper.py lineage_index query --path data/processed/x.csv
+python3 .mycelium/helper.py lineage_index query --event <event_id>
 ```
 
 **Sources.** It reads every manifest, every local observation store, and

@@ -475,3 +475,98 @@ def test_session_start_succeeds_even_if_helper_module_is_missing(tmp_path: Path)
     records = res.stdout.split("\x00")
     assert "fail" not in records, records
     assert "end" in records, records
+
+
+def test_documented_helper_launcher_snippets_match_allowlist_and_suppress_analysis(
+    tmp_path: Path,
+) -> None:
+    """Every `python3 .mycelium/helper.py <name>` snippet in shipped skills, templates,
+    and references must resolve in ALLOWED_HELPERS, review-report validation stays on
+    the active skill bundle, and newly allowlisted helpers suppress execution checks."""
+    import re
+
+    rx = re.compile(r"python3\s+\.mycelium/helper\.py\s+([A-Za-z0-9_.-]+)")
+    roots = [
+        PLUGIN_ROOT / "skills" / "core" / "templates",
+        PLUGIN_ROOT / "skills" / "core" / "references",
+        *(p for p in (PLUGIN_ROOT / "skills").glob("*/SKILL.md")),
+    ]
+    text_suffixes = {".md", ".template"}
+    found: list[tuple[str, str]] = []
+    for root in roots:
+        paths = [root] if root.is_file() else sorted(root.rglob("*"))
+        for path in paths:
+            if not path.is_file() or path.suffix not in text_suffixes:
+                continue
+            rel_parts = path.relative_to(PLUGIN_ROOT).parts
+            if any(part == "__pycache__" or part.startswith(".") for part in rel_parts):
+                continue
+            rel = "/".join(rel_parts)
+            text = path.read_text(encoding="utf-8")
+            for match in rx.finditer(text):
+                token = match.group(1)
+                if token.startswith("<") or token in mh.LAUNCHER_META_FLAGS:
+                    continue
+                found.append((rel, token))
+                norm = mh.normalize_helper_name(token)
+                assert norm in mh.ALLOWED_HELPERS, (
+                    f"{rel} references unknown helper {token!r}"
+                )
+
+    assert len(found) >= 20, f"expected >=20 documented launcher snippets, got {len(found)}"
+    seen_helpers = {mh.normalize_helper_name(tok) for _, tok in found}
+    for expected in (
+        "claim_ledger",
+        "data_contract_check",
+        "dataset_source_check",
+        "export_declared_steps",
+        "federated_recall",
+        "hardening_queue",
+        "lineage_index",
+        "recall_attribution",
+        "recall_lessons",
+        "record_living_entry",
+        "setup_claude_science",
+        "setup_linters",
+        "setup_workflow",
+        "upsert_registry_row",
+        "upsert_table_row",
+        "validate_structure",
+    ):
+        assert expected in seen_helpers, f"{expected} missing from documented launcher snippets"
+
+    # Documented ownership header must match LAUNCHER_SHIM_VERSION verbatim everywhere.
+    expected_header = f"# {mh.LAUNCHER_SHIM_VERSION}"
+    for doc in (
+        PLUGIN_ROOT / "skills" / "core" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "core" / "templates" / "MYCELIUM.md.template",
+        PLUGIN_ROOT / "skills" / "analyze" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "ingest" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "report" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "harden" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "transfer" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "core" / "references" / "data-contract-check.md",
+    ):
+        assert expected_header in doc.read_text(encoding="utf-8"), doc
+
+    # Active-bundle invariants: review-report validator and convention-pack upgrade
+    # checks must route through the active skill bundle, never .mycelium/helper.py.
+    for review_doc in (
+        PLUGIN_ROOT / "skills" / "review" / "SKILL.md",
+        PLUGIN_ROOT / "skills" / "core" / "references" / "review" / "synthesis.md",
+        PLUGIN_ROOT / "skills" / "core" / "references" / "review" / "report-template.md",
+    ):
+        assert ".mycelium/helper.py validate_review_report" not in review_doc.read_text(
+            encoding="utf-8"
+        ), review_doc
+    report_skill = (PLUGIN_ROOT / "skills" / "report" / "SKILL.md").read_text(encoding="utf-8")
+    assert ".mycelium/helper.py install_convention" not in report_skill
+    assert "--name report-generator --target-dir ." in report_skill
+
+    # Newly added allowlist helpers must suppress analysis classification via extractor.
+    repo = _make_repo(tmp_path)
+    for helper_name in ("dataset_source_check", "federated_recall", "recall_attribution"):
+        proc = _run_extractor(
+            repo, f"python3 .mycelium/helper.py {helper_name} --help", "--check-execution"
+        )
+        assert proc.returncode == 1, (helper_name, proc.stdout, proc.stderr)

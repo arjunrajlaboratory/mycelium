@@ -5,19 +5,39 @@ This repository is a **mycelium-enabled living repository**. It carries its own 
 ## Quick Orientation
 
 1. **Read `.living/INDEX.md` first** — A one-screen knowledge map: tag clusters, most-recent entries, and a tag → entry-ID inverted index. Drill into the underlying file (`learnings.md`, `decisions.md`, `conventions.md`) only when a row matches your task. The SessionStart hook regenerates this index every fresh session — trust it.
-2. **For targeted lookup:** `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir .living/ --tag <tag>` — fetches only the matching entries instead of pulling the whole file. Also accepts `--id L-42`, `--since YYYY-MM-DD`.
+2. **For targeted lookup:** `python3 .mycelium/helper.py recall_lessons --living-dir .living/ --tag <tag>` — fetches only the matching entries instead of pulling the whole file. Also accepts `--id L-42`, `--since YYYY-MM-DD`.
 3. **Read `ENVIRONMENTS_INSTALLATIONS.md`** — Environment setup, dependencies, and installation gotchas.
 4. **Read the relevant manifest** — Each top-level directory has a descriptive manifest (`ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, `ALGORITHM_MANIFEST.md`, `REFERENCE_MANIFEST.md`).
 
 ## Bundled Mycelium Resources
 
 Mycelium scripts, references, and templates remain in the installed plugin,
-not in this project. `.mycelium/plugin-root` records the current machine-local
-plugin root. Resolve any path beginning with `skills/` or `network/` against
-that directory. Trusted Codex plugin hooks refresh the pointer automatically
-after an upgrade. For Claude Code, or for a repository created before the
-provider-neutral pointer existed, re-run the idempotent Mycelium migration if
-the installed bundle path changes.
+not in this project.
+
+- **Run bundled helper scripts** from the repository root with
+  `python3 .mycelium/helper.py <helper> [args...]` (for example,
+  `python3 .mycelium/helper.py recall_lessons --living-dir .living/ --tag <tag>`;
+  `--list` lists supported helpers) once `.mycelium/helper.py` matches
+  Mycelium's intact `# mycelium-helper-shim:v1` launcher shim (never run a
+  modified or user-authored `.mycelium/helper.py` as Mycelium's launcher). It
+  requires no shell variables (`$P`/`$S`) or `$(cat .mycelium/plugin-root)`
+  preambles. If `.mycelium/helper.py` is missing, modified/user-authored, or
+  exits with a launcher / plugin-root / missing-dispatcher diagnostic on stderr
+  (which also returns exit 2; never retry a dispatched helper's own non-zero
+  exit), fall back to the active skill bundle's `skills/core/scripts/<helper>.py`
+  (use `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/<helper>.py"`
+  only when `.mycelium/helper.py` is absent and `.mycelium/plugin-root` itself
+  points to a valid install).
+- **Read bundled references and templates** via `.mycelium/plugin-root`, which
+  records the current machine-local plugin root: resolve any non-script path
+  beginning with `skills/` or `network/` against that directory (and keep
+  `export_declared_steps.py` via `.mycelium/plugin-root` inside single-purpose
+  `run.sh` workflow wrappers and Snakemake `onsuccess:` handlers).
+
+Trusted Codex plugin hooks refresh the pointer automatically (and seed
+`.mycelium/helper.py`) after an upgrade. For Claude Code, or for a repository created
+before the provider-neutral pointer existed, re-run the idempotent Mycelium
+migration if the installed bundle path changes.
 
 ## Installed Convention Packs
 
@@ -69,7 +89,7 @@ No domain conventions installed yet. Install with mycelium's `install-convention
 
 1. **Open `.living/INDEX.md`** — its tag clusters and recent-entries lists tell you which past learnings/decisions are likely relevant. Don't skip this — it's already loaded into context by the SessionStart hook, but the agent should re-read for full detail when starting non-trivial work.
 2. **Drill in selectively** — for entries that look relevant, either:
-   - Fetch just the entries: `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir .living/ --tag <tag>` or `--id L-42`
+   - Fetch just the entries: `python3 .mycelium/helper.py recall_lessons --living-dir .living/ --tag <tag>` or `--id L-42`
    - Read the whole file (`learnings.md`/`decisions.md`) only if you need broader context
 3. Read the manifest for the area you'll be working in (e.g., `ANALYSIS_MANIFEST.md`)
 4. Check `.living/conventions.md` for any repo-specific overrides
@@ -83,9 +103,9 @@ No domain conventions installed yet. Install with mycelium's `install-convention
 - **Do not subset data** without explicit user confirmation and justification
 - Use marimo for exploration (start from `$(cat .mycelium/plugin-root)/skills/core/templates/marimo-notebook-header.py`), Python scripts for reproducible pipelines
 - Every analysis must have a `run.sh` or `run.py` that reproduces final outputs
-- **Use the repository's workflow tool for kept results.** Once per session, before running analysis code, run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/setup_workflow.py" status` from the repository root. Exit 2 means the repository has not chosen between Snakemake, DVC, and neither: ask the user and follow the instructions it prints before you keep any result. With Snakemake or DVC, ask before the repository's first run through the tool, and have every kept result come from a declared step run through it, as `$(cat .mycelium/plugin-root)/skills/core/references/workflow-guide.md` describes
-- **On Claude Code, check the Claude Science core plugin.** If anything in the session is named `claude-science` (a skill, agent type, tool or MCP server), or you cannot tell, then once per session, before running analysis by any means, run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/setup_claude_science.py" status` from the repository root. Exit 2 means that plugin is enabled in this repository and no answer is recorded: ask the user as the output says, and never turn the plugin off without their yes. Whatever the answer, run analysis as scripts through the shell or the workflow tool, not in that plugin's cells: Mycelium does not record what runs there (`$(cat .mycelium/plugin-root)/skills/core/references/claude-science.md`). Other hosts skip this item
-- **Maintain `.living/claims.json` (strongly recommended)** for multi-conclusion or multi-session analyses (`$(cat .mycelium/plugin-root)/skills/core/references/claim-ledger.md`): anchor conclusions (`<!-- claim:C1 -->`), run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/claim_ledger.py" plan-review --analysis-dir analysis/<name> --write` before `/mycelium:review`, and run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/claim_ledger.py" gate-crystallize <ids>` before promoting findings to `.living/findings/`
+- **Use the repository's workflow tool for kept results.** Once per session, before running analysis code, run `python3 .mycelium/helper.py setup_workflow status` from the repository root (if `.mycelium/helper.py` is missing, user-authored, or reports a launcher error on stderr, fall back to `skills/core/scripts/setup_workflow.py` from the active bundle). Exit 2 from `setup_workflow` itself (not a missing/failing launcher) means the repository has not chosen between Snakemake, DVC, and neither: ask the user and follow the instructions it prints before you keep any result. With Snakemake or DVC, ask before the repository's first run through the tool, and have every kept result come from a declared step run through it, as `$(cat .mycelium/plugin-root)/skills/core/references/workflow-guide.md` describes
+- **On Claude Code, check the Claude Science core plugin.** If anything in the session is named `claude-science` (a skill, agent type, tool or MCP server), or you cannot tell, then once per session, before running analysis by any means, run `python3 .mycelium/helper.py setup_claude_science status` from the repository root (fall back to the active bundle's `skills/core/scripts/setup_claude_science.py` if `.mycelium/helper.py` is missing, user-authored, or reports a launcher error on stderr). Exit 2 from `setup_claude_science` itself (not a launcher error) means that plugin is enabled in this repository and no answer is recorded: ask the user as the output says, and never turn the plugin off without their yes. Whatever the answer, run analysis as scripts through the shell or the workflow tool, not in that plugin's cells: Mycelium does not record what runs there (`$(cat .mycelium/plugin-root)/skills/core/references/claude-science.md`). Other hosts skip this item
+- **Maintain `.living/claims.json` (strongly recommended)** for multi-conclusion or multi-session analyses (`$(cat .mycelium/plugin-root)/skills/core/references/claim-ledger.md`): anchor conclusions (`<!-- claim:C1 -->`), run `python3 .mycelium/helper.py claim_ledger plan-review --analysis-dir analysis/<name> --write` before `/mycelium:review`, and run `python3 .mycelium/helper.py claim_ledger gate-crystallize <ids>` before promoting findings to `.living/findings/`
 
 ### After Significant Work (Post-Action Hook Protocol)
 
@@ -97,9 +117,9 @@ The post-action hook appends each analysis run's time, command and exit status t
 2. **Update documentation**: Update or create the UPPER_SNAKE_CASE.md file in the affected subfolder
 3. **Log decisions**: If a non-obvious choice was made, append to `.living/decisions.md`
 4. **Log learnings**: If something unexpected happened, append to `.living/learnings.md` in the format of the bundled `skills/core/templates/learning-entry.md` (resolve it through `.mycelium/plugin-root`); consider promoting to conventions if the pattern recurs 3+ times. Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`.
-5. **Log findings**: If the work produced a scientific finding (empirical observation, validated/invalidated hypothesis, quantitative result, or domain discovery), crystallize it to `.living/findings/{topic}.md`. Check existing topics first for consistency. Prefer broad topic names. Resolve the bundled `skills/core/templates/findings-entry.md` template through `.mycelium/plugin-root`, then update `.living/findings/FINDINGS_REGISTRY.md` with `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/upsert_table_row.py"`.
-6. **Log todos**: If future work is identified, create a detailed `todo/[item].md` writeup as needed, then update `todo/TODO_REGISTRY.md` with `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/upsert_table_row.py" todo/TODO_REGISTRY.md '<item title>' '| <item title> | ... |'`
-7. **Validate structure**: Run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/validate_structure.py" --target-dir .`
+5. **Log findings**: If the work produced a scientific finding (empirical observation, validated/invalidated hypothesis, quantitative result, or domain discovery), crystallize it to `.living/findings/{topic}.md`. Check existing topics first for consistency. Prefer broad topic names. Resolve the bundled `skills/core/templates/findings-entry.md` template through `.mycelium/plugin-root`, then update `.living/findings/FINDINGS_REGISTRY.md` with `python3 .mycelium/helper.py upsert_table_row`.
+6. **Log todos**: If future work is identified, create a detailed `todo/[item].md` writeup as needed, then update `todo/TODO_REGISTRY.md` with `python3 .mycelium/helper.py upsert_table_row todo/TODO_REGISTRY.md '<item title>' '| <item title> | ... |'`
+7. **Validate structure**: Run `python3 .mycelium/helper.py validate_structure --target-dir .`
 8. **Crystallize conventions**: Review recent learnings — if 3+ entries share a pattern, promote to `.living/conventions.md` or a named convention pack. Then, for each newly cited learning: Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`.
 9. **Convention feedback**: Note whether convention pack practices were helpful or had gaps
 10. **Session summary**: Write the complete five-section handoff to the exact path supplied by the current lifecycle context. Identified roots use `.mycelium/run/<host>/<session-id>/last-session.md`; legacy identity-free hosts use `.mycelium/last-session.md`. Use exactly these headings in this order, each with content: `## What was worked on`, `## Key decisions made`, `## Blockers & surprises`, `## Current state`, `## Next steps`. Each section needs at least one line of prose or a bullet besides its subheadings; write `- None.` when there is nothing to report. The `### Locked decisions` subsection (under `## Key decisions made`) and the `### Dead ends — do not redo` subsection (under `## Blockers & surprises`) are optional; Stop accepts a handoff without them. `## Current state` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop.

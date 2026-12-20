@@ -202,8 +202,12 @@ def _writer_vars() -> set[str]:
 @pytest.mark.parametrize("where", ["post-action", "SKILL.md"])
 def test_global_directives_use_the_checked_writer(where: str) -> None:
     text = _global_store_directives()[where]
-    names_writer = "record_living_entry.py" in text or any(f"${{{v}}}" in text for v in _writer_vars())
-    assert names_writer and " global " in text, where
+    names_writer = (
+        "record_living_entry.py" in text
+        or ".mycelium/helper.py record_living_entry" in text
+        or any(f"${{{v}}}" in text for v in _writer_vars())
+    )
+    assert names_writer and re.search(r"\bglobal\b", text), where
     assert ">>" not in text, where
     assert "cite source project" not in text, where
 
@@ -217,4 +221,4 @@ def test_no_hook_appends_raw_text_to_the_global_store() -> None:
 def test_skill_names_the_living_entry_writer() -> None:
     skill = SKILL.read_text(encoding="utf-8")
     for kind in ("learning", "decision", "finding"):
-        assert re.search(rf"record_living_entry\.py[^\n]*\b{kind}\b", skill), kind
+        assert re.search(rf"record_living_entry(?:\.py)?[^\n]*\b{kind}\b", skill), kind

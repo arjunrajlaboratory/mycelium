@@ -62,7 +62,7 @@ fields. Older entries predate them; read those by their text.
   - **By tag.** Find candidate tags in `.living/INDEX.md` (**By tag**), then:
 
     ```bash
-    python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir .living --file decisions --max 0 --follow --tag '<tag>'
+    python3 .mycelium/helper.py recall_lessons --living-dir .living --file decisions --max 0 --follow --tag '<tag>'
     ```
 
   - **By text.** Many entries carry no tags, and a method may be named only in
@@ -72,7 +72,7 @@ fields. Older entries predate them; read those by their text.
     such as `batch correction` stays one argument:
 
     ```bash
-    python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir .living --file decisions --max 0 --follow --term '<term>' --term '<synonym>'
+    python3 .mycelium/helper.py recall_lessons --living-dir .living --file decisions --max 0 --follow --term '<term>' --term '<synonym>'
     ```
 
   - **By relationship wording.** Some entries link to an earlier one without
@@ -83,7 +83,7 @@ fields. Older entries predate them; read those by their text.
     often undated.
 
     ```bash
-    python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir .living --file decisions --max 0 --follow --term supersede --term replace --term overturn --term revers --term amend --term addendum --term 'entry above'
+    python3 .mycelium/helper.py recall_lessons --living-dir .living --file decisions --max 0 --follow --term supersede --term replace --term overturn --term revers --term amend --term addendum --term 'entry above'
     ```
 
   Every lookup prints whole entries. Use `--count-only` first if a thread

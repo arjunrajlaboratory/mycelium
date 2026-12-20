@@ -236,10 +236,13 @@ tables that hold no samples (expression matrices, layers, Seurat objects).
 
 ## 2. Run it
 
-From the project root:
+From the project root (after confirming `.mycelium/helper.py` matches Mycelium's
+intact `# mycelium-helper-shim:v1` shim; if it is missing, modified, or exits
+with a launcher/dispatcher diagnostic on stderr, run the active skill bundle's
+`skills/core/scripts/data_contract_check.py` directly):
 
 ```bash
-python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/data_contract_check.py" \
+python3 .mycelium/helper.py data_contract_check \
   --contract analysis/<name>/data_contract.json
 ```
 
@@ -255,7 +258,7 @@ plus `samples.ledger.json`; see the ingest skill) gets its structural checks
 from the ledger itself:
 
 ```bash
-python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/data_contract_check.py" \
+python3 .mycelium/helper.py data_contract_check \
   --ledger data/metadata/<dataset>/samples.ledger.json \
   --emit-contract analysis/<name>/data_contract.json
 ```
@@ -316,7 +319,7 @@ relative table paths from another directory.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Clean, or warnings only |
-| 2 | A blocking alert |
+| 2 | A blocking alert reported by `data_contract_check.py` itself (contract or ledger mode). A launcher/missing-dispatcher error on stderr from `.mycelium/helper.py` also exits 2 and is **not** a data alert: retry with the active bundle's `skills/core/scripts/data_contract_check.py`. |
 | 3 | A gap, with nothing blocking |
 | 1 | A malformed contract: bad JSON, unknown kind, missing key, or a wrongly typed value. Fix its syntax, never its assumptions. |
 

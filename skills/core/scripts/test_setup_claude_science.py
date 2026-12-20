@@ -469,16 +469,13 @@ def test_the_question_is_for_claude_code_only():
 
 def test_project_guidance_carries_the_check_for_sessions_that_load_no_skill():
     # A session can load no skill and still open MYCELIUM.md. The command
-    # there must resolve the plugin from the project, as its other rules do.
+    # there must invoke the verified repository launcher, as its other rules do.
     template = _text("skills/core/templates/MYCELIUM.md.template")
-    lines = [l for l in template.splitlines() if "setup_claude_science.py" in l]
+    lines = [l for l in template.splitlines() if "setup_claude_science" in l]
     assert len(lines) == 1
     line = lines[0]
     assert "Claude Code" in line
-    assert (
-        'python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/'
-        'setup_claude_science.py" status'
-    ) in line
+    assert "python3 .mycelium/helper.py setup_claude_science status" in line
     assert "xit 2" in line
     assert "without their yes" in line
     assert "claude-science.md" in line

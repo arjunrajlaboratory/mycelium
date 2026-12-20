@@ -21,6 +21,8 @@ Manurung, MIT License. See issue #91.
 # Mycelium — Harden
 
 Resolve `.living/` and test paths relative to the user's working repository.
+Confirm `.mycelium/helper.py` is Mycelium's intact `# mycelium-helper-shim:v1`
+shim. If missing, modified, or dispatch fails, use the bundled script.
 
 Turn a learning the project keeps having to remember into a test that
 remembers it. A learning counts as `structural` only once its check has
@@ -31,7 +33,7 @@ learning per run.
 ## 1. Find a candidate
 
 - Requires `.living/learnings.md`. Without it, say so and stop.
-- First check `.mycelium/hardening-queue.json` by running `python3 skills/core/scripts/hardening_queue.py list --repo . --json` (refreshing with `refresh --repo .` if absent or stale) to get prioritized candidates (`recall_violated` > `recurring_cluster` > `unshipped_candidate`) before falling back to manual grep. If the user prefers to dismiss a queued item instead of shipping a test, run `python3 skills/core/scripts/hardening_queue.py dismiss --repo . --id <id>` (and `python3 skills/core/scripts/hardening_queue.py undismiss --repo . --id <id>` to restore a dismissed item later).
+- First check `.mycelium/hardening-queue.json` by running `python3 .mycelium/helper.py hardening_queue list --repo . --json` (refreshing with `python3 .mycelium/helper.py hardening_queue refresh --repo .` if absent or stale) to get prioritized candidates (`recall_violated` > `recurring_cluster` > `unshipped_candidate`) before falling back to manual grep. If the user prefers to dismiss a queued item instead of shipping a test, run `python3 .mycelium/helper.py hardening_queue dismiss --repo . --id <id>` (and `python3 .mycelium/helper.py hardening_queue undismiss --repo . --id <id>` to restore a dismissed item later).
 - When falling back to manual inspection, search `.living/learnings.md` for `structural_mitigation_candidate`, then read each matching
   entry. An entry starts at the `### [YYYY-MM-DD]` heading above the match;
   older projects may use a legacy `## [YYYY-MM-DD]` heading.
@@ -50,7 +52,7 @@ learning per run.
   a test can read too: show it with "(check moves to a test)". If it checks a
   value only the running script holds, skip it and say why: it needs a code
   change and a re-run through `$mycelium:analyze`.
-- When falling back without a queue, check `.mycelium/recall-ledger.json` (or run `recall_attribution.py report --repo . --json`): any `ambient-awareness` candidate flagged `needs_structural_hardening` (repeated `post_injection_error` observed after recall) takes top priority ahead of newest-first candidates.
+- When falling back without a queue, check `.mycelium/recall-ledger.json` (or run `python3 .mycelium/helper.py recall_attribution report --repo . --json`): any `ambient-awareness` candidate flagged `needs_structural_hardening` (repeated `post_injection_error` observed after recall) takes top priority ahead of newest-first candidates.
 - Show at most five, newest first (after any `needs_structural_hardening` items): date, title, and the candidate in one line.
   The user picks one. If none qualifies, say so and stop.
 

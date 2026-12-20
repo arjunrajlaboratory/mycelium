@@ -193,16 +193,14 @@ def test_post_action_directive_names_the_template_and_supersedes() -> None:
 # Retrieval returns the whole thread (Codex review on #105)
 # ---------------------------------------------------------------------------
 
-RECALL_ACCESSOR = (
-    'python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py"'
-)
+RECALL_ACCESSOR = "python3 .mycelium/helper.py recall_lessons"
 
 
 def _recall_commands() -> list[str]:
     return [
         line.strip()
         for line in _text(REFERENCE).splitlines()
-        if "recall_lessons.py" in line and "--living-dir" in line
+        if "recall_lessons" in line and "--living-dir" in line
     ]
 
 

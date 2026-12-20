@@ -14,11 +14,23 @@ description: >
 
 ## Bundled paths
 
-Resolve paths beginning with `skills/`, `network/`, or `todo/` relative to the
-Mycelium plugin root—two directories above this `SKILL.md` (the directory
-holding `skills/`, `.claude-plugin/`, `.codex-plugin/`, or `plugin.json`)—not
-relative to the user's working repository. Keep `.living/`, `.mycelium/`, and
-project manifest paths relative to the user's repository.
+In an initialized repository whose `.mycelium/helper.py` is Mycelium's intact
+launcher shim (`# mycelium-helper-shim:v1`, matching the bundled shim), prefer
+running bundled Mycelium helper scripts from the repository root via
+`python3 .mycelium/helper.py <helper> [args...]` (for example,
+`python3 .mycelium/helper.py recall_lessons --living-dir .living/ ...`;
+no `P=$(cat .mycelium/plugin-root)` shell variables needed). If `.mycelium/helper.py`
+is absent, modified/user-authored, or exits with a launcher/missing-dispatcher
+diagnostic on stderr (which also returns exit 2 — never treat a launcher error
+as a `status` helper's exit-2 answer, and never retry a helper's own post-dispatch
+failure), fall back to `python3 "<plugin-root>/skills/core/scripts/<helper>.py" ...`
+from the active skill bundle. Always resolve non-script paths beginning with
+`skills/`, `network/`, or `todo/` (as well as pre-init `init_repo.py`,
+`migrate_existing_repos.py`, `validate_review_report.py`, and convention upgrades)
+relative to the active Mycelium plugin root—two directories above this `SKILL.md`
+(the directory holding `skills/`, `.claude-plugin/`, `.codex-plugin/`, or
+`plugin.json`)—not relative to the user's working repository. Keep `.living/`,
+`.mycelium/`, and project manifest paths relative to the user's repository.
 
 When invoked, identify the mode the user needs, read its full protocol reference
 when indicated, and follow it.
@@ -44,7 +56,7 @@ case is followed faithfully.
 - **Protocol**: Read `skills/core/references/modes-setup.md` (`Mode: init`).
 - **Antigravity IDE, App or CLI**: Follow `skills/core/references/antigravity-init.md` for the authorized initial scaffold; for existing repos, audit and confirm the plan first.
 - **Required opt-in prompts after scaffold**: scientific linters (`setup_linters.py`, recommend yes), workflow tool (`setup_workflow.py status`), and **claim ledger** (strongly recommend enabling `.living/claims.json` via `claim_ledger.py init`; see `skills/core/references/claim-ledger.md`; log opt-out in `.living/decisions.md` if declined).
-- **Claude Code only**: after the scaffold, run `python3 skills/core/scripts/setup_claude_science.py status`; when it exits 2, ask about the Claude Science core plugin as step 4d of `modes-setup.md` says, and never turn the plugin off without the user's yes.
+- **Claude Code only**: after the scaffold, run `python3 .mycelium/helper.py setup_claude_science status` (`setup_claude_science.py`); when it exits 2, ask about the Claude Science core plugin as step 4d of `modes-setup.md` says, and never turn the plugin off without the user's yes.
 - **Codex only**: Never write versioned cache paths into `.codex/hooks.json`; tell the user to trust all thirteen `mycelium@mycelium` plugin hooks in the Codex desktop app after its first start, then quit and restart Codex.
 
 ### Mode: `ingest`
@@ -57,8 +69,8 @@ case is followed faithfully.
 
 ### Mode: `crystallize`
 - **Trigger**: "crystallize learnings", "review learnings", "extract patterns"
-- **Protocol**: Read `skills/core/references/modes-knowledge.md` (`Mode: crystallize`) and `skills/core/references/skill-generation-guide.md`. Run `python3 skills/core/scripts/detect_recurrence.py --living-dir <path>` to surface clusters (3+ related entries) and draft project conventions in `.living/generated-conventions/[name]/`.
-5. **Promote transferable knowledge**: For patterns that apply beyond the current project, record each with `python3 skills/core/scripts/record_living_entry.py global --domain {domain} --title ... --what ... --evidence ... --when-useful ...` (writes to `~/.mycelium/knowledge/{domain}.md` with `status: unreviewed`). Describe evidence generically: the shared store refuses paths, non-public URLs, and project names. Never append to global files directly.
+- **Protocol**: Read `skills/core/references/modes-knowledge.md` (`Mode: crystallize`) and `skills/core/references/skill-generation-guide.md`. Run `python3 .mycelium/helper.py detect_recurrence --living-dir <path>` to surface clusters (3+ related entries) and draft project conventions in `.living/generated-conventions/[name]/`.
+5. **Promote transferable knowledge**: Follow step 5 of `Mode: crystallize` in `skills/core/references/modes-knowledge.md` via `python3 .mycelium/helper.py record_living_entry global` (generalized evidence only; never append to `~/.mycelium/knowledge/` directly).
 6. Draft project-specific conventions in `.living/generated-conventions/[name]/` with `ORIGIN.md` and ask whether to contribute back.
 
 ### Mode: `crystallize-findings`
@@ -75,7 +87,7 @@ case is followed faithfully.
 
 ### Mode: `recall`
 - **Trigger**: "what do we know about X", "find learnings tagged Y", "fetch entry L-42", "/recall"
-- **Protocol**: Run `python3 skills/core/scripts/recall_lessons.py --living-dir .living/ [--tag T | --term 'text' | --id L-42 | --since YYYY-MM-DD | --follow]` instead of reading whole `.living/` logs. See `skills/core/references/modes-knowledge.md` (`Mode: recall`) for flags and `.living/INDEX.md` tag discovery.
+- **Protocol**: Run `python3 .mycelium/helper.py recall_lessons --living-dir .living/ [--tag T | --term 'text' | --id L-42 | --since YYYY-MM-DD | --follow]` instead of reading whole `.living/` logs. See `skills/core/references/modes-knowledge.md` (`Mode: recall`) for flags and `.living/INDEX.md` tag discovery.
 
 ## Mode: `decision-status`
 - **Trigger**: "which decision is current", "what did we decide about X", "is this decision still binding", or ≥2 `.living/decisions.md` entries on one choice.
@@ -103,19 +115,19 @@ This section is the one full description of what to record after significant wor
 
 The session log the post-action hook names (`.living/log/<date>-<nnn>-<project>.md`) is hook-owned and append-only: append to it; never rewrite it (Stop needs its header). Rewriting it with a whole-file write drops the YAML frontmatter Stop finalizes, and Stop then blocks until the header is restored. The hook appends each analysis run's time, the repo-relative path of the script it ran (never its arguments) and its exit status (`pending (background job)` for a background launch, `unknown` when the host reports none; Claude's failed runs are only in the lineage record); add a one-line note of what the runs showed.
 
-Write `.living/` entries with `python3 skills/core/scripts/record_living_entry.py learning` (or the `decision` or `finding` subcommand; `--help` on each lists its fields): it validates the fields, takes the file lock, and appends without rewriting the file. The templates in `skills/core/templates/` remain the format reference for anything written by hand. Routing: how the tool, pipeline or code behaves goes to `.living/learnings.md`; what the data or analysis showed about the domain goes to `.living/findings/{topic}.md`; a design choice goes to `.living/decisions.md`.
+Write `.living/` entries with `python3 .mycelium/helper.py record_living_entry learning` (or the `decision` or `finding` subcommand; `--help` on each lists its fields): it validates the fields, takes the file lock, and appends without rewriting the file. The templates in `skills/core/templates/` remain the format reference for anything written by hand. Routing: how the tool, pipeline or code behaves goes to `.living/learnings.md`; what the data or analysis showed about the domain goes to `.living/findings/{topic}.md`; a design choice goes to `.living/decisions.md`.
 
 What the criterion covers, as applicable:
 
 1. **Update manifests**: Update the relevant manifest (`ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, etc.) with new/changed entries.
 2. **Update documentation**: Update or create the `UPPER_SNAKE_CASE.md` file in the affected subfolder with current status, key findings, and open questions.
 3. **Log decisions**: If a non-obvious choice was made, append to `.living/decisions.md` using the decision log template. Set `**Status**:`. If the choice replaces an earlier entry, name that entry in `**Supersedes**:` by date and exact heading title, never by a positional `D-N` ID; never edit the earlier entry. If entries on the choice disagree, settle them with `decision-status` first.
-4. **Log learnings**: If something unexpected was learned (gotcha, edge case, failure), append to `.living/learnings.md` using the learning entry template. Set `mitigation_type` (`structural | convention | ambient-awareness`) and `structural_mitigation_candidate` (concrete test/invariant). Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. A candidate that has not shipped does not count; `$mycelium:harden` ships the test and then marks the entry `structural`. **Knowledge promotion**: For transferable learnings, also record with `python3 skills/core/scripts/record_living_entry.py global`, keeping the learnings.md title verbatim (the daily knowledge audit matches promoted learnings to their source by title, ignoring only case and punctuation, so a reworded title is offered again), with a generic `--evidence` and `--when-useful` (it refuses paths, non-public URLs, and project names). Never append to `~/.mycelium/knowledge/` directly.
-5. **Log findings**: For a scientific finding (an empirical observation, a validated or invalidated hypothesis, a quantitative result, or a methodological discovery about the domain; not tooling), record it in `.living/findings/{topic}.md` with the `finding` subcommand, reusing a topic from `.living/findings/INDEX.md` when one fits, and upsert its row in `.living/findings/FINDINGS_REGISTRY.md` with `skills/core/scripts/upsert_table_row.py`.
-6. **Log todos**: Create `todo/[item].md` files as needed and update `todo/TODO_REGISTRY.md` only through `skills/core/scripts/upsert_table_row.py`.
-7. **Validate**: After changing manifests or folder structure, run `skills/core/scripts/validate_structure.py` to confirm the repo still conforms.
+4. **Log learnings**: If something unexpected was learned (gotcha, edge case, failure), append to `.living/learnings.md` using the learning entry template. Set `mitigation_type` (`structural | convention | ambient-awareness`) and `structural_mitigation_candidate` (concrete test/invariant). Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. A candidate that has not shipped does not count; `$mycelium:harden` ships the test and then marks the entry `structural`. **Knowledge promotion**: For transferable learnings, also record with `python3 .mycelium/helper.py record_living_entry global`, keeping the learnings.md title verbatim (the daily knowledge audit matches promoted learnings to their source by title, ignoring only case and punctuation, so a reworded title is offered again), with a generic `--evidence` and `--when-useful` (it refuses paths, non-public URLs, and project names). Never append to `~/.mycelium/knowledge/` directly. <!-- develop-lint: allow copied-rule -->
+5. **Log findings**: For a scientific finding (an empirical observation, a validated or invalidated hypothesis, a quantitative result, or a methodological discovery about the domain; not tooling), record it in `.living/findings/{topic}.md` with the `finding` subcommand, reusing a topic from `.living/findings/INDEX.md` when one fits, and upsert its row in `.living/findings/FINDINGS_REGISTRY.md` with `python3 .mycelium/helper.py upsert_table_row`.
+6. **Log todos**: Create `todo/[item].md` files as needed and update `todo/TODO_REGISTRY.md` only through `python3 .mycelium/helper.py upsert_table_row`.
+7. **Validate**: After changing manifests or folder structure, run `python3 .mycelium/helper.py validate_structure` to confirm the repo still conforms.
 8. **Crystallize conventions**: When three or more learnings share a theme (not on every action): if an equivalent convention exists in `.living/conventions.md`, append `Source:` citations and refine only if materially improved; otherwise add a new convention with `Source:` citations. For each newly cited learning: Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. Do not create near-duplicate conventions. Note whether any active convention packs were helpful or had gaps.
-9. **Update LOG_REGISTRY**: Use `skills/core/scripts/upsert_registry_row.py` with the exact Session ID from the post-action context (`session_id:` in the active session log). Never invent a session ID; if none is known, leave the row to Stop. Replace the filename-stub Summary with a 1-sentence past-tense summary and fill Key Outputs with semicolon-separated concrete artifacts, metrics, or decisions.
+9. **Update LOG_REGISTRY**: Use `python3 .mycelium/helper.py upsert_registry_row` with the exact Session ID from the post-action context (`session_id:` in the active session log). Never invent a session ID; if none is known, leave the row to Stop. Replace the filename-stub Summary with a 1-sentence past-tense summary and fill Key Outputs with semicolon-separated concrete artifacts, metrics, or decisions.
 10. **Write session summary**: Write or update the exact handoff path supplied by the lifecycle hook (`.mycelium/run/<host>/<session-id>/last-session.md` for identified roots; `.mycelium/last-session.md` for legacy hosts) with a cumulative 5-section summary covering ALL work since session start (`git log --since=@<epoch>`, with the session start the post-action context gives, and `git diff --stat`):
 
    ```markdown
