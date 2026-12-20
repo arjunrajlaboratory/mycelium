@@ -509,53 +509,79 @@ def _cleanup_done_note_hashes(
         pass
 
 
+NOTE_SWEEP_MAX_ENTRIES = 128
+NOTE_SWEEP_BUDGET_SECONDS = 0.05
+
+
 def _sweep_stale_note_hashes(
-    state_dir: Path, *, keep: Path | None = None, now: float | None = None
+    state_dir: Path,
+    *,
+    keep: Path | None = None,
+    now: float | None = None,
+    max_entries: int = NOTE_SWEEP_MAX_ENTRIES,
+    deadline: float | None = None,
 ) -> None:
-    """Retire aged note-hash sidecars and temp files under `io/notes/`."""
+    """Retire aged note-hash sidecars and temp files under `io/notes/` within bounded work."""
     io_root = state_dir / "io"
     base = io_root / "notes"
     if not _io_dir_chain_safe(io_root, base):
         return
     now = time.time() if now is None else now
+    scanned = 0
     try:
-        hosts = list(os.scandir(base))
-    except OSError:
-        return
-    for host_entry in hosts:
-        if not host_entry.is_dir(follow_symlinks=False):
-            continue
-        try:
-            sessions = list(os.scandir(host_entry.path))
-        except OSError:
-            continue
-        for session_entry in sessions:
-            if not session_entry.is_dir(follow_symlinks=False):
-                continue
-            try:
-                entries = list(os.scandir(session_entry.path))
-            except OSError:
-                continue
-            for item in entries:
-                path = Path(item.path)
-                if keep is not None and path == keep:
+        with os.scandir(base) as host_iter:
+            for host_entry in host_iter:
+                if scanned >= max_entries or (deadline is not None and time.monotonic() >= deadline):
+                    return
+                if not host_entry.is_dir(follow_symlinks=False):
                     continue
+                scanned += 1
                 try:
-                    info = item.stat(follow_symlinks=False)
+                    with os.scandir(host_entry.path) as session_iter:
+                        for session_entry in session_iter:
+                            if scanned >= max_entries or (
+                                deadline is not None and time.monotonic() >= deadline
+                            ):
+                                return
+                            if not session_entry.is_dir(follow_symlinks=False):
+                                continue
+                            scanned += 1
+                            completed_session = True
+                            try:
+                                with os.scandir(session_entry.path) as item_iter:
+                                    for item in item_iter:
+                                        if scanned >= max_entries or (
+                                            deadline is not None and time.monotonic() >= deadline
+                                        ):
+                                            completed_session = False
+                                            return
+                                        scanned += 1
+                                        path = Path(item.path)
+                                        if keep is not None and path == keep:
+                                            continue
+                                        try:
+                                            info = item.stat(follow_symlinks=False)
+                                        except OSError:
+                                            continue
+                                        if not stat.S_ISREG(info.st_mode):
+                                            continue
+                                        if item.name.startswith(".notes.") or item.name.endswith(".done"):
+                                            if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
+                                                with contextlib.suppress(OSError):
+                                                    os.unlink(path)
+                                        elif item.name.endswith(".json"):
+                                            if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
+                                                with contextlib.suppress(OSError):
+                                                    os.unlink(path)
+                            except OSError:
+                                continue
+                            if completed_session:
+                                with contextlib.suppress(OSError):
+                                    os.rmdir(session_entry.path)
                 except OSError:
                     continue
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                if item.name.startswith(".notes.") or item.name.endswith(".done"):
-                    if now - info.st_mtime >= DONE_SNAPSHOT_MAX_AGE_SECONDS:
-                        with contextlib.suppress(OSError):
-                            os.unlink(path)
-                elif item.name.endswith(".json"):
-                    if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
-                        with contextlib.suppress(OSError):
-                            os.unlink(path)
-            with contextlib.suppress(OSError):
-                os.rmdir(session_entry.path)
+    except OSError:
+        return
 
 
 def read_note_hashes_for_call(
@@ -1663,12 +1689,15 @@ def journal_event(
             floor = max([horizon] + [r.get("floor", 0) for r in records
                                      if r.get("ev") == "floor"])
             # Preserve the newest non-denied unconfirmed background/detached writer
-            # timestamp across compaction so a background child without host task
-            # completion tracking cannot be credited to a later foreground call.
+            # timestamp ONLY for intervals actually discarded by compaction (plus
+            # prior floor timestamps); retained intervals remain in the journal
+            # and transition normally once Post/denial arrives.
             bg_walls = [
                 iv.pre_wall_ns
                 for iv in intervals.values()
-                if is_unconfirmed_background(iv) and type(iv.pre_wall_ns) is int
+                if iv.call not in keep
+                and is_unconfirmed_background(iv)
+                and type(iv.pre_wall_ns) is int
             ] + [
                 r[k]
                 for r in records
@@ -6049,10 +6078,17 @@ def sweep_stale_snapshots(
     swept = 0
     io_root = state_dir / "io"
     keep_notes = _note_hashes_for_snap(keep, io_root=io_root) if keep is not None else None
+    note_deadline = time.monotonic() + NOTE_SWEEP_BUDGET_SECONDS
     try:
         hosts = list(os.scandir(base))
     except OSError:
-        _sweep_stale_note_hashes(state_dir, keep=keep_notes, now=now)
+        _sweep_stale_note_hashes(
+            state_dir,
+            keep=keep_notes,
+            now=now,
+            max_entries=NOTE_SWEEP_MAX_ENTRIES,
+            deadline=note_deadline,
+        )
         return 0
     for host_entry in hosts:
         if not host_entry.is_dir(follow_symlinks=False):
@@ -6201,7 +6237,13 @@ def sweep_stale_snapshots(
                     continue
             with contextlib.suppress(OSError):
                 os.rmdir(session_entry.path)  # only succeeds when empty
-    _sweep_stale_note_hashes(state_dir, keep=keep_notes, now=now)
+    _sweep_stale_note_hashes(
+        state_dir,
+        keep=keep_notes,
+        now=now,
+        max_entries=NOTE_SWEEP_MAX_ENTRIES,
+        deadline=note_deadline,
+    )
     _sweep_temp_files(state_dir / "io", now)
     with contextlib.suppress(OSError):
         _retry_pending_owner_dead(state_dir)

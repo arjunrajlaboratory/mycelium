@@ -70,6 +70,7 @@ def test_allowlist_scripts_exist_and_dispatcher_is_in_static_inventory() -> None
 
 def test_launcher_dispatches_allowlisted_helpers_and_rejects_unlisted(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
     launcher = repo / ".mycelium" / "helper.py"
     assert launcher.read_bytes() == mh.LAUNCHER_SHIM_BYTES
 
@@ -407,89 +408,40 @@ def test_helper_fallback_scan_stays_linear_on_repeated_quoted_args(tmp_path: Pat
     assert safe_proc.returncode == 1, safe_proc.stderr
 
 
-def test_lineage_index_wrapper_proof_accepts_verified_launcher_and_rejects_tampered(
-    tmp_path: Path,
-) -> None:
-    """Shared contract: DVC wrappers exporting via verified `.mycelium/helper.py` remain joinable
-    through production `li.load()` (with string `self.root_real`) respecting launch cwd,
-    while unverified dispatchers and mismatched subdirs fail closed."""
-    import hashlib
-    import lineage_index as li
-
+def test_health_reopen_does_not_overwrite_tampered_helper_launcher(tmp_path: Path) -> None:
+    """PostToolUse reopens (`source='reopen'`) must NOT run `seed:helper` and overwrite
+    a modified `.mycelium/helper.py` before `--append-to` extraction runs, whereas a real
+    `SessionStart` (`source='startup'`) repairs a drifted managed launcher."""
     repo = _make_repo(tmp_path)
-    wrapper_text = (
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "dvc repro dvc.yaml\n"
-        "python3 .mycelium/helper.py export_declared_steps dvc\n"
-    )
-    assert li._wrapper_runs_tool(
-        wrapper_text, "run.sh", "dvc", "dvc.yaml", repo_root=repo
-    ) is True
-    # Exercise production Index._event_wrapper_ran_tool() where self.root_real is a str.
-    (repo / "run.sh").write_text(wrapper_text, encoding="utf-8")
-    wrapper_sha = hashlib.sha256(wrapper_text.encode("utf-8")).hexdigest()
-    idx = li.load(repo, write=False)
-    base_ev = {
-        "script": "run.sh",
-        "script_sha256": wrapper_sha,
-        "script_sha256_origin": "pre-run-proven",
-        "call_isolation": "single-stage",
-        "cwd": str(repo),
-        "step": {"argv": []},
-    }
-    assert idx._event_wrapper_ran_tool(base_ev, "dvc", "dvc.yaml") is True
-    # Same wrapper launched from a subdirectory (`cd analysis && bash ../run.sh`) must NOT
-    # resolve relative `.mycelium/helper.py` or `dvc.yaml` against the repository root.
-    assert idx._event_wrapper_ran_tool(
-        {**base_ev, "cwd": str(repo / "analysis")}, "dvc", "dvc.yaml"
-    ) is False
-    # Unknown launch cwd (`cwd: None`) fails closed.
-    assert idx._event_wrapper_ran_tool(
-        {**base_ev, "cwd": None}, "dvc", "dvc.yaml"
-    ) is False
-    # Wrapper launched from `analysis/` using `../.mycelium/helper.py` verifies cleanly.
-    sub_wrapper = (
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "dvc repro dvc.yaml\n"
-        "python3 ../.mycelium/helper.py export_declared_steps dvc\n"
-    )
-    (repo / "analysis" / "run.sh").write_text(sub_wrapper, encoding="utf-8")
-    sub_sha = hashlib.sha256(sub_wrapper.encode("utf-8")).hexdigest()
-    assert idx._event_wrapper_ran_tool(
-        {
-            **base_ev,
-            "script": "analysis/run.sh",
-            "script_sha256": sub_sha,
-            "cwd": str(repo / "analysis"),
-        },
-        "dvc",
-        "analysis/dvc.yaml",
-    ) is True
-    # Unverified local mycelium_helper.py path (not under a verified plugin root) fails closed.
-    fake_wrapper = wrapper_text.replace(
-        ".mycelium/helper.py", "./skills/core/scripts/mycelium_helper.py"
-    )
-    assert li._wrapper_runs_tool(
-        fake_wrapper, "run.sh", "dvc", "dvc.yaml", repo_root=repo
-    ) is False
-    # Tampered launcher must fail closed.
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
     launcher = repo / ".mycelium" / "helper.py"
-    launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES + b"# tampered\n")
-    assert li._wrapper_runs_tool(
-        wrapper_text, "run.sh", "dvc", "dvc.yaml", repo_root=repo
-    ) is False
-    # Wrong tool (snakemake) or --help must fail closed even with a verified launcher.
-    launcher.write_bytes(mh.LAUNCHER_SHIM_BYTES)
-    assert li._wrapper_runs_tool(
-        wrapper_text.replace(" dvc\n", " --help\n"),
-        "run.sh", "dvc", "dvc.yaml", repo_root=repo,
-    ) is False
-    assert li._wrapper_runs_tool(
-        wrapper_text.replace(" dvc\n", " snakemake\n"),
-        "run.sh", "dvc", "dvc.yaml", repo_root=repo,
-    ) is False
+    tampered = mh.LAUNCHER_SHIM_BYTES + b"\n# modified after SessionStart\n"
+    launcher.write_bytes(tampered)
+
+    reopen_payload = json.dumps({"cwd": str(repo), "session_id": "sid-reopen", "source": "reopen"})
+    bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+    res_reopen = subprocess.run(
+        [bash_bin, str(HOOKS_DIR / "mycelium-health.sh")],
+        input=reopen_payload,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_reopen.returncode == 0, res_reopen.stderr
+    assert launcher.read_bytes() == tampered
+
+    startup_payload = json.dumps({"cwd": str(repo), "session_id": "sid-startup", "source": "startup"})
+    res_startup = subprocess.run(
+        [bash_bin, str(HOOKS_DIR / "mycelium-health.sh")],
+        input=startup_payload,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_startup.returncode == 0, res_startup.stderr
+    assert launcher.read_bytes() == mh.LAUNCHER_SHIM_BYTES
 
 
 def test_session_start_succeeds_even_if_helper_module_is_missing(tmp_path: Path) -> None:

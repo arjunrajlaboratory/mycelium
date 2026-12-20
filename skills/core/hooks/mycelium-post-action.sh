@@ -287,7 +287,7 @@ DVC_Q="[\"']"
 DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
 DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:];&|()]|$)'
 DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
-EXPORT_LAUNCHER_RE='(helper|mycelium_helper)\.py["'\'']?[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+[^[:space:];&|()]+|=[^[:space:];&|()]+)[[:space:]]+)?dvc([[:space:];&|()<>]|$)'
+EXPORT_LAUNCHER_RE='(^|[;&|][[:space:]]*)([^[:space:];&|()]*[/])?python3?[[:space:]]+["'\'']?[^[:space:];&|()"'\'']*(helper|mycelium_helper)\.py["'\'']?[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+[^[:space:];&|()]+|=[^[:space:];&|()]+)[[:space:]]+)?dvc([[:space:]]+[0-9]*[<>][^[:space:];&|()]*)*([[:space:]]*([;&|]|$))'
 if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
   && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE \
   && "$COMMAND" != *export_declared_steps.py* \

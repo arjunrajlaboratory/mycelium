@@ -1036,3 +1036,105 @@ def test_note_evidence_rejects_detached_writers_and_tracks_eligible_subproject_n
     assert changes.notes_during_bash(
         root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), session_baseline_path=proj_a_bl
     )
+
+    # 3. A retained background interval that triggers journal compaction must NOT be baked
+    #    into `floor.unconfirmed_bg_wall_ns`; once denied, later foreground recovery succeeds.
+    root_ret = tmp_path / "repo-bg-retained"
+    state_ret = root_ret / ".mycelium"
+    (root_ret / ".living").mkdir(parents=True)
+    state_ret.mkdir(parents=True)
+    (root_ret / ".living" / "learnings.md").write_text("v1\n", encoding="utf-8")
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 4)
+    for i in range(4):
+        io.pre(state_ret, host="claude", session="s1", call_id=f"c-pad-{i}", tool="Bash", snapshot=True, repo_root=root_ret, command_checked=True)
+        io.post(state_ret, host="claude", session="s1", call_id=f"c-pad-{i}", tool="Bash", repo_root=root_ret, outcome="success")
+    # Background Pre triggers compaction while itself being retained (`open`).
+    io.pre(
+        state_ret, host="claude", session="s1", call_id="c-bg-ret", tool="Bash",
+        snapshot=True, repo_root=root_ret, background=True, detached=False, command_checked=True,
+    )
+    recs_ret, _ = io._read_journal_strict(io.journal_path(state_ret))
+    floors_ret = [r for r in recs_ret if r.get("ev") == "floor"]
+    assert floors_ret and all("unconfirmed_bg_wall_ns" not in r for r in floors_ret), floors_ret
+    # Deny that retained background call: it never ran, so subsequent foreground recovery succeeds.
+    refusal_tx = tmp_path / "refusal-tx.jsonl"
+    refusal_tx.write_text(
+        _json.dumps(
+            {
+                "type": "user",
+                "sessionId": "s1",
+                "isSidechain": False,
+                "permissionDecision": {"decision": "reject", "source": "config"},
+                "toolDenialKind": "user-rejected",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "c-bg-ret",
+                            "is_error": True,
+                            "content": "The user doesn't want to proceed with this tool use.",
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert io.close_denied(state_ret, host="claude", session="s1", transcript=str(refusal_tx)) == ["c-bg-ret"]
+    io.pre(
+        state_ret, host="claude", session="s1", call_id="c-fg-ok", tool="Bash",
+        snapshot=True, repo_root=root_ret, command_checked=True,
+    )
+    (root_ret / ".living" / "learnings.md").write_text("v2 after denied bg\n", encoding="utf-8")
+    assert changes.notes_during_bash(root_ret, "claude", "s1", "c-fg-ok")
+
+    # 4. Special baseline files (e.g. a stale FIFO with no writer) must never block recovery:
+    #    skipped completely when no nested roots apply, and rejected non-blockingly when nested.
+    fifo_bl = state_ret / "fifo-baseline.json"
+    os.mkfifo(fifo_bl)
+    assert changes.notes_during_bash(
+        root_ret, "claude", "s1", "c-fg-ok", baseline_path=fifo_bl
+    )
+    # With an eligible nested root, the FIFO baseline fails closed without blocking.
+    assert not changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), baseline_path=fifo_bl
+    )
+
+    # 5. Nested root matching uses filesystem identity (same_file) while keeping Pre spelling.
+    sidecar_sub = io.note_hashes_path(state_sub, "claude", "s1", "c-sub")
+    sc_data = _json.loads(sidecar_sub.read_text(encoding="utf-8"))
+    # Rewrite baseline's nested_living_roots spelling to upper-case alias & confirm same_file match.
+    alias_bl = state_sub / "alias-baseline.json"
+    bl_data = _json.loads(proj_a_bl.read_text(encoding="utf-8"))
+    bl_data["nested_living_roots"] = ["PROJ_A_ALIAS"]
+    alias_bl.write_text(_json.dumps(bl_data), encoding="utf-8")
+    import mycelium_guards as _mg
+    real_same = _mg.same_file
+    monkeypatch.setattr(
+        _mg,
+        "same_file",
+        lambda a, b: True
+        if {Path(a).name, Path(b).name} == {"proj_a", "PROJ_A_ALIAS"}
+        else real_same(a, b),
+    )
+    assert changes.notes_during_bash(
+        root_sub, "claude", "s1", "c-sub", session_dirs=(proj_a_dir,), baseline_path=alias_bl
+    )
+    monkeypatch.setattr(_mg, "same_file", real_same)
+    assert sc_data["nested_roots"] == ["proj_a"]
+
+    # 6. Bounded note-sidecar sweep respects max_entries instead of scanning unbounded files.
+    state_sweep = tmp_path / "repo-sweep" / ".mycelium"
+    notes_sess = state_sweep / "io" / "notes" / "claude" / "s-many"
+    notes_sess.mkdir(parents=True, exist_ok=True)
+    stale_t = time.time() - io.DONE_SNAPSHOT_MAX_AGE_SECONDS - 600
+    for i in range(15):
+        p = notes_sess / f"c-{i}.json.done"
+        p.write_text("{}", encoding="utf-8")
+        os.utime(p, (stale_t, stale_t))
+    io._sweep_stale_note_hashes(state_sweep, max_entries=5)
+    remaining = list(notes_sess.glob("*.json.done"))
+    # Host dir (1) + session dir (1) + 3 files = 5 scanned -> 12 remain untouched.
+    assert len(remaining) == 12, len(remaining)

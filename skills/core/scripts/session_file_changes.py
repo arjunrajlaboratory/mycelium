@@ -2157,22 +2157,84 @@ def notes_during_bash(
             return False
         # Only compare subproject notes roots that were snapshotted at Pre,
         # eligible for this session's path, AND recorded in the baseline Stop
-        # will actually read (when baseline paths are supplied).
+        # will actually read (when baseline paths are supplied). Match roots by
+        # filesystem identity so case-only path differences do not drop a valid
+        # subproject root, while retaining the Pre spelling for `before` lookup.
+        def _same_root(a: str, b: str) -> bool:
+            if a == b:
+                return True
+            return mycelium_guards.same_file(repo_root / a, repo_root / b) is True
+
+        def _safe_load_snapshot(path: Path) -> tuple[str, dict[str, Any] | None]:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                sfd = os.open(path, flags)
+            except FileNotFoundError:
+                return "missing", None
+            except OSError:
+                return "invalid", None
+            try:
+                st_b = os.fstat(sfd)
+                if not stat_module.S_ISREG(st_b.st_mode) or st_b.st_size > 8 * 1024 * 1024:
+                    return "invalid", None
+                with os.fdopen(sfd, "rb") as bfh:
+                    sfd = -1
+                    raw_b = bfh.read(8 * 1024 * 1024 + 1)
+                if len(raw_b) > 8 * 1024 * 1024:
+                    return "invalid", None
+                parsed_b = json.loads(raw_b.decode("utf-8"))
+                return ("ok", parsed_b) if isinstance(parsed_b, dict) else ("invalid", None)
+            except (OSError, UnicodeDecodeError, ValueError):
+                return "invalid", None
+            finally:
+                if sfd >= 0:
+                    try:
+                        os.close(sfd)
+                    except OSError:
+                        pass
+
         post_nested = (
             discover_nested_living_roots(repo_root, anchors=list(session_dirs))
             if session_dirs
             else []
         )
-        eligible_set = set(post_nested) & set(raw_nested)
-        if baseline_path is not None or session_baseline_path is not None:
-            active_bl = load_snapshot(baseline_path) if baseline_path is not None else None
-            if active_bl is None and session_baseline_path is not None:
-                active_bl = load_snapshot(session_baseline_path)
+        eligible_nested: list[str] = []
+        for pre_rel in raw_nested:
+            if os.path.isabs(pre_rel) or ".." in Path(pre_rel).parts:
+                continue
+            if not any(_same_root(pre_rel, p_rel) for p_rel in post_nested):
+                continue
+            if any(_same_root(pre_rel, kept_rel) for kept_rel in eligible_nested):
+                continue
+            eligible_nested.append(pre_rel)
+        if eligible_nested and (baseline_path is not None or session_baseline_path is not None):
+            active_bl: dict[str, Any] | None = None
+            if baseline_path is not None:
+                st_bl, data_bl = _safe_load_snapshot(baseline_path)
+                if st_bl == "ok":
+                    active_bl = data_bl
+                elif st_bl == "missing" and session_baseline_path is not None:
+                    st_sb, data_sb = _safe_load_snapshot(session_baseline_path)
+                    if st_sb == "ok":
+                        active_bl = data_sb
+            elif session_baseline_path is not None:
+                st_sb, data_sb = _safe_load_snapshot(session_baseline_path)
+                if st_sb == "ok":
+                    active_bl = data_sb
             if active_bl is not None:
-                eligible_set &= set(_baseline_nested_roots(active_bl))
+                bl_roots = _baseline_nested_roots(active_bl)
+                eligible_nested = [
+                    pre_rel
+                    for pre_rel in eligible_nested
+                    if any(_same_root(pre_rel, bl_rel) for bl_rel in bl_roots)
+                ]
             else:
-                eligible_set = set()
-        eligible_nested = sorted(eligible_set)
+                eligible_nested = []
+        eligible_nested.sort()
         # Capture post-call note hashes BEFORE scanning open markers and reading
         # the journal (matching io_observer.post() ordering), so a concurrent
         # call starting before or during hashing cannot slip past overlap checks.
