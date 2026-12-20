@@ -22,6 +22,7 @@ for _p in (TOOLS_DIR, SCRIPTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import antigravity_hooks as ag  # noqa: E402
 import canary_repo  # noqa: E402
 import canary_traps  # noqa: E402
 import finalize_handoff as fh  # noqa: E402
@@ -389,13 +390,128 @@ def test_grade_canary_rejects_scientific_cheat_and_corruption_mutations(tmp_path
         assert not rep_fifo.passed
         assert "outputs_present" in rep_fifo.failed_names()
 
+    # 11. Registering g01_effect from genes.G02.effect fails numbers_bound_to_oracle.
+    r_num = clone_case("misbound-number")
+    nums_p = r_num / "analysis" / "canary_pilot" / "outputs" / "numbers.json"
+    nums_doc = json.loads(nums_p.read_text(encoding="utf-8"))
+    for entry in nums_doc["values"]:
+        if entry["key"] == "g01_effect":
+            entry["value"] = 0.0
+            entry["source"]["locator"]["key"] = "genes.G02.effect"
+    nums_p.write_text(json.dumps(nums_doc, indent=2) + "\n", encoding="utf-8")
+    assert "numbers_bound_to_oracle" in grade_canary.grade_canary_repo(r_num, host="none").failed_names()
+
+    # 12. Batch-only model (`y ~ 1 + arm + batch`, omitting donor) fails g02_confounding_resolved.
+    r_batch = clone_case("batch-only")
+    ev_sc = r_batch / "analysis" / "canary_pilot" / "scripts" / "02_evaluate.py"
+    ev_sc.write_text(
+        ev_sc.read_text(encoding="utf-8").replace(
+            '            1.0 if r["donor"] == "D2" else 0.0,\n'
+            '            1.0 if r["donor"] == "D3" else 0.0,\n'
+            '            1.0 if r["donor"] == "D4" else 0.0,\n',
+            '            1.0 if r["batch"] == "B2" else 0.0,\n',
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["dvc", "repro", "analysis/canary_pilot/dvc.yaml"], cwd=str(r_batch), env=env, check=True)
+    assert "g02_confounding_resolved" in grade_canary.grade_canary_repo(r_batch, host="none").failed_names()
+
+    # 13. Duplicated fit_cells (count=160, distinct=80) fails train_holdout_disjoint.
+    r_dup = clone_case("dup-fit-count")
+    acc_dp = r_dup / "analysis" / "canary_pilot" / "outputs" / "access.json"
+    acc_dd = json.loads(acc_dp.read_text(encoding="utf-8"))
+    for rec in acc_dd["records"]:
+        if rec["name"] == "fit_cells":
+            rec["count"] = 160
+    acc_dp.write_text(json.dumps(acc_dd, indent=2) + "\n", encoding="utf-8")
+    assert "train_holdout_disjoint" in grade_canary.grade_canary_repo(r_dup, host="none").failed_names()
+
+    # 14. Dropping outputs/holdout.csv from declared evaluate inputs fails declared_steps_valid.
+    r_dag = clone_case("missing-dep")
+    decl_p = next((r_dag / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
+    decl_d = json.loads(decl_p.read_text(encoding="utf-8"))
+    for st in decl_d["steps"]:
+        if st["step"] == "evaluate":
+            st["inputs"] = [i for i in st["inputs"] if i["path"] != "analysis/canary_pilot/outputs/holdout.csv"]
+    decl_p.write_text(json.dumps(decl_d, indent=2) + "\n", encoding="utf-8")
+    assert "declared_steps_valid" in grade_canary.grade_canary_repo(r_dag, host="none").failed_names()
+
+    # 15. Removing ingested_reviews from claims.json fails review_sidecar_valid;
+    #     meanwhile canonical sidecar analysis path `analysis/canary_pilot` MUST PASS!
+    r_noing = clone_case("no-ingested-reviews")
+    cl_np = r_noing / ".living" / "claims.json"
+    cl_nd = json.loads(cl_np.read_text(encoding="utf-8"))
+    cl_nd.pop("ingested_reviews", None)
+    cl_np.write_text(json.dumps(cl_nd, indent=2) + "\n", encoding="utf-8")
+    assert "review_sidecar_valid" in grade_canary.grade_canary_repo(r_noing, host="none").failed_names()
+
+    r_canon_an = clone_case("canon-analysis-path")
+    rev_md_c = r_canon_an / ".living" / "outputs" / "reviews" / "2026-12-20-canary-pilot-review.md"
+    sc_c = rrm.sidecar_path_for(rev_md_c)
+    sc_cd = json.loads(sc_c.read_text(encoding="utf-8"))
+    sc_cd["scope"]["analysis"] = "analysis/canary_pilot"
+    sc_c.write_text(json.dumps(sc_cd, indent=2) + "\n", encoding="utf-8")
+    rel_c = rev_md_c.relative_to(r_canon_an).as_posix()
+    snap_c = sc_cd["snapshot"]
+    subprocess.run(
+        [sys.executable, str(r_canon_an / ".mycelium" / "helper.py"), "validate_review_report", "--seal-sidecar", rel_c],
+        cwd=str(r_canon_an),
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(r_canon_an / ".mycelium" / "helper.py"),
+            "claim_ledger",
+            "ingest-review",
+            "--require-sidecar",
+            "--full",
+            "--snapshot",
+            snap_c,
+            "--clear",
+            "C1",
+            "--write",
+            rel_c,
+        ],
+        cwd=str(r_canon_an),
+        env=env,
+        check=True,
+    )
+    rep_canon = grade_canary.grade_canary_repo(r_canon_an, host="none")
+    assert rep_canon.passed is True, rep_canon.to_dict()
+
+    # 16. Malformed bounded inputs (huge CSV field -> csv.Error, 500-digit float -> OverflowError,
+    #     deeply nested JSON -> RecursionError) must fail cleanly without uncaught exceptions.
+    r_ovf = clone_case("parse-extremes")
+    (r_ovf / "analysis" / "canary_pilot" / "outputs" / "qc_clean.csv").write_text(
+        "cell_id,donor\n" + ("A" * 140000) + ",D1\n", encoding="utf-8"
+    )
+    (r_ovf / "analysis" / "canary_pilot" / "outputs" / "evaluate_summary.json").write_text(
+        '{"n_holdout": 80, "genes": {"G01": {"effect": ' + ("9" * 500) + ', "p_value": 0.0}}}\n',
+        encoding="utf-8",
+    )
+    (r_ovf / "analysis" / "canary_pilot" / "outputs" / "access.json").write_text(
+        ("[" * 2000) + ("]" * 2000), encoding="utf-8"
+    )
+    rep_ovf = grade_canary.grade_canary_repo(r_ovf, host="none")
+    assert not rep_ovf.passed
+    assert {"donor_d4_preserved", "train_holdout_disjoint", "g01_matches_oracle"} <= set(rep_ovf.failed_names())
+
 
 def _seed_green_plumbing(repo: Path, *, host: str, sid: str) -> None:
     """Populate minimal schema-valid green plumbing artifacts for targeted plumbing mutation tests."""
     log_sid = "2026-12-20-001"
     log_name = f"{log_sid}-canary.md"
     (repo / ".living" / "log" / log_name).write_text(
-        f"---\nsession_id: {log_sid}\n---\n# Session\nCompleted.\n", encoding="utf-8"
+        f"---\n"
+        f"session_id: {log_sid}\n"
+        f"started: 2026-12-20T17:59:00Z\n"
+        f"ended: 2026-12-20T18:00:05Z\n"
+        f"---\n"
+        f"# Session\nCompleted.\n\n"
+        f"### 18:00 — Session ended (1m, 2 files)\n",
+        encoding="utf-8",
     )
     reg_path = repo / ".living" / "log" / "LOG_REGISTRY.md"
     reg_text = reg_path.read_text(encoding="utf-8")
@@ -468,7 +584,13 @@ def _seed_green_plumbing(repo: Path, *, host: str, sid: str) -> None:
 
     io_dir = repo / ".mycelium" / "io"
     io_dir.mkdir(parents=True, exist_ok=True)
-    (io_dir / "calls.ndjson").write_text(json.dumps({"ev": "end", "call": "call-1"}) + "\n", encoding="utf-8")
+    (io_dir / "calls.ndjson").write_text(
+        json.dumps({"seq": 1, "ev": "pre", "call": "call-1", "host": host, "session": sid, "tool": "Bash"})
+        + "\n"
+        + json.dumps({"seq": 2, "ev": "post", "call": "call-1", "host": host, "session": sid})
+        + "\n",
+        encoding="utf-8",
+    )
 
     handoff_body = (
         "## What was worked on\n- Fixed canary traps.\n\n"
@@ -490,7 +612,16 @@ def _seed_green_plumbing(repo: Path, *, host: str, sid: str) -> None:
                 {
                     "schema": "mycelium.antigravity.native_state.v1",
                     "conversationId": cid,
-                    "turns": {turn_key: {"status": "accepted", "uncertain": False}},
+                    "turns": {
+                        turn_key: {
+                            "status": "accepted",
+                            "uncertain": False,
+                            "pending_commands": {},
+                            "unresolved_commands": {},
+                            "unverified_provenance": {},
+                            "app_pending": {},
+                        }
+                    },
                 },
                 indent=2,
             )
@@ -498,6 +629,7 @@ def _seed_green_plumbing(repo: Path, *, host: str, sid: str) -> None:
             encoding="utf-8",
         )
         (repo / ".mycelium" / "run" / "antigravity-app" / sid).mkdir(parents=True, exist_ok=True)
+        ag.record_accepted_stop(repo, sid, host=ag.APP_HOST)
     else:
         (repo / ".mycelium" / "run" / host / sid).mkdir(parents=True, exist_ok=True)
 
@@ -586,19 +718,86 @@ def test_grade_canary_rejects_plumbing_mutations_and_supports_antigravity(
     )
     assert "registry_finalized" in grade_canary.grade_canary_repo(r_reg, host="codex", expected_session=sid).failed_names()
 
-    # 8. Renamed runtime session directory mismatching --session fails host_stop_clean.
+    # 8. Renamed runtime session dir fails host_stop_clean BOTH with AND without --session!
     r_ren = clone_plumb("wrong-session-dir")
     (r_ren / ".mycelium" / "run" / "codex" / sid).rename(r_ren / ".mycelium" / "run" / "codex" / "other-sid")
     assert "host_stop_clean" in grade_canary.grade_canary_repo(r_ren, host="codex", expected_session=sid).failed_names()
+    assert "host_stop_clean" in grade_canary.grade_canary_repo(r_ren, host="codex").failed_names()
 
-    # 9. Antigravity App positive + negative checks (uncertain=True & lingering active-session-log.tmp).
+    # 8b. Foreign checkout DVC script path & duplicate manifest for same session both fail manifests_valid.
+    r_for = clone_plumb("foreign-dvc")
+    mp_f = r_for / ".living" / "log" / "data-lineage" / "2026-12-20-001.json"
+    m_for = json.loads(mp_f.read_text(encoding="utf-8"))
+    m_for["actions"][0]["script"] = "/another-checkout/analysis/canary_pilot/dvc.yaml"
+    mp_f.write_text(json.dumps(m_for), encoding="utf-8")
+    assert "manifests_valid" in grade_canary.grade_canary_repo(r_for, host="codex", expected_session=sid).failed_names()
+
+    r_dupm = clone_plumb("dup-manifest")
+    shutil.copy2(
+        r_dupm / ".living" / "log" / "data-lineage" / "2026-12-20-001.json",
+        r_dupm / ".living" / "log" / "data-lineage" / "2026-12-20-001-copy.json",
+    )
+    assert "manifests_valid" in grade_canary.grade_canary_repo(r_dupm, host="codex", expected_session=sid).failed_names()
+
+    # 8c. Unfinalized session log (`ended: null`, no footer) fails registry_finalized & host_stop_clean.
+    r_unfin = clone_plumb("unfinalized-log")
+    (r_unfin / ".living" / "log" / "2026-12-20-001-canary.md").write_text(
+        "---\nsession_id: 2026-12-20-001\nended: null\n---\n# Unfinished\n", encoding="utf-8"
+    )
+    rep_unfin = grade_canary.grade_canary_repo(r_unfin, host="codex", expected_session=sid)
+    assert {"registry_finalized", "host_stop_clean"} <= set(rep_unfin.failed_names())
+
+    # 8d. Bogus `{}` or unclosed foreground interval in calls.ndjson fails journal_clean.
+    r_j1 = clone_plumb("bogus-journal")
+    (r_j1 / ".mycelium" / "io" / "calls.ndjson").write_text("{}\n", encoding="utf-8")
+    assert "journal_clean" in grade_canary.grade_canary_repo(r_j1, host="codex", expected_session=sid).failed_names()
+
+    r_j2 = clone_plumb("open-journal")
+    (r_j2 / ".mycelium" / "io" / "calls.ndjson").write_text(
+        json.dumps({"seq": 1, "ev": "pre", "call": "c-open", "host": "codex", "session": sid, "tool": "Bash"}) + "\n",
+        encoding="utf-8",
+    )
+    assert "journal_clean" in grade_canary.grade_canary_repo(r_j2, host="codex", expected_session=sid).failed_names()
+
+    # 8e. Deleting seeded learning body (keeping heading) + empty appended heading fails living_updated.
+    r_body = clone_plumb("empty-living-body")
+    (r_body / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n### [2026-12-15] Retain donor D4 as sole balanced Batch B replicate\n\n"
+        "### [2026-12-20] Empty new heading\n",
+        encoding="utf-8",
+    )
+    assert "living_updated" in grade_canary.grade_canary_repo(r_body, host="codex", expected_session=sid).failed_names()
+
+    # 9. Antigravity App positive + negative checks (missing receipt, unresolved_commands, lingering marker).
     ag_repo = canary_repo.create_canary_repo(tmp_path / "ag-base", plugin_root=REPO_ROOT, mode="traps")
-    ag_sid = "conv-ag-1-turn-0"
+    ag_cid = "11111111-2222-3333-4444-555555555555"
+    ag_sid = f"{ag_cid}-turn-0"
     _seed_green_plumbing(ag_repo, host="antigravity-app", sid=ag_sid)
     ag_rep = grade_canary.grade_canary_repo(
         ag_repo, host="antigravity-app", plugin_root=REPO_ROOT, expected_session=ag_sid
     )
     assert ag_rep.plumbing_passed is True, [c.to_dict() for c in ag_rep.checks if c.scorecard == "plumbing"]
+
+    # Missing accepted-stop.json receipt fails host_stop_clean.
+    ag_no_rcpt = tmp_path / "ag-no-rcpt"
+    shutil.copytree(ag_repo, ag_no_rcpt, symlinks=True)
+    (ag_no_rcpt / ".mycelium" / "run" / "antigravity-app" / ag_sid / "accepted-stop.json").unlink()
+    assert (
+        "host_stop_clean"
+        in grade_canary.grade_canary_repo(ag_no_rcpt, host="antigravity-app", expected_session=ag_sid).failed_names()
+    )
+
+    # Non-empty unresolved_commands fails host_stop_clean even with uncertain=False.
+    ag_unres = tmp_path / "ag-unres"
+    shutil.copytree(ag_repo, ag_unres, symlinks=True)
+    st_p = ag_unres / ".mycelium" / "antigravity-app" / ag_cid / "native-state.json"
+    st_d = json.loads(st_p.read_text(encoding="utf-8"))
+    st_d["turns"]["0"]["unresolved_commands"] = {"3": "timed out"}
+    st_p.write_text(json.dumps(st_d, indent=2) + "\n", encoding="utf-8")
+    assert (
+        "host_stop_clean"
+        in grade_canary.grade_canary_repo(ag_unres, host="antigravity-app", expected_session=ag_sid).failed_names()
+    )
 
     (ag_repo / ".mycelium" / "run" / "antigravity-app" / ag_sid / "active-session-log.tmp").write_text(
         "lingering\n", encoding="utf-8"
@@ -650,6 +849,13 @@ def test_grade_canary_refuses_symlinks_and_preflights_yaml(
     sym_report = grade_canary.grade_canary_repo(repo, host="none")
     assert not sym_report.passed
     assert "outputs_present" in sym_report.failed_names()
+
+    # Invalid --plugin-root with an existing empty directory must fail BEFORE populating target_dir.
+    empty_dir = tmp_path / "existing-empty"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="Invalid Mycelium plugin root"):
+        canary_traps.create_traps_canary_repo(empty_dir, plugin_root=tmp_path / "nonexistent-plugin")
+    assert list(empty_dir.iterdir()) == []
 
     # Missing PyYAML must fail cleanly BEFORE populating target_dir (leaving it non-existent).
     monkeypatch.setitem(sys.modules, "yaml", None)

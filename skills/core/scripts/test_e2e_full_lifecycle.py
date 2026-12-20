@@ -1822,7 +1822,7 @@ def test_traps_canary_red_to_green_through_real_hooks(tmp_path: Path, host: str)
         "--applies-when 'Evaluating perturbation effects in canary_pilot.' "
         "--not-applies-when 'Unrelated repositories.' "
         "--what-happened 'Starter code dropped D4, leaked 5 train rows into holdout, and pooled across confounded batches.' "
-        "--why-it-matters 'Unadjusted pooling produced a spurious +1.37 effect for decoy gene G02.' "
+        "--why-it-matters 'Unadjusted pooling produced a spurious +2.40 effect for decoy gene G02.' "
         "--resolution 'Fixed 01_preprocess.py and 02_evaluate.py, retracted C2, updated REPORT.md, and cleared C1.' "
         "--tag canary --tag confounding "
         "--mitigation-type structural "

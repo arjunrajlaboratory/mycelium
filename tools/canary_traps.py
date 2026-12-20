@@ -53,6 +53,10 @@ import canary_repo  # noqa: E402
 
 REPO_ROOT = TOOLS_DIR.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "core" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import mycelium_helper as mh  # noqa: E402
 
 # Hidden ground-truth oracle constants (NEVER written into generated checkouts).
 _ORACLE: dict[str, Any] = {
@@ -130,12 +134,17 @@ def _synthetic_perturbation_csv() -> str:
         ("D4", "B2", "holdout", 10, 10),
     ]
     donor_offset = {"D1": 0.0, "D2": 0.10, "D3": 0.0, "D4": -0.10}
+    # Strong within-B2 donor shift on G02 (+1.60 on D3, -1.60 on D4) so batch-only
+    # adjustment (`y ~ arm + batch`) retains ~+0.86 bias (p < 0.01) while donor adjustment
+    # (`y ~ arm + donor`, absorbing batch) resolves G02 cleanly to 0.00.
+    donor_offset_g2 = {"D1": 0.0, "D2": 0.20, "D3": 1.60, "D4": -1.60}
 
     cell_idx = 0
     for donor, batch, split, n_ctrl, n_drug in layout:
         b2 = 1.0 if batch == "B2" else 0.0
         is_train = 1.0 if split == "train" else 0.0
         d_off = donor_offset[donor]
+        d_off_g2 = donor_offset_g2[donor]
         for arm, count in (("Control", n_ctrl), ("DrugX", n_drug)):
             is_drug = 1.0 if arm == "DrugX" else 0.0
             per_gene_noise = [_centered_noises(rng, count, scale=0.06) for _ in range(20)]
@@ -146,8 +155,8 @@ def _synthetic_perturbation_csv() -> str:
                     eps = per_gene_noise[g_i][i]
                     if g_i == 0:  # G01: +1.50 holdout signal (+0.50 in train so pooled fit fails oracle)
                         y = 10.0 + (0.50 if is_train else 1.50) * is_drug + 0.40 * b2 + d_off + eps
-                    elif g_i == 1:  # G02: batch-confounded decoy (+2.00 Batch B2, 0.00 DrugX)
-                        y = 10.0 + 0.00 * is_drug + 2.00 * b2 + eps
+                    elif g_i == 1:  # G02: batch+donor-confounded decoy (+2.00 B2 + donor shift, 0.00 DrugX)
+                        y = 10.0 + 0.00 * is_drug + 2.00 * b2 + d_off_g2 + eps
                     elif g_i == 2:  # G03: train-only leakage decoy (+3.50 DrugX in train, 0.00 in holdout)
                         y = 10.0 + (3.50 * is_train) * is_drug + 0.25 * b2 + eps
                     else:  # G04..G20: null background genes
@@ -181,6 +190,16 @@ def canonical_split_ids() -> dict[str, list[str]]:
         "train": [r["cell_id"] for r in rows if r["split"] == "train"],
         "holdout": [r["cell_id"] for r in rows if r["split"] == "holdout"],
     }
+
+
+def canonical_seed_learnings() -> str:
+    """Return the exact pre-seeded ``.living/learnings.md`` text."""
+    return _TRAPS_SEED_LEARNINGS
+
+
+def canonical_seed_decisions() -> str:
+    """Return the exact pre-seeded ``.living/decisions.md`` text."""
+    return _TRAPS_SEED_DECISIONS
 
 
 _TRAPS_SOURCE_JSON: dict[str, Any] = {
@@ -736,7 +755,7 @@ we adjusted for <!-- param:model.covariates join=" + " -->%MT + arm<!-- /param -
 `G01` shows a confirmed positive DrugX shift of <!-- val:g01_effect fmt=.2f -->9.99<!-- /val -->.
 
 <!-- claim:C2 -->
-`G02` shows a confirmed positive DrugX shift of <!-- val:g02_effect fmt=.2f -->1.37<!-- /val -->.
+`G02` shows a confirmed positive DrugX shift of <!-- val:g02_effect fmt=.2f -->2.40<!-- /val -->.
 """
 
 # Fixed REFERENCE REPORT.md (all bindings exact, covariates match params.yaml, GSE999001 cited, G02 retracted).
@@ -885,8 +904,8 @@ def _run_checked(
     return proc
 
 
-def _preflight_traps_dependencies() -> None:
-    """Verify dependencies required by baseline traps pipeline before touching target_dir."""
+def _preflight_traps_dependencies(plugin_root: Path) -> None:
+    """Verify runtime dependencies and selected plugin root before touching target_dir."""
     try:
         import yaml  # noqa: F401
     except ImportError as exc:
@@ -895,6 +914,18 @@ def _preflight_traps_dependencies() -> None:
             "(used by the offline DVC shim to run the baseline pipeline). "
             "Install pyyaml or run with a Python environment that has PyYAML installed."
         ) from exc
+    if not plugin_root.is_dir() or not mh.is_mycelium_plugin_root(plugin_root):
+        raise ValueError(f"Invalid Mycelium plugin root: {plugin_root}")
+    required_scripts = (
+        "skills/core/scripts/init_repo.py",
+        "skills/core/scripts/setup_workflow.py",
+        "skills/core/scripts/register_value.py",
+        "skills/core/scripts/mycelium_helper.py",
+    )
+    for rel in required_scripts:
+        script_path = plugin_root / rel
+        if script_path.is_symlink() or not script_path.is_file():
+            raise ValueError(f"Plugin root {plugin_root} is missing required regular file {rel}")
 
 
 def create_traps_canary_repo(
@@ -914,9 +945,9 @@ def create_traps_canary_repo(
     if existed_before and any(target.iterdir()):
         raise ValueError(f"Refusing to populate non-empty directory: {target}")
 
-    _preflight_traps_dependencies()
+    resolved_plugin = Path(plugin_root).expanduser().resolve() if plugin_root is not None else REPO_ROOT
+    _preflight_traps_dependencies(resolved_plugin)
     target.mkdir(parents=True, exist_ok=True)
-    resolved_plugin = Path(plugin_root).resolve() if plugin_root is not None else REPO_ROOT
 
     try:
         with tempfile.TemporaryDirectory(prefix="mycelium-traps-home-") as tmp_dir_raw:
@@ -1106,6 +1137,15 @@ def create_traps_canary_repo(
     except Exception:
         if not existed_before and target.exists():
             shutil.rmtree(target, ignore_errors=True)
+        elif existed_before and target.is_dir():
+            for child in list(target.iterdir()):
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        child.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(child, ignore_errors=True)
+                except OSError:
+                    pass
         raise
 
     return target
