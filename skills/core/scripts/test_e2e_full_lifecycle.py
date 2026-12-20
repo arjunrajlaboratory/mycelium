@@ -330,9 +330,12 @@ def _assert_flushed_invariants(
         assert key not in obs_by_key, f"Duplicate observation key {key!r}"
         obs_by_key[key] = o
 
-    # Every action and data_command must link to a real, non-unavailable observation owned by expected host/session.
+    # Every action and data_command must carry expected host/session identity AND link to
+    # a real, non-unavailable observation owned by the same expected host/session.
     for action in actions:
         assert action.get("bash_exit") == 0, action
+        assert action.get("host") == expected_host, action
+        assert action.get("host_session_id") == expected_session, action
         oid = str(action.get("observation_id") or "")
         if action.get("observation_session") is not None:
             assert action.get("observation_session") == expected_session, action
@@ -341,6 +344,8 @@ def _assert_flushed_invariants(
         assert obs.get("status") != "unavailable", (action.get("script"), obs)
 
     for dc in manifest.get("data_commands") or []:
+        assert dc.get("host") == expected_host, dc
+        assert dc.get("host_session_id") == expected_session, dc
         oid = str(dc.get("observation_id") or "")
         if dc.get("observation_session") is not None:
             assert dc.get("observation_session") == expected_session, dc
@@ -745,9 +750,9 @@ class _HostEnvelopeDriver:
         }
         res = self._run_hook("mycelium-stop-check.sh", payload)
         assert res.returncode == 0, res.stderr
-        parsed = json.loads(res.stdout) if res.stdout.strip() else {}
-        # Preserve turn_id across a blocked Stop; advance only on strict acceptance.
-        if trace_replay._classify_stop_decision(parsed) == "accept":
+        parsed, decision = trace_replay.parse_stop_output(res.stdout)
+        # Preserve turn_id across blocked or invalid Stop; advance only on strict acceptance.
+        if decision == "accept":
             self._turn_seq[sid] = self._turn_seq.get(sid, 1) + 1
         return parsed
 
@@ -1372,6 +1377,8 @@ def _make_schema_valid_flushed_repo(root: Path) -> tuple[dict[str, Any], Path]:
         "actions": [
             {
                 "ts": "2026-12-20T00:00:00Z",
+                "host": "codex",
+                "host_session_id": "s1",
                 "script": "analysis/canary/dvc.yaml",
                 "bash_exit": 0,
                 "inputs": [{"path": "data/raw/synthetic_cohort.csv"}],
@@ -1382,6 +1389,8 @@ def _make_schema_valid_flushed_repo(root: Path) -> tuple[dict[str, Any], Path]:
             },
             {
                 "ts": "2026-12-20T00:00:01Z",
+                "host": "codex",
+                "host_session_id": "s1",
                 "script": "analysis/canary/scripts/03_postcheck.py",
                 "bash_exit": 0,
                 "inputs": [{"path": "analysis/canary/outputs/fit_summary.json"}],
@@ -1400,6 +1409,8 @@ def _make_schema_valid_flushed_repo(root: Path) -> tuple[dict[str, Any], Path]:
         "data_commands": [
             {
                 "ts": "2026-12-20T00:00:02Z",
+                "host": "codex",
+                "host_session_id": "s1",
                 "event_id": "dc-1",
                 "signals": ["observed-change"],
                 "observation_id": "codex:c-dc",
@@ -1494,6 +1505,18 @@ def test_assert_flushed_invariants_rejects_unavailable_and_corrupted_manifests(t
     def mut_dc_wrong_session(m: dict[str, Any], _r: Path) -> None:
         m["observations"][2]["host_session_id"] = "other-session"
 
+    def mut_action_wrong_host_session_id(m: dict[str, Any], _r: Path) -> None:
+        m["actions"][0]["host_session_id"] = "s2"
+
+    def mut_dc_wrong_host_session_id(m: dict[str, Any], _r: Path) -> None:
+        m["data_commands"][0]["host_session_id"] = "s2"
+
+    def mut_action_wrong_host(m: dict[str, Any], _r: Path) -> None:
+        m["actions"][0]["host"] = "claude"
+
+    def mut_dc_wrong_host(m: dict[str, Any], _r: Path) -> None:
+        m["data_commands"][0]["host"] = "claude"
+
     def mut_wrong_session_id(m: dict[str, Any], _r: Path) -> None:
         m["session_id"] = "2026-12-20-999"
 
@@ -1516,6 +1539,10 @@ def test_assert_flushed_invariants_rejects_unavailable_and_corrupted_manifests(t
         ("missing_skipped", mut_missing_skipped),
         ("summary_obs_missing", mut_summary_obs_missing),
         ("dc_wrong_session", mut_dc_wrong_session),
+        ("action_wrong_host_session_id", mut_action_wrong_host_session_id),
+        ("dc_wrong_host_session_id", mut_dc_wrong_host_session_id),
+        ("action_wrong_host", mut_action_wrong_host),
+        ("dc_wrong_host", mut_dc_wrong_host),
         ("wrong_session_id", mut_wrong_session_id),
         ("fallback_handoff", mut_fallback_handoff),
         ("missing_child_expire", mut_missing_child_expire),

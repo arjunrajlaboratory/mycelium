@@ -458,6 +458,63 @@ def test_dvc_shim_dependency_order_stale_output_rejection_and_containment_safety
     assert esc_res.returncode == 2
     assert outside_file.read_text(encoding="utf-8") == "untouched\n"
 
+    # Round-3 P1-1 regression: stage 1 creates `outputs` as a symlink to an external directory
+    # containing `sample.csv`; stage 2 declares `outputs/sample.csv`. Shim must refuse symlink
+    # component BEFORE unlinking and leave the external file completely intact.
+    ext_storage = tmp_path / "external-storage"
+    ext_storage.mkdir()
+    ext_sample = ext_storage / "sample.csv"
+    ext_sample.write_text("precious-external-data\n", encoding="utf-8")
+    (wf_dir / "dvc.yaml").write_text(
+        "stages:\n"
+        "  make_link:\n"
+        f"    cmd: python3 -c \"import os; os.symlink({str(ext_storage)!r}, 'linked_out')\"\n"
+        "    outs: []\n"
+        "  touch_through_link:\n"
+        "    cmd: python3 -c \"from pathlib import Path; Path('linked_out/sample.csv').write_text('pwned')\"\n"
+        "    outs:\n"
+        "      - linked_out/sample.csv\n",
+        encoding="utf-8",
+    )
+    link_stage_res = subprocess.run(
+        ["dvc", "repro", "analysis/dotted/dvc.yaml"], cwd=str(repo), env=env, capture_output=True, text=True
+    )
+    assert link_stage_res.returncode == 2, link_stage_res.stderr
+    assert ext_sample.read_text(encoding="utf-8") == "precious-external-data\n"
+
+    # Round-3 P1-2 regression: symlinked dvc.lock pointing outside repo must be refused without
+    # executing stages or overwriting the external file.
+    ext_lock = tmp_path / "external-lock.yaml"
+    ext_lock.write_text("schema: '2.0'\nstages: {}\n# external-marker\n", encoding="utf-8")
+    if (wf_dir / "dvc.lock").exists() or (wf_dir / "dvc.lock").is_symlink():
+        (wf_dir / "dvc.lock").unlink()
+    (wf_dir / "dvc.lock").symlink_to(ext_lock)
+    (wf_dir / "dvc.yaml").write_text(
+        "stages:\n"
+        "  ok:\n"
+        "    cmd: python3 -c \"from pathlib import Path; Path('ok.txt').write_text('ok\\n')\"\n"
+        "    outs:\n"
+        "      - ok.txt\n",
+        encoding="utf-8",
+    )
+    lock_sym_res = subprocess.run(
+        ["dvc", "repro", "analysis/dotted/dvc.yaml"], cwd=str(repo), env=env, capture_output=True, text=True
+    )
+    assert lock_sym_res.returncode == 2, lock_sym_res.stderr
+    assert "external-marker" in ext_lock.read_text(encoding="utf-8")
+    assert not (wf_dir / "ok.txt").exists()
+
+    # Symlinked dvc.yaml target itself must also be refused before reading.
+    ext_wf = tmp_path / "external-dvc.yaml"
+    ext_wf.write_text("stages:\n  ext:\n    cmd: true\n", encoding="utf-8")
+    (wf_dir / "dvc.lock").unlink()
+    (wf_dir / "dvc.yaml").unlink()
+    (wf_dir / "dvc.yaml").symlink_to(ext_wf)
+    wf_sym_res = subprocess.run(
+        ["dvc", "repro", "analysis/dotted/dvc.yaml"], cwd=str(repo), env=env, capture_output=True, text=True
+    )
+    assert wf_sym_res.returncode == 2, wf_sym_res.stderr
+
 
 def test_canary_repo_cli_print_prompt(tmp_path: Path) -> None:
     target = tmp_path / "cli-canary"

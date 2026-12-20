@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import re
@@ -614,7 +615,9 @@ class _TraceDriver:
         self.yielded_call_ids: list[str] = []
         self._pending_codex_completions: dict[tuple[str, str | None], list[tuple[str, str, int, str]]] = {}
         self.stop_results: dict[str, list[dict[str, Any]]] = {}
+        self.started_sessions: list[str] = []
         self.session_log_ids: dict[str, str] = {}
+        self.session_log_paths: dict[str, tuple[str, Path]] = {}
         self.log_id_to_host_session: dict[str, str] = {}
         self.vars: dict[str, str] = {}
         self._transcripts: dict[tuple[str, str | None], Path] = {}
@@ -683,6 +686,7 @@ class _TraceDriver:
                 if m_sid:
                     log_id = m_sid.group(1)
                     self.session_log_ids[sid] = log_id
+                    self.session_log_paths[sid] = (log_id, log_path)
                     self.log_id_to_host_session[log_id] = sid
 
     def _turn_id(self, sid: str) -> str:
@@ -853,6 +857,8 @@ class _TraceDriver:
         sid = ev["session_id"]
 
         if etype == "session_start":
+            if sid not in self.started_sessions:
+                self.started_sessions.append(sid)
             res = self._run_hook(
                 "mycelium-health.sh",
                 {
@@ -1072,21 +1078,14 @@ class _TraceDriver:
             res = self._run_hook("mycelium-stop-check.sh", payload)
             if res.returncode != 0:
                 raise RuntimeError(f"event[{event_idx}] (stop): mycelium-stop-check.sh failed (rc={res.returncode})")
-            raw_out = res.stdout.strip()
-            if not raw_out:
-                parsed: dict[str, Any] = {}
-            else:
-                loaded = json.loads(raw_out)
-                if not isinstance(loaded, dict):
-                    raise RuntimeError(f"event[{event_idx}] (stop): malformed non-object Stop output: {type(loaded).__name__}")
-                parsed = loaded
+            parsed, decision = parse_stop_output(res.stdout)
             self.stop_results.setdefault(sid, []).append(parsed)
-            # Only advance turn_id when Stop ACCEPTS; a blocked Stop continues the same turn.
-            if _classify_stop_decision(parsed) == "accept":
+            # Only advance turn_id when Stop strictly ACCEPTS without continuation channels.
+            if decision == "accept":
                 self._turn_seq[sid] = self._turn_seq.get(sid, 1) + 1
             var_name = ev.get("record_stop_command_as")
-            if var_name and parsed.get("reason"):
-                cmds = re.findall(r"`([^`]*)`", parsed["reason"])
+            if var_name and isinstance(parsed, dict) and parsed.get("reason"):
+                cmds = re.findall(r"`([^`]*)`", str(parsed["reason"]))
                 if cmds:
                     self.vars[var_name] = cmds[0]
                     self.vars[f"{var_name}_prefix"] = cmds[0].replace(" --help", "")
@@ -1095,21 +1094,92 @@ class _TraceDriver:
         raise TraceValidationError(f"Unhandled event type: {etype!r}")
 
 
-def _classify_stop_decision(row: dict[str, Any]) -> str:
-    """Strictly classify a Claude/Codex mycelium-stop-check.sh JSON response.
+_ACCEPTED_STOP_KEYS = frozenset({"systemMessage", "suppressOutput", "stopReason"})
+_DATA_ONLY_SID_RX = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
-    An absent ``decision`` key (e.g. empty stdout or ``{"systemMessage": ...}``) or
-    ``"approve"`` is acceptance; ``"block"`` is blocking; any other value (including
-    explicit ``{"decision": null}`` or ``"continue"``) is invalid.
+
+def _classify_stop_decision(row: Any) -> str:
+    """Strictly classify a parsed Claude/Codex mycelium-stop-check.sh response.
+
+    Accepted Stop responses must be empty or carry only non-continuing keys
+    (``systemMessage``, ``suppressOutput``, ``stopReason``, or ``decision: "approve"``
+    with only those keys). Any continuation channel (such as ``hookSpecificOutput`` /
+    ``additionalContext``), non-object JSON (``null``, ``[]``), explicit
+    ``{"decision": null}``, or unsupported decision (e.g. ``"continue"``) is invalid.
     """
-    if not row or "decision" not in row:
-        return "accept"
-    dec = row["decision"]
-    if dec == "approve":
-        return "accept"
-    if dec == "block":
-        return "block"
-    return f"invalid:{dec!r}"
+    if not isinstance(row, dict):
+        return f"invalid:non-object:{type(row).__name__}"
+    if row.get("_raw_invalid"):
+        return "invalid:malformed-json"
+    if "_raw_invalid_type" in row:
+        return f"invalid:non-object:{row['_raw_invalid_type']}"
+    if "decision" in row:
+        dec = row["decision"]
+        if dec == "block":
+            return "block"
+        if dec == "approve":
+            extra = sorted(set(row) - (_ACCEPTED_STOP_KEYS | {"decision"}))
+            if extra:
+                return f"invalid:continuation-or-unexpected-accept-keys:{extra}"
+            return "accept"
+        return f"invalid:{dec!r}"
+    extra = sorted(set(row) - _ACCEPTED_STOP_KEYS)
+    if extra:
+        return f"invalid:continuation-or-unexpected-accept-keys:{extra}"
+    return "accept"
+
+
+def parse_stop_output(raw_stdout: str) -> tuple[dict[str, Any], str]:
+    """Parse and strictly classify stdout from mycelium-stop-check.sh."""
+    text = raw_stdout.strip()
+    if not text:
+        return {}, "accept"
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        row = {"_raw_invalid": True}
+        return row, _classify_stop_decision(row)
+    if not isinstance(loaded, dict):
+        row = {"_raw_invalid_type": type(loaded).__name__}
+        return row, _classify_stop_decision(row)
+    return loaded, _classify_stop_decision(loaded)
+
+
+def _canonical_data_only_sid_part(sid: str) -> str:
+    if _DATA_ONLY_SID_RX.fullmatch(sid):
+        return sid
+    return "h" + hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_manifest_host_session(
+    m_doc: dict[str, Any],
+    host: str | None,
+    log_id_to_host_session: dict[str, str],
+    known_sessions: set[str],
+) -> tuple[str | None, str]:
+    """Resolve manifest['session_id'] to (host_session_id, kind).
+
+    Matches either a recorded session-log ID (``YYYY-MM-DD-NNN``) or the canonical
+    data-only manifest identity ``data-commands-<host>-<sid_part>-<first_event_id[:12]>``
+    from ``skills/core/hooks/mycelium-data-lineage-stop.sh``.
+    """
+    m_sid = str(m_doc.get("session_id") or "")
+    if m_sid in log_id_to_host_session:
+        return log_id_to_host_session[m_sid], "session-log"
+    if host and m_sid.startswith(f"data-commands-{host}-"):
+        actions = m_doc.get("actions") or []
+        data_cmds = m_doc.get("data_commands") or []
+        if not actions and data_cmds:
+            first_eid = str(data_cmds[0].get("event_id") or "")[:12]
+            if first_eid:
+                matches = [
+                    sid
+                    for sid in known_sessions
+                    if m_sid == f"data-commands-{host}-{_canonical_data_only_sid_part(sid)}-{first_eid}"
+                ]
+                if len(matches) == 1:
+                    return matches[0], "data-only"
+    return None, "unknown"
 
 
 def _is_helper_script(script_text: str) -> bool:
@@ -1233,7 +1303,7 @@ def _evaluate_expectations(
                 f"expected_manifest_count={exp_count}, found {len(manifest_paths)}: {[p.name for p in manifest_paths]}"
             )
 
-    manifests: list[tuple[str, dict[str, Any]]] = []
+    manifest_meta: list[tuple[str, dict[str, Any], str | None, str]] = []
     manifest_validator = (
         jsonschema_mod.Draft202012Validator({"$ref": "#/$defs/manifest_v2", "$defs": schema_defs})
         if (jsonschema_mod is not None and schema_defs is not None)
@@ -1241,10 +1311,18 @@ def _evaluate_expectations(
     )
     log_id_to_host_session: dict[str, str] = getattr(driver, "log_id_to_host_session", {}) or {}
     expected_host: str | None = getattr(driver, "host", None)
+    known_sessions: set[str] = (
+        set(getattr(driver, "started_sessions", ()) or ())
+        | set(driver.stop_results)
+        | set(log_id_to_host_session.values())
+    )
 
     for mp in manifest_paths:
         m_doc = json.loads(mp.read_text(encoding="utf-8"))
-        manifests.append((mp.name, m_doc))
+        resolved_sid, manifest_kind = _resolve_manifest_host_session(
+            m_doc, expected_host, log_id_to_host_session, known_sessions
+        )
+        manifest_meta.append((mp.name, m_doc, resolved_sid, manifest_kind))
         if manifest_validator is not None:
             try:
                 manifest_validator.validate(m_doc)
@@ -1265,12 +1343,12 @@ def _evaluate_expectations(
         if m_doc.get("observations_missing"):
             failures.append(f"manifest {mp.name} has non-empty top-level observations_missing")
         m_sid = str(m_doc.get("session_id") or "")
-        if log_id_to_host_session and m_sid not in log_id_to_host_session:
+        if (log_id_to_host_session or known_sessions) and manifest_kind == "unknown":
             failures.append(
-                f"manifest {mp.name} session_id {m_sid!r} does not match any replayed session log ID"
+                f"manifest {mp.name} session_id {m_sid!r} does not match any replayed session log or canonical data-only ID"
             )
 
-    manifest_docs = [m for _, m in manifests]
+    manifest_docs = [m for _, m, _, _ in manifest_meta]
     skips = [s for m in manifest_docs for s in (m.get("skipped") or [])]
     actions = [a for m in manifest_docs for a in (m.get("actions") or [])]
     data_cmds = [d for m in manifest_docs for d in (m.get("data_commands") or [])]
@@ -1293,9 +1371,7 @@ def _evaluate_expectations(
         failures.append("expected non-empty joined observations in flushed manifest(s), got 0")
 
     if expectations.get("require_observations_non_unavailable"):
-        for m_name, m_doc in manifests:
-            m_sid = str(m_doc.get("session_id") or "")
-            expected_host_sid = log_id_to_host_session.get(m_sid)
+        for m_name, m_doc, expected_host_sid, _m_kind in manifest_meta:
             m_obs = m_doc.get("observations") or []
             obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
             for o in m_obs:
@@ -1329,19 +1405,33 @@ def _evaluate_expectations(
                         if rec_kind == "action"
                         else f"data_command[{rec_idx}]"
                     )
+                    if expected_host and rec.get("host") != expected_host:
+                        failures.append(
+                            f"manifest {m_name} {rec_label} host={rec.get('host')!r} != expected {expected_host!r}"
+                        )
+                    rec_host_sid = rec.get("host_session_id")
+                    rec_obs_sid = rec.get("observation_session")
+                    if expected_host_sid:
+                        if rec_host_sid != expected_host_sid:
+                            failures.append(
+                                f"manifest {m_name} {rec_label} host_session_id={rec_host_sid!r} != expected {expected_host_sid!r}"
+                            )
+                        if rec_obs_sid is not None and rec_obs_sid != expected_host_sid:
+                            failures.append(
+                                f"manifest {m_name} {rec_label} observation_session={rec_obs_sid!r} != expected {expected_host_sid!r}"
+                            )
+                    elif rec_host_sid and rec_obs_sid and rec_host_sid != rec_obs_sid:
+                        failures.append(
+                            f"manifest {m_name} {rec_label} host_session_id={rec_host_sid!r} != observation_session={rec_obs_sid!r}"
+                        )
                     if not isinstance(oid, str) or not oid:
                         failures.append(f"manifest {m_name} {rec_label} missing observation_id")
                         continue
-                    rec_session = rec.get("observation_session")
-                    if expected_host_sid and rec_session is not None and rec_session != expected_host_sid:
-                        failures.append(
-                            f"manifest {m_name} {rec_label} observation_session={rec_session!r} != expected {expected_host_sid!r}"
-                        )
-                    target_sid = expected_host_sid or (str(rec_session) if isinstance(rec_session, str) else "")
-                    obs = obs_by_key.get((target_sid, oid))
+                    effective_sid = expected_host_sid or str(rec_host_sid or rec_obs_sid or "")
+                    obs = obs_by_key.get((effective_sid, oid))
                     if obs is None:
                         failures.append(
-                            f"manifest {m_name} {rec_label} missing linked observation for session {target_sid!r} ({oid!r})"
+                            f"manifest {m_name} {rec_label} missing linked observation for session {effective_sid!r} ({oid!r})"
                         )
                     elif obs.get("status") == "unavailable":
                         failures.append(
@@ -1585,15 +1675,47 @@ def _evaluate_expectations(
             failures.append("LOG_REGISTRY.md is missing")
         else:
             reg_text = reg.read_text(encoding="utf-8")
-            if reg_text.count("| complete |") != 1 or "| active |" in reg_text:
-                failures.append("LOG_REGISTRY.md not finalized exact-once as complete")
-            else:
-                manifest_sids = [str(m.get("session_id")) for m in manifest_docs if m.get("session_id")]
-                if not manifest_sids:
-                    manifest_sids = list(driver.session_log_ids.values())
-                for log_sid in manifest_sids:
-                    if not any(f"| {log_sid} |" in line and "| complete |" in line for line in reg_text.splitlines()):
-                        failures.append(f"LOG_REGISTRY.md missing completed row for session {log_sid!r}")
+            if "| active |" in reg_text:
+                failures.append("LOG_REGISTRY.md still contains an unfinalized '| active |' row")
+            completed_row_sids: list[str] = []
+            for line in reg_text.splitlines():
+                if "| complete |" not in line:
+                    continue
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cells) >= 2 and cells[1]:
+                    completed_row_sids.append(cells[1])
+
+            # Compute exact expected finalized session-log IDs (excluding idle and data-only
+            # turns whose ephemeral session log was dropped at Stop).
+            expected_finalized: list[str] = []
+            seen_expected: set[str] = set()
+            for _m_name, m_doc, _host_sid, m_kind in manifest_meta:
+                if m_kind == "session-log":
+                    msid = str(m_doc.get("session_id") or "")
+                    if msid and msid not in seen_expected:
+                        seen_expected.add(msid)
+                        expected_finalized.append(msid)
+            session_log_paths: dict[str, tuple[str, Path]] = getattr(driver, "session_log_paths", {}) or {}
+            for sid, (log_sid, log_path) in session_log_paths.items():
+                accepted = any(_classify_stop_decision(r) == "accept" for r in driver.stop_results.get(sid, []))
+                if accepted and log_path.is_file() and log_sid not in seen_expected:
+                    seen_expected.add(log_sid)
+                    expected_finalized.append(log_sid)
+            if not expected_finalized and not session_log_paths:
+                for log_sid in (getattr(driver, "session_log_ids", {}) or {}).values():
+                    if log_sid not in seen_expected:
+                        seen_expected.add(log_sid)
+                        expected_finalized.append(log_sid)
+
+            if not expected_finalized:
+                failures.append("require_completed_registry: no finalized session logs found")
+            elif len(completed_row_sids) != len(set(completed_row_sids)):
+                failures.append(f"LOG_REGISTRY.md contains duplicate completed session rows: {completed_row_sids}")
+            elif set(completed_row_sids) != set(expected_finalized):
+                failures.append(
+                    f"LOG_REGISTRY.md completed sessions {sorted(completed_row_sids)} != "
+                    f"expected finalized sessions {sorted(expected_finalized)}"
+                )
 
     if "require_handoff_marker" in expectations:
         shared_handoff = repo / ".mycelium" / "last-session.md"

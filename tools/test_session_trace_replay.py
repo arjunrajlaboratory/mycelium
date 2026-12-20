@@ -342,17 +342,23 @@ def test_replay_handles_relative_work_dir(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs(tmp_path: Path) -> None:
-    """P2-5 + P2-6 + P2-7 + P2-9 + P3-16 unit test:
-    - explicit {"decision": None} and unreferenced invalid Stop decisions fail unconditionally
-    - summary.observations_missing, data_commands missing/wrong-session observations, and
-      missing per-call yielded expiry records all fail
+    """P2-5 + P2-6 + P2-7 + P2-9 + P3-16 + Round-3 P2-4/P2-6 unit test:
+    - explicit {"decision": None}, continuation-bearing hookSpecificOutput, non-object JSON
+      (null, []), and unreferenced invalid Stop decisions fail unconditionally
+    - summary.observations_missing, action/data_command conflicting host_session_id/host,
+      and missing per-call yielded expiry records all fail
     - duplicate/extra declared stages and outputs fail."""
-    assert replay._classify_stop_decision({}) == "accept"
-    assert replay._classify_stop_decision({"systemMessage": "ok"}) == "accept"
-    assert replay._classify_stop_decision({"decision": "approve"}) == "accept"
-    assert replay._classify_stop_decision({"decision": "block", "reason": "x"}) == "block"
-    assert replay._classify_stop_decision({"decision": None}) == "invalid:None"
-    assert replay._classify_stop_decision({"decision": "continue"}) == "invalid:'continue'"
+    assert replay.parse_stop_output("") == ({}, "accept")
+    assert replay.parse_stop_output(json.dumps({"systemMessage": "ok"}))[1] == "accept"
+    assert replay.parse_stop_output(json.dumps({"decision": "approve"}))[1] == "accept"
+    assert replay.parse_stop_output(json.dumps({"decision": "block", "reason": "x"}))[1] == "block"
+    assert replay.parse_stop_output(json.dumps({"decision": None}))[1] == "invalid:None"
+    assert replay.parse_stop_output(json.dumps({"decision": "continue"}))[1] == "invalid:'continue'"
+    assert replay.parse_stop_output("null")[1] == "invalid:non-object:NoneType"
+    assert replay.parse_stop_output("[]")[1] == "invalid:non-object:list"
+    assert replay.parse_stop_output("{not-json")[1] == "invalid:malformed-json"
+    cont_resp = json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "A lineage gap"}})
+    assert replay.parse_stop_output(cont_resp)[1].startswith("invalid:continuation-or-unexpected-accept-keys")
 
     fake_repo = tmp_path / "fake-repo"
     dl = fake_repo / ".living" / "log" / "data-lineage"
@@ -373,6 +379,8 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
         "actions": [
             {
                 "ts": "2026-12-20T00:00:00Z",
+                "host": "codex",
+                "host_session_id": "s2",  # conflicting with expected s1
                 "script": "run.py",
                 "inputs": [],
                 "outputs": [],
@@ -383,6 +391,8 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
         "data_commands": [
             {
                 "ts": "2026-12-20T00:00:01Z",
+                "host": "claude",  # conflicting with expected codex
+                "host_session_id": "s2",  # conflicting with expected s1
                 "event_id": "dc1",
                 "signals": ["observed-change"],
                 "observation_id": "codex:dc1",
@@ -454,11 +464,13 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
 
     driver = SimpleNamespace(
         host="codex",
+        started_sessions=["s1"],
         declared_steps_reminders=0,
         post_action_protocols=0,
         stop_results={
             "s1": [{"decision": None}],
             "unreferenced": [{"decision": "continue"}],
+            "cont": [{"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "gap"}}],
         },
         had_observed_call=True,
         helper_observation_ids=set(),
@@ -479,8 +491,12 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
     joined = "\n".join(failures)
     assert "invalid:None" in joined, joined
     assert "invalid:'continue'" in joined, joined
+    assert "hookSpecificOutput" in joined, joined
     assert "missing explicit 'skipped' list" in joined, joined
     assert "summary.observations_missing invalid or non-empty" in joined, joined
+    assert "action[0] ('run.py') host_session_id='s2' != expected 's1'" in joined, joined
+    assert "data_command[0] host='claude' != expected 'codex'" in joined, joined
+    assert "data_command[0] host_session_id='s2' != expected 's1'" in joined, joined
     assert "unavailable observation" in joined, joined
     assert "host_session_id='other-session' != expected 's1'" in joined, joined
     assert "data_command[0] missing linked observation for session 's1'" in joined, joined
@@ -489,6 +505,84 @@ def test_evaluate_expectations_rejects_invalid_stop_decision_and_unavailable_obs
     assert "contains duplicate output paths" in joined, joined
     assert "unexpected extra declared stage(s): ['extra']" in joined, joined
     assert "unexpected extra output(s): ['unexpected.csv']" in joined, joined
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_replay_accepts_data_only_session_on_claude_and_codex(tmp_path: Path, host: str) -> None:
+    """Round-3 P2-3 regression: an idle turn that only touches data produces a canonical
+    data-commands-<host>-<sid>-<event_id> manifest and must validate cleanly on both hosts."""
+    doc = {
+        "schema_version": replay.SCHEMA_VERSION,
+        "name": f"data-only-{host}",
+        "host": host,
+        "repo_files": {"data/raw/x.csv": "id,val\n1,42\n"},
+        "events": [
+            {"type": "session_start", "session_id": f"do-{host}-1", "source": "startup"},
+            {"type": "bash", "session_id": f"do-{host}-1", "command": "head -n 2 data/raw/x.csv"},
+            {"type": "stop", "session_id": f"do-{host}-1", "retry": False},
+        ],
+        "expectations": {
+            "stop_decisions": [{"session_id": f"do-{host}-1", "index": 0, "decision": "accept"}],
+            "expected_manifest_count": 1,
+            "require_observations_non_unavailable": True,
+            "require_io_notes_empty": True,
+            "require_io_open_empty": True,
+        },
+    }
+    res = replay.replay_trace_dict(doc, work_dir=tmp_path / f"data-only-{host}")
+    assert res.passed, res.failures
+
+
+def test_replay_accepts_two_completed_sessions_in_registry(tmp_path: Path) -> None:
+    """Round-3 P2-5 regression: replaying two distinct completed sessions in one repo
+    finalizes two distinct LOG_REGISTRY.md rows and must pass require_completed_registry."""
+    doc = {
+        "schema_version": replay.SCHEMA_VERSION,
+        "name": "two-completed-sessions",
+        "host": "codex",
+        "repo_files": {
+            "data/raw/sample.csv": "id,score\n1,2.0\n",
+            "analysis/demo/postcheck.py": (
+                "from pathlib import Path\n"
+                "Path('analysis/demo/out.txt').write_text(Path('data/raw/sample.csv').read_text())\n"
+            ),
+        },
+        "events": [
+            {"type": "session_start", "session_id": "multi-1", "source": "startup"},
+            {"type": "bash", "session_id": "multi-1", "command": "python3 analysis/demo/postcheck.py"},
+            {
+                "type": "edit",
+                "session_id": "multi-1",
+                "path": ".living/learnings.md",
+                "append": "\n### [2026-12-20] First session note\n- **Rule**: first\n",
+            },
+            {"type": "write_handoff", "session_id": "multi-1"},
+            {"type": "stop", "session_id": "multi-1", "retry": False},
+            {"type": "session_start", "session_id": "multi-2", "source": "startup"},
+            {"type": "bash", "session_id": "multi-2", "command": "python3 analysis/demo/postcheck.py"},
+            {
+                "type": "edit",
+                "session_id": "multi-2",
+                "path": ".living/learnings.md",
+                "append": "\n### [2026-12-20] Second session note\n- **Rule**: second\n",
+            },
+            {"type": "write_handoff", "session_id": "multi-2"},
+            {"type": "stop", "session_id": "multi-2", "retry": False},
+        ],
+        "expectations": {
+            "stop_decisions": [
+                {"session_id": "multi-1", "index": 0, "decision": "accept"},
+                {"session_id": "multi-2", "index": 0, "decision": "accept"},
+            ],
+            "expected_manifest_count": 2,
+            "require_observations_non_unavailable": True,
+            "require_completed_registry": True,
+            "require_io_notes_empty": True,
+            "require_io_open_empty": True,
+        },
+    }
+    res = replay.replay_trace_dict(doc, work_dir=tmp_path / "two-sessions")
+    assert res.passed, res.failures
 
 
 def test_cli_sanitizes_timeout_and_schema_diagnostics(

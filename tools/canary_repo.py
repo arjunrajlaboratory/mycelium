@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -752,6 +753,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -791,28 +793,44 @@ def _dump_yaml(data: Any) -> str:
     raise RuntimeError("dvc shim requires PyYAML or ruamel.yaml")
 
 
-def _md5_file(path: Path) -> tuple[str, int]:
-    digest = hashlib.md5()
-    size = 0
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-            size += len(chunk)
-    return digest.hexdigest(), size
+def _read_regular_no_follow(path: Path, label: str) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError(f"dvc shim: cannot safely read {label} ({path}): {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"dvc shim: {label} is not a regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
-def _parse_dvc_args(argv: list[str]) -> tuple[Path | None, list[str]]:
-    cd_dir: Path | None = None
+def _md5_file(path: Path, label: str = "file") -> tuple[str, int]:
+    data = _read_regular_no_follow(path, label)
+    return hashlib.md5(data).hexdigest(), len(data)
+
+
+def _parse_dvc_args(argv: list[str]) -> tuple[str | None, list[str]]:
+    cd_dir: str | None = None
     rest: list[str] = []
     i = 0
     while i < len(argv):
         tok = argv[i]
         if tok == "--cd" and i + 1 < len(argv):
-            cd_dir = Path(argv[i + 1])
+            cd_dir = argv[i + 1]
             i += 2
             continue
         if tok.startswith("--cd="):
-            cd_dir = Path(tok.split("=", 1)[1])
+            cd_dir = tok.split("=", 1)[1]
             i += 1
             continue
         rest.append(tok)
@@ -837,35 +855,67 @@ def _out_spec(out: Any) -> tuple[str, bool]:
     raise ValueError(f"Unsupported dvc.yaml out entry: {out!r}")
 
 
-def _find_repo_boundary(wf_dir: Path) -> Path:
-    cur = wf_dir.resolve()
+def _find_repo_boundary(start_dir: Path) -> Path:
+    cur = start_dir.resolve()
     for candidate in (cur, *cur.parents):
         if (candidate / ".git").exists() or (candidate / ".dvc").exists():
             return candidate
     return cur
 
 
-def _assert_contained_non_symlink(repo_root: Path, base: Path, raw_rel: str, label: str) -> Path:
+def _check_repo_path(
+    repo_root: Path, base: Path, raw_rel: str, label: str, *, allow_abs_inside: bool = False
+) -> Path:
+    # Lexically normalize raw_rel under base; reject escape or ANY symlink component below repo_root.
     if not raw_rel or "\\0" in raw_rel:
         raise ValueError(f"dvc shim: invalid {label}: {raw_rel!r}")
     p = Path(raw_rel)
     if p.is_absolute():
-        raise ValueError(f"dvc shim: absolute {label} not allowed: {raw_rel!r}")
-    joined = base / p
-    # Reject any symlink on existing components and verify containment inside repo_root.
-    resolved_target = joined.resolve()
+        if not allow_abs_inside:
+            raise ValueError(f"dvc shim: absolute {label} not allowed: {raw_rel!r}")
+        norm = Path(os.path.normpath(raw_rel))
+    else:
+        norm = Path(os.path.normpath(os.path.join(str(base), raw_rel)))
     try:
-        rel_to_root = resolved_target.relative_to(repo_root)
+        rel_to_root = norm.relative_to(repo_root)
     except ValueError as exc:
         raise ValueError(f"dvc shim: {label} escapes repository root: {raw_rel!r}") from exc
     cur = repo_root
     for part in rel_to_root.parts:
         cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(f"dvc shim: refusing symlink on {label} path: {cur}")
-    if joined.is_symlink():
-        raise ValueError(f"dvc shim: refusing symlink {label}: {joined}")
-    return resolved_target
+        if os.path.islink(cur):
+            raise ValueError(f"dvc shim: refusing symlink component on {label}: {cur}")
+    # Belt-and-suspenders: after verifying zero symlink components, verify canonical containment too.
+    try:
+        cur.resolve().relative_to(repo_root.resolve())
+    except ValueError as exc:
+        raise ValueError(f"dvc shim: resolved {label} escapes repository root: {raw_rel!r}") from exc
+    return cur
+
+
+def _atomic_write_no_follow(repo_root: Path, wf_dir: Path, filename: str, text: str) -> None:  # develop-lint: allow local-atomic-writer
+    target = _check_repo_path(repo_root, wf_dir, filename, filename)
+    if os.path.lexists(target):
+        if os.path.islink(target) or not target.is_file():
+            raise ValueError(f"dvc shim: refusing to overwrite non-regular or symlinked {filename}: {target}")
+    tmp_name = f".{filename}.tmp.{os.getpid()}"
+    tmp_path = _check_repo_path(repo_root, wf_dir, tmp_name, f"{filename} temp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.path.islink(target):
+            raise ValueError(f"dvc shim: refusing symlinked {filename} at replace time: {target}")
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _resolve_stage_order(
@@ -874,12 +924,12 @@ def _resolve_stage_order(
     if single_item:
         return list(dict.fromkeys(requested))
 
-    producer_of: dict[Path, str] = {}
+    producer_of: dict[str, str] = {}
     for s_name, s_cfg in stages.items():
-        wdir = (wf_dir / str(s_cfg.get("wdir", "."))).resolve()
+        wdir = os.path.normpath(os.path.join(str(wf_dir), str(s_cfg.get("wdir", "."))))
         for out in s_cfg.get("outs") or []:
             out_rel, _ = _out_spec(out)
-            producer_of[(wdir / out_rel).resolve()] = str(s_name)
+            producer_of[os.path.normpath(os.path.join(wdir, out_rel))] = str(s_name)
 
     ordered: list[str] = []
     visiting: set[str] = set()
@@ -892,10 +942,10 @@ def _resolve_stage_order(
             raise ValueError(f"Cycle detected in dvc.yaml stages involving {name!r}")
         visiting.add(name)
         s_cfg = stages[name]
-        wdir = (wf_dir / str(s_cfg.get("wdir", "."))).resolve()
+        wdir = os.path.normpath(os.path.join(str(wf_dir), str(s_cfg.get("wdir", "."))))
         for dep in s_cfg.get("deps") or []:
-            dep_abs = (wdir / str(dep)).resolve()
-            upstream = producer_of.get(dep_abs)
+            dep_norm = os.path.normpath(os.path.join(wdir, str(dep)))
+            upstream = producer_of.get(dep_norm)
             if upstream and upstream != name:
                 visit(upstream)
         visiting.remove(name)
@@ -907,14 +957,18 @@ def _resolve_stage_order(
     return ordered
 
 
-def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: bool, single_item: bool) -> int:
+def _run_dvc_yaml(
+    repo_root: Path, dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: bool, single_item: bool
+) -> int:
+    # Re-validate workflow file without following symlinks.
+    rel_wf = str(dvc_yaml.relative_to(repo_root))
+    dvc_yaml = _check_repo_path(repo_root, repo_root, rel_wf, "dvc.yaml")
     if not dvc_yaml.is_file():
         sys.stderr.write(f"dvc shim: missing {dvc_yaml}\\n")
         return 1
 
-    wf_dir = dvc_yaml.parent.resolve()
-    repo_root = _find_repo_boundary(wf_dir)
-    definition = _load_yaml(dvc_yaml.read_text(encoding="utf-8")) or {}
+    wf_dir = dvc_yaml.parent
+    definition = _load_yaml(_read_regular_no_follow(dvc_yaml, "dvc.yaml").decode("utf-8")) or {}
     stages = definition.get("stages") or {}
     if stage_filters:
         for sf in stage_filters:
@@ -927,46 +981,53 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
 
     run_order = _resolve_stage_order(wf_dir, stages, requested, single_item=single_item)
 
-    # Preflight EVERY stage's wdir and outputs before any unlinking or execution.
-    preflight: dict[str, tuple[Path, list[tuple[str, bool, Path]]]] = {}
+    # Preflight dvc.lock and EVERY stage's wdir and outputs before any unlinking or execution.
+    lock_path = _check_repo_path(repo_root, wf_dir, "dvc.lock", "dvc.lock")
+    if os.path.lexists(lock_path) and (os.path.islink(lock_path) or not lock_path.is_file()):
+        sys.stderr.write(f"dvc shim: refusing non-regular or symlinked dvc.lock: {lock_path}\\n")
+        return 2
+
+    preflight_specs: dict[str, tuple[str, list[tuple[str, bool]]]] = {}
     for stage_name in run_order:
         stage = stages[stage_name]
         wdir_raw = str(stage.get("wdir", "."))
-        wdir = _assert_contained_non_symlink(repo_root, wf_dir, wdir_raw, f"stage {stage_name!r} wdir")
-        parsed_outs: list[tuple[str, bool, Path]] = []
+        wdir = _check_repo_path(repo_root, wf_dir, wdir_raw, f"stage {stage_name!r} wdir")
+        parsed_outs: list[tuple[str, bool]] = []
         for out in stage.get("outs") or []:
             out_rel, persist = _out_spec(out)
-            out_abs = _assert_contained_non_symlink(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
-            if out_abs.exists() and out_abs.is_dir():
+            out_abs = _check_repo_path(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
+            if os.path.lexists(out_abs) and out_abs.is_dir():
                 sys.stderr.write(
                     f"dvc shim: directory output not supported (refusing deletion): {out_rel!r}\\n"
                 )
                 return 2
-            parsed_outs.append((out_rel, persist, out_abs))
-        preflight[stage_name] = (wdir, parsed_outs)
+            parsed_outs.append((out_rel, persist))
+        preflight_specs[stage_name] = (wdir_raw, parsed_outs)
 
     if dry_run:
         return 0
 
-    lock_path = wf_dir / "dvc.lock"
     existing_lock = (
-        _load_yaml(lock_path.read_text(encoding="utf-8"))
-        if lock_path.is_file()
+        _load_yaml(_read_regular_no_follow(lock_path, "dvc.lock").decode("utf-8"))
+        if os.path.lexists(lock_path)
         else {}
     ) or {}
     locked_stages: dict[str, Any] = dict(existing_lock.get("stages") or {})
 
     for stage_name in run_order:
         stage = stages[stage_name]
-        wdir, parsed_outs = preflight[stage_name]
+        wdir_raw, parsed_outs = preflight_specs[stage_name]
+        # Re-validate wdir immediately before execution (an earlier stage may have created symlinks).
+        wdir = _check_repo_path(repo_root, wf_dir, wdir_raw, f"stage {stage_name!r} wdir")
         cmd = str(stage["cmd"])
 
-        # Remove pre-existing non-persistent regular-file outputs before execution.
-        for out_rel, persist, out_abs in parsed_outs:
+        # Re-validate EVERY non-persistent output immediately before unlinking.
+        for out_rel, persist in parsed_outs:
             if persist:
                 continue
-            if out_abs.exists():
-                if not out_abs.is_file() or out_abs.is_symlink():
+            out_abs = _check_repo_path(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
+            if os.path.lexists(out_abs):
+                if os.path.islink(out_abs) or not out_abs.is_file():
                     sys.stderr.write(f"dvc shim: refusing to unlink non-regular output {out_rel!r}\\n")
                     return 2
                 out_abs.unlink()
@@ -977,34 +1038,37 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
 
         deps_locked = []
         for dep in stage.get("deps") or []:
-            dep_path = (wdir / str(dep)).resolve()
+            dep_path = _check_repo_path(repo_root, wdir, str(dep), f"stage {stage_name!r} dep")
             if not dep_path.is_file():
                 sys.stderr.write(f"dvc shim: missing dep {dep_path}\\n")
                 return 1
-            md5, size = _md5_file(dep_path)
+            md5, size = _md5_file(dep_path, f"stage {stage_name!r} dep")
             deps_locked.append({"path": str(dep), "hash": "md5", "md5": md5, "size": size})
 
         params_locked: dict[str, Any] = {}
         for p_entry in stage.get("params") or []:
             if isinstance(p_entry, dict):
                 for p_file, keys in p_entry.items():
-                    p_data = _load_yaml((wdir / p_file).read_text(encoding="utf-8")) or {}
+                    p_path = _check_repo_path(repo_root, wdir, str(p_file), f"stage {stage_name!r} params")
+                    p_data = _load_yaml(_read_regular_no_follow(p_path, "params").decode("utf-8")) or {}
                     tracked = params_locked.setdefault(str(p_file), {})
                     for k in keys:
                         tracked[str(k)] = _lookup_key(p_data, str(k))
             elif isinstance(p_entry, str):
-                p_data = _load_yaml((wdir / "params.yaml").read_text(encoding="utf-8")) or {}
+                p_path = _check_repo_path(repo_root, wdir, "params.yaml", f"stage {stage_name!r} params")
+                p_data = _load_yaml(_read_regular_no_follow(p_path, "params").decode("utf-8")) or {}
                 tracked = params_locked.setdefault("params.yaml", {})
                 tracked[p_entry] = _lookup_key(p_data, p_entry)
 
         outs_locked = []
-        for out_rel, _persist, out_abs in parsed_outs:
-            if out_abs.is_symlink() or not out_abs.is_file():
+        for out_rel, _persist in parsed_outs:
+            out_abs = _check_repo_path(repo_root, wdir, out_rel, f"stage {stage_name!r} out")
+            if os.path.islink(out_abs) or not out_abs.is_file():
                 sys.stderr.write(
                     f"dvc shim: stage {stage_name!r} did not produce regular output {out_rel!r}\\n"
                 )
                 return 1
-            md5, size = _md5_file(out_abs)
+            md5, size = _md5_file(out_abs, f"stage {stage_name!r} out")
             outs_locked.append({"path": out_rel, "hash": "md5", "md5": md5, "size": size})
 
         entry: dict[str, Any] = {"cmd": cmd, "deps": deps_locked, "outs": outs_locked}
@@ -1013,14 +1077,24 @@ def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: b
         locked_stages[str(stage_name)] = entry
 
     lock_doc = {"schema": "2.0", "stages": locked_stages}
-    lock_path.write_text(_dump_yaml(lock_doc), encoding="utf-8")
+    _atomic_write_no_follow(repo_root, wf_dir, "dvc.lock", _dump_yaml(lock_doc))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cd_dir, rest = _parse_dvc_args(args)
-    base_cwd = Path.cwd() if cd_dir is None else (Path.cwd() / cd_dir).resolve()
+    cwd_real = Path.cwd().resolve()
+    repo_root = _find_repo_boundary(cwd_real)
+    try:
+        base_cwd = (
+            cwd_real
+            if cd_dir is None
+            else _check_repo_path(repo_root, cwd_real, cd_dir, "--cd directory", allow_abs_inside=True)
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\\n")
+        return 2
     if not rest:
         sys.stderr.write("dvc shim: missing subcommand (supported: --version, repro)\\n")
         return 2
@@ -1044,26 +1118,43 @@ def main(argv: list[str] | None = None) -> int:
     targets = [a for a in rest[1:] if not a.startswith("-")]
 
     grouped: dict[Path, list[str] | None] = {}
-    if not targets:
-        grouped[(base_cwd / "dvc.yaml").resolve()] = None
-    else:
-        for raw in targets:
-            if ":" in raw:
-                raw_path, stage_name = raw.rsplit(":", 1)
-                candidate = (base_cwd / raw_path).resolve()
-                dvc_yaml = candidate if candidate.name == "dvc.yaml" else (candidate / "dvc.yaml")
-                cur = grouped.get(dvc_yaml)
-                if cur is None and dvc_yaml in grouped:
-                    continue
-                grouped.setdefault(dvc_yaml, []).append(stage_name)
-            else:
-                candidate = (base_cwd / raw).resolve()
-                dvc_yaml = candidate if candidate.name == "dvc.yaml" else (candidate / "dvc.yaml")
-                grouped[dvc_yaml] = None
+    try:
+        if not targets:
+            dvc_yaml = _check_repo_path(repo_root, base_cwd, "dvc.yaml", "dvc.yaml")
+            grouped[dvc_yaml] = None
+        else:
+            for raw in targets:
+                if ":" in raw:
+                    raw_path, stage_name = raw.rsplit(":", 1)
+                    candidate = _check_repo_path(
+                        repo_root, base_cwd, raw_path, "workflow target", allow_abs_inside=True
+                    )
+                    dvc_yaml = (
+                        candidate
+                        if candidate.name == "dvc.yaml"
+                        else _check_repo_path(repo_root, candidate, "dvc.yaml", "dvc.yaml")
+                    )
+                    cur = grouped.get(dvc_yaml)
+                    if cur is None and dvc_yaml in grouped:
+                        continue
+                    grouped.setdefault(dvc_yaml, []).append(stage_name)
+                else:
+                    candidate = _check_repo_path(
+                        repo_root, base_cwd, raw, "workflow target", allow_abs_inside=True
+                    )
+                    dvc_yaml = (
+                        candidate
+                        if candidate.name == "dvc.yaml"
+                        else _check_repo_path(repo_root, candidate, "dvc.yaml", "dvc.yaml")
+                    )
+                    grouped[dvc_yaml] = None
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\\n")
+        return 2
 
     for dvc_yaml, stage_filters in grouped.items():
         try:
-            rc = _run_dvc_yaml(dvc_yaml, stage_filters, dry_run=dry_run, single_item=single_item)
+            rc = _run_dvc_yaml(repo_root, dvc_yaml, stage_filters, dry_run=dry_run, single_item=single_item)
         except ValueError as exc:
             sys.stderr.write(f"{exc}\\n")
             return 2
