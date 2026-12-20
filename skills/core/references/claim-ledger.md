@@ -327,33 +327,31 @@ and evaluates deterministically to one of five effective states:
 ## Common commands
 
 Run these from the **project repository root** (so `--repo` defaults to the
-project's `.living/claims.json`), pointing Python at the bundled script under
-the Mycelium plugin root (`$MYCELIUM_PLUGIN_ROOT`, the ancestor containing
-`.claude-plugin/` and `.codex-plugin/`):
+project's `.living/claims.json`) via the verified repository launcher
+`.mycelium/helper.py` (no `$MYCELIUM_PLUGIN_ROOT` or `$(cat .mycelium/plugin-root)`
+shell variables needed):
 
 ```bash
-CLAIM_LEDGER="$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py"
-
-python3 "$CLAIM_LEDGER" init --analysis my-analysis
-python3 "$CLAIM_LEDGER" check
-python3 "$CLAIM_LEDGER" run-checks --write
-python3 "$CLAIM_LEDGER" verify --provenance-mode no-contradictions
-python3 "$CLAIM_LEDGER" sync-declared-deps --write
-python3 "$CLAIM_LEDGER" blast-radius params.yaml:model.alpha
-python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
+python3 .mycelium/helper.py claim_ledger init --analysis my-analysis
+python3 .mycelium/helper.py claim_ledger check
+python3 .mycelium/helper.py claim_ledger run-checks --write
+python3 .mycelium/helper.py claim_ledger verify --provenance-mode no-contradictions
+python3 .mycelium/helper.py claim_ledger sync-declared-deps --write
+python3 .mycelium/helper.py claim_ledger blast-radius params.yaml:model.alpha
+python3 .mycelium/helper.py claim_ledger plan-review --analysis-dir analysis/my-analysis --write
 # run the review; its report header carries **Claim ledger snapshot:** sha256:...
-python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
+python3 .mycelium/helper.py claim_ledger ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
   --bind F1=C8:epistemic --bind F15=:hygiene --clear C1 --write
 # Waiving a Major epistemic-category finding as :hygiene requires explicit human sign-off:
-python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
+python3 .mycelium/helper.py claim_ledger ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
   --bind F7=:hygiene --waive-hygiene-by "PI Name" --write
-python3 "$CLAIM_LEDGER" accept-assumption C8 a1 --by "PI Name" --write
-python3 "$CLAIM_LEDGER" resolve C8 F1 --status accepted_contingent --assumption a1 \
+python3 .mycelium/helper.py claim_ledger accept-assumption C8 a1 --by "PI Name" --write
+python3 .mycelium/helper.py claim_ledger resolve C8 F1 --status accepted_contingent --assumption a1 \
   --review .living/outputs/reviews/YYYY-MM-DD-review.md --write
-python3 "$CLAIM_LEDGER" flag-asset skcm_mut_count --caveat "44% 8-oxoG artifact" --by "PI Name" --write
-python3 "$CLAIM_LEDGER" unflag-asset skcm_mut_count --by "PI Name" \
+python3 .mycelium/helper.py claim_ledger flag-asset skcm_mut_count --caveat "44% 8-oxoG artifact" --by "PI Name" --write
+python3 .mycelium/helper.py claim_ledger unflag-asset skcm_mut_count --by "PI Name" \
   --note "re-called with the artifact filter" --write
-python3 "$CLAIM_LEDGER" gate-crystallize C1 C8
+python3 .mycelium/helper.py claim_ledger gate-crystallize C1 C8
 ```
 
 The first `ingest-review` of a report pins the evidence of every claim whose

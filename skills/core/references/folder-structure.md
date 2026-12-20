@@ -11,6 +11,7 @@ project-root/
 ├── AGENTS.md                              # Codex routing adapter
 ├── ENVIRONMENTS_INSTALLATIONS.md          # All env setup, dependencies, gotchas
 ├── .mycelium/                             # Gitignored provider-neutral session state
+│   ├── helper.py                          # Verified launcher for bundled Mycelium helpers
 │   └── plugin-root                        # Machine-local bundled-resource pointer
 ├── .claude/settings.local.json            # Claude hook registrations
 ├── .living/                               # The memory layer

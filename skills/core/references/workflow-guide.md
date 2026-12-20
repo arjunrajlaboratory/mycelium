@@ -86,10 +86,14 @@ step, and the step is run through the tool.**
   translates the tool's own record into
   `.living/log/declared-steps/` (one file per `dvc.yaml` or Snakemake
   rule), which the lineage index
-  reads (see "What Mycelium records"). Run it from the plugin, through the
-  pointer file, as the sections below show:
-  `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" snakemake` (or `dvc`). Do not copy it into the project: a
-  copy goes stale, and running a project copy counts as an analysis run.
+  reads (see "What Mycelium records"). For direct shell runs, invoke it
+  through the verified repository launcher:
+  `python3 .mycelium/helper.py export_declared_steps snakemake` (or `dvc`).
+  Inside Snakemake's `onsuccess:` handler and single-purpose `run.sh`
+  workflow wrappers, keep the `.mycelium/plugin-root` form shown below so
+  `lineage_index` verifies the wrapper trailer. Do not copy the script into
+  the project: a copy goes stale, and running a project copy counts as an
+  analysis run.
   Commit the record with the results it describes; never edit it by hand.
   It holds paths, hashes and sizes, never command text.
 
@@ -214,9 +218,11 @@ stages:
   create the folder it writes to, as the rule above says.
 - Run with `dvc repro analysis/expression-fit/dvc.yaml`, or `dvc repro -P`
   for every pipeline, and export in the same command:
-  `dvc repro analysis/expression-fit/dvc.yaml && python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" dvc`.
-  The same goes in `run.sh`. A bare `dvc repro` fails when there is no root
-  `dvc.yaml`.
+  `dvc repro analysis/expression-fit/dvc.yaml && python3 .mycelium/helper.py export_declared_steps dvc`.
+  Inside a single-purpose `run.sh` wrapper, use
+  `dvc repro analysis/expression-fit/dvc.yaml && python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" dvc`
+  so `lineage_index` recognizes the wrapper trailer. A bare `dvc repro` fails
+  when there is no root `dvc.yaml`.
 - The exporter reads `dvc.yaml` and `dvc.lock` with the YAML parser DVC
   installs, so run it with the Python DVC is installed in. If it stops with
   "no YAML parser", DVC lives in another environment (pipx, Homebrew): use
@@ -285,13 +291,13 @@ about), delete its file and export again.
 
 If two clones change the same record, git reports a merge conflict in it,
 and exports refuse to run until it is settled. Settle it with
-`python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" resolve <record>...`,
+`python3 .mycelium/helper.py export_declared_steps resolve <record>...`,
 which keeps every step either side recorded, then `git add` the record and
 export again. Never delete a conflicted record, or keep only one side: the
 other clone's steps would be lost.
 
 The lineage index reads these records beside its other sources:
-`python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" query --path <file>`
+`python3 .mycelium/helper.py lineage_index query --path <file>`
 names the declared step that wrote a file (joined to the observed write of
 the same bytes, or a `declared` write when no observation saw it, such as
 a cluster job) and the steps that read it. Answer "where did this come
