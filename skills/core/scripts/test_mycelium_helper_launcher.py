@@ -870,16 +870,59 @@ def test_stop_and_post_action_hooks_prefer_verified_helper_and_fail_closed(
         assert pa_dvc_non.returncode == 0, pa_dvc_non.stderr
         assert "DECLARED STEPS:" in pa_dvc_non.stdout, (non_export_cmd, pa_dvc_non.stdout)
 
-    # Compound-block / subshell-guarded exports also must not clear needs_export.
+    # Compound-block, multiline continuation, independently guarded `&&`,
+    # wrapper parity, and invalid-argument checks on `_dvc_run_needs_export`.
     assert ev._dvc_run_needs_export(
-        "dvc repro analysis/demo/dvc.yaml || { echo failed; python3 .mycelium/helper.py export_declared_steps dvc; }"
+        "dvc repro analysis/demo/dvc.yaml || { echo failed; python3 .mycelium/helper.py export_declared_steps dvc; }",
+        repo,
     ) is True
     assert ev._dvc_run_needs_export(
-        "dvc repro analysis/demo/dvc.yaml | python3 .mycelium/helper.py export_declared_steps dvc"
+        "dvc repro analysis/demo/dvc.yaml | python3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
     ) is True
     assert ev._dvc_run_needs_export(
-        "(dvc repro analysis/demo/dvc.yaml) && python3 .mycelium/helper.py export_declared_steps dvc"
+        "(dvc repro analysis/demo/dvc.yaml) && python3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
     ) is False
+    # Round 3 P3 #1: continuation newlines after `||` / `|` preserve the operator;
+    # newlines after a completed statement start a fresh unconditional statement.
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml || # fallback\n  python3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
+    ) is True
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml |\n  python3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
+    ) is True
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml && echo ok\npython3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
+    ) is False
+    assert ev._dvc_run_needs_export(
+        "(dvc repro analysis/demo/dvc.yaml && echo ok)\npython3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
+    ) is False
+    # Round 3 P3 #2: independently guarded `&&` exporter must not suppress reminder.
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml\ntest -f enable-export && python3.11 .mycelium/helper.py export_declared_steps dvc\ntrue",
+        repo,
+    ) is True
+    # Round 3 P3 #3: wrapper parity with `_consume_execution_wrapper`.
+    assert ev._dvc_run_needs_export("timeout 5m dvc repro analysis/demo/dvc.yaml", repo) is True
+    assert ev._dvc_run_needs_export("uv run --env-file .env dvc repro analysis/demo/dvc.yaml", repo) is True
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml; env -S 'echo preview' python3 .mycelium/helper.py export_declared_steps dvc",
+        repo,
+    ) is True
+    # Round 3 P3 #4: invalid exporter arguments (`--root --help`, trailing `done`) must not suppress.
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml && python3 .mycelium/helper.py export_declared_steps dvc --root --help || true",
+        repo,
+    ) is True
+    assert ev._dvc_run_needs_export(
+        "dvc repro analysis/demo/dvc.yaml && python3 .mycelium/helper.py export_declared_steps dvc done || true",
+        repo,
+    ) is True
 
     # 4. Stop block emits verified helper.py command that executes from both repo root
     #    and a subdirectory, and is suppressed by extract_data_lineage_event.
@@ -1115,6 +1158,36 @@ def test_session_start_and_compact_render_verified_recall_and_never_run_user_hel
         assert Path(rec_argv[1]).name == "recall_lessons.py"
         assert "helper.py" not in m_rec.group(1), (src, ctx)
     assert "user helper" in (user_repo / ".mycelium" / "helper.py").read_text(encoding="utf-8")
+
+    # Round 3 P2: Historical generated footers already persisted in `.living/INDEX.md`
+    # (both origin/main `$(cat .mycelium/plugin-root)` and `ba29a3d` `.mycelium/helper.py`)
+    # must be neutralized during startup and compact injection without editing INDEX.md,
+    # while unrelated prose in INDEX.md is preserved.
+    import generate_index as gi
+
+    historical_footers = (
+        '_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 .mycelium/helper.py recall_lessons --living-dir <path> --tag <tag>` or `--id L-N`._',
+        '_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir <path> --tag <tag>` or `--id L-N`._',
+    )
+    index_path = user_repo / ".living" / "INDEX.md"
+    base_index = index_path.read_text(encoding="utf-8")
+    assert gi._HEURISTIC_FOOTER in base_index
+    for idx_i, hist_footer in enumerate(historical_footers):
+        raw_index = base_index.replace(
+            gi._HEURISTIC_FOOTER,
+            f"Custom cluster note preserved verbatim.\n\n{hist_footer}",
+        )
+        index_path.write_text(raw_index, encoding="utf-8")
+        for src in ("startup", "compact"):
+            ctx = _run_health(user_repo, src, "sid-user-idx")
+            assert "Custom cluster note preserved verbatim." in ctx, (idx_i, src, ctx)
+            assert "python3 .mycelium/helper.py recall_lessons" not in ctx, (idx_i, src, ctx)
+            assert '$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py' not in ctx, (idx_i, src, ctx)
+            m_rec = re.search(r"To fetch matching entries:\s*`(python3 [^`]+)`", ctx)
+            assert m_rec, (idx_i, src, ctx)
+            assert Path(shlex.split(m_rec.group(1))[1]).name == "recall_lessons.py"
+        # Persisted INDEX.md left untouched.
+        assert index_path.read_text(encoding="utf-8") == raw_index
 
 
 def test_inherited_shared_state_override_persists_across_reopen_and_stop_exec(

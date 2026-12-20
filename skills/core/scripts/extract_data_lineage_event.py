@@ -15314,70 +15314,32 @@ def _decode_dvc_export_word(val: str, kind: str, raw: str) -> str:
 
 def _unwrap_stmt_prefix(
     words: list[tuple[str, str, str]],
+    cwd: Path,
 ) -> list[tuple[str, str, str]]:
-    """Strip leading env assignments and transparent runners (env/exec/command/time/uv run/poetry run/conda run)."""
+    """Strip leading env assignments and execution wrappers using the shared
+    ``_consume_execution_wrapper`` grammar (returning ``[]`` when a wrapper is
+    malformed or rewrites argv, such as ``env -S``)."""
     idx = 0
     n = len(words)
+    while idx < n and words[idx][1] != "argv_pass" and _SIMPLE_ASSIGN_RAW_RX.match(words[idx][2]):
+        idx += 1
+    decoded = [_decode_dvc_export_word(*w) for w in words]
+    cur_cwd = cwd
     while idx < n:
-        val, kind, raw = words[idx]
-        if kind != "argv_pass" and _SIMPLE_ASSIGN_RAW_RX.match(raw):
-            idx += 1
-            continue
-        if kind != "literal":
+        if words[idx][1] != "literal":
             break
-        base = os.path.basename(val)
-        if base in ("exec", "command", "time", "nohup", "noglob", "builtin"):
-            idx += 1
-            while idx < n and words[idx][1] == "literal" and words[idx][0].startswith("-"):
-                if words[idx][0] == "--":
-                    idx += 1
-                    break
-                idx += 1
-            continue
-        if base == "env":
-            idx += 1
-            while idx < n:
-                wval, wkind, wraw = words[idx]
-                if wkind != "argv_pass" and _SIMPLE_ASSIGN_RAW_RX.match(wraw):
-                    idx += 1
-                elif wkind == "literal" and wval == "--":
-                    idx += 1
-                    break
-                elif wkind == "literal" and wval in ("-u", "-C", "-S"):
-                    idx += 2
-                elif wkind == "literal" and wval.startswith("-"):
-                    idx += 1
-                else:
-                    break
-            continue
-        if base == "nice":
-            idx += 1
-            if idx < n and words[idx][1] == "literal" and words[idx][0] == "-n":
-                idx += 2
-            elif idx < n and words[idx][1] == "literal" and words[idx][0].startswith("-"):
-                idx += 1
-            continue
-        if base in ("uv", "poetry", "conda", "mamba", "micromamba") and idx + 1 < n:
-            if words[idx + 1][1] == "literal" and words[idx + 1][0] == "run":
-                idx += 2
-                while idx < n and words[idx][1] == "literal" and words[idx][0].startswith("-"):
-                    flag = words[idx][0]
-                    if flag == "--":
-                        idx += 1
-                        break
-                    if flag in ("-n", "--name", "-p", "--prefix", "--project", "--directory",
-                                "--python", "--with", "--group", "--extra", "-C", "--cwd"):
-                        idx += 2
-                    else:
-                        idx += 1
-                continue
-        break
+        if Path(decoded[idx]).name not in _EXECUTION_WRAPPERS:
+            break
+        consumed = _consume_execution_wrapper(decoded, idx, cur_cwd)
+        if consumed is None or consumed[0] <= idx:
+            return []
+        idx, cur_cwd = consumed
     return words[idx:]
 
 
-def _is_workspace_dvc_run_stmt(words: list[tuple[str, str, str]]) -> bool:
+def _is_workspace_dvc_run_stmt(words: list[tuple[str, str, str]], cwd: Path) -> bool:
     """True when a parsed simple command runs DVC in the workspace (not --temp/--run-all/--queue/--dry)."""
-    cmd = _unwrap_stmt_prefix(words)
+    cmd = _unwrap_stmt_prefix(words, cwd)
     if not cmd:
         return False
     head_val = _decode_dvc_export_word(*cmd[0])
@@ -15435,10 +15397,10 @@ def _is_workspace_dvc_run_stmt(words: list[tuple[str, str, str]]) -> bool:
     return not bool(set(level.options) & {"--dry", "--temp", "--run-all", "--queue"})
 
 
-def _is_dvc_export_stmt(words: list[tuple[str, str, str]]) -> bool:
+def _is_dvc_export_stmt(words: list[tuple[str, str, str]], cwd: Path) -> bool:
     """True when a parsed simple command invokes ``export_declared_steps`` for ``dvc``
     (directly or via ``helper.py`` / ``mycelium_helper.py``), without ``--help``."""
-    cmd = _unwrap_stmt_prefix(words)
+    cmd = _unwrap_stmt_prefix(words, cwd)
     if len(cmd) < 3:
         return False
     head_base = os.path.basename(_decode_dvc_export_word(*cmd[0]))
@@ -15479,15 +15441,22 @@ def _is_dvc_export_stmt(words: list[tuple[str, str, str]]) -> bool:
     else:
         return False
 
+    if any(
+        wkind == "literal" and _decode_dvc_export_word(wval, wkind, wraw) in ("-h", "--help")
+        for wval, wkind, wraw in rest
+    ):
+        return False
     positionals: list[tuple[str, str, str]] = []
     i = 0
     while i < len(rest):
         wval, wkind, wraw = rest[i]
         decoded = _decode_dvc_export_word(wval, wkind, wraw)
-        if wkind == "literal" and decoded in ("-h", "--help"):
-            return False
         if wkind == "literal" and decoded == "--root":
             if i + 1 >= len(rest):
+                return False
+            next_val, next_kind, next_raw = rest[i + 1]
+            next_decoded = _decode_dvc_export_word(next_val, next_kind, next_raw)
+            if next_kind == "literal" and next_decoded.startswith("-"):
                 return False
             i += 2
             continue
@@ -15508,15 +15477,21 @@ def _is_dvc_export_stmt(words: list[tuple[str, str, str]]) -> bool:
     return _decode_dvc_export_word(p_val, p_kind, p_raw) == "dvc"
 
 
-def _dvc_run_needs_export(bash_cmd: str, *, fallback_has_dvc: bool = False) -> bool:
+def _dvc_run_needs_export(
+    bash_cmd: str,
+    cwd: Path | None = None,
+    *,
+    fallback_has_dvc: bool = False,
+) -> bool:
     """Derive whether ``bash_cmd`` ran a workspace DVC command that was not
     followed by a top-level ``export_declared_steps ... dvc`` call.
 
-    Uses ``io_observer.read_shell()`` (stripping heredoc bodies) and
+    Uses ``io_observer.read_shell()`` (stripping heredoc bodies),
     ``shell_ast.scan_shell_tokens()`` (stripping ``#`` comments and tracking
-    quotes and control operators) so comments, heredocs, earlier exports,
-    ``||`` / ``|`` / ``&`` branches, and lookalike script names never suppress
-    the export reminder.
+    quotes and control operators), and ``_consume_execution_wrapper()`` so
+    comments, heredocs, continuation newlines after ``||``/``|``, independently
+    guarded ``&&`` chains, argv-rewriting wrappers (``env -S``), earlier
+    exports, and lookalike script names never suppress the export reminder.
     """
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -15524,6 +15499,7 @@ def _dvc_run_needs_export(bash_cmd: str, *, fallback_has_dvc: bool = False) -> b
     import io_observer
     import shell_ast
 
+    effective_cwd = cwd if cwd is not None else Path.cwd()
     reading = io_observer.read_shell(bash_cmd)
     if reading.unterminated:
         return fallback_has_dvc
@@ -15536,13 +15512,14 @@ def _dvc_run_needs_export(bash_cmd: str, *, fallback_has_dvc: bool = False) -> b
         return fallback_has_dvc
 
     needs_export = False
+    and_chain_from_dvc = False
     prec_op = "start"
     cur: list[tuple[str, str, str]] = []
     paren_depth = 0
     compound_depth = 0
 
     def _process_stmt(stmt_op: str, stmt_words: list[tuple[str, str, str]]) -> None:
-        nonlocal needs_export, compound_depth
+        nonlocal needs_export, and_chain_from_dvc, compound_depth
         while stmt_words and stmt_words[0][1] == "literal":
             head = stmt_words[0][0]
             if head in _COMPOUND_OPEN_WORDS:
@@ -15558,29 +15535,36 @@ def _dvc_run_needs_export(bash_cmd: str, *, fallback_has_dvc: bool = False) -> b
                 stmt_words = stmt_words[1:]
                 continue
             break
-        trailing_closes = 0
-        while stmt_words and stmt_words[-1][1] == "literal" and stmt_words[-1][0] in _COMPOUND_CLOSE_WORDS:
-            trailing_closes += 1
-            stmt_words = stmt_words[:-1]
-        if stmt_words:
-            if _is_workspace_dvc_run_stmt(stmt_words):
-                needs_export = True
-            elif (
-                needs_export
-                and paren_depth == 0
-                and compound_depth == 0
-                and stmt_op in (";", "\n", "&&")
-                and _is_dvc_export_stmt(stmt_words)
-            ):
-                needs_export = False
-        if trailing_closes:
-            compound_depth = max(0, compound_depth - trailing_closes)
+        if not stmt_words:
+            return
+        if _is_workspace_dvc_run_stmt(stmt_words, effective_cwd):
+            needs_export = True
+            and_chain_from_dvc = True
+            return
+        if (
+            needs_export
+            and paren_depth == 0
+            and compound_depth == 0
+            and (
+                stmt_op in (";", "\n")
+                or (stmt_op == "&&" and and_chain_from_dvc)
+            )
+            and _is_dvc_export_stmt(stmt_words, effective_cwd)
+        ):
+            needs_export = False
+            and_chain_from_dvc = False
+            return
+        # Any non-DVC statement breaks direct DVC `&&` chaining so an
+        # independently guarded `cond && export` cannot suppress the reminder.
+        if paren_depth == 0 and compound_depth == 0:
+            and_chain_from_dvc = False
 
     idx = 0
     n = len(tokens)
     while idx < n:
         val, kind, raw = tokens[idx]
         if kind == "op":
+            had_stmt = bool(cur)
             if cur:
                 _process_stmt(prec_op, cur)
                 cur = []
@@ -15588,6 +15572,13 @@ def _dvc_run_needs_export(bash_cmd: str, *, fallback_has_dvc: bool = False) -> b
                 paren_depth += 1
             elif val == ")":
                 paren_depth = max(0, paren_depth - 1)
+                prec_op = "group_end"
+            elif val == "\n":
+                # A newline immediately following `&&`, `||`, `|`, or `|&` with
+                # no intervening statement is a line continuation of that
+                # control operator, not a statement break.
+                if had_stmt or prec_op not in ("&&", "||", "|", "|&"):
+                    prec_op = "\n"
             else:
                 prec_op = val
             idx += 1
@@ -15837,7 +15828,7 @@ def main() -> int:
                         for p, src, _ecwd in matched
                     )
                     needs_export = _dvc_run_needs_export(
-                        args.bash_cmd, fallback_has_dvc=has_dvc
+                        args.bash_cmd, cwd, fallback_has_dvc=has_dvc
                     )
                     sys.stdout.buffer.write(
                         f"dvc_needs_export={1 if needs_export else 0}\n".encode("ascii")

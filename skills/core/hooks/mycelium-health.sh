@@ -1069,12 +1069,24 @@ PY
   MESSAGES="${MESSAGES}${SUMMARY_LINE}${MYCELIUM_NL}${MYCELIUM_NL}"
 
   # --- Inject INDEX.md knowledge cluster summaries ---
+  _mycelium_neutralize_index_footers() {
+    local text="$1"
+    local neutral='_Heuristic clustering: tags with ≥2 entries, top 6 by count. Fetch matching entries with Mycelium'"'"'s `recall_lessons` helper (`--living-dir <path> --tag <tag>` or `--id L-N`)._'
+    local old1='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir <path> --tag <tag>` or `--id L-N`._'
+    local old2='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 skills/core/scripts/recall_lessons.py --living-dir <path> --tag <tag>` or `--id L-N`._'
+    local old3='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 .mycelium/helper.py recall_lessons --living-dir <path> --tag <tag>` or `--id L-N`._'
+    text="${text//"$old1"/$neutral}"
+    text="${text//"$old2"/$neutral}"
+    text="${text//"$old3"/$neutral}"
+    printf '%s' "$text"
+  }
   INDEX_FILE="$LIVING_DIR/INDEX.md"
   if [ -f "$INDEX_FILE" ]; then
     # Only inject if sentinel markers are present (structured format — not legacy)
     if grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        KNOWLEDGE_SUMMARY=$(_mycelium_neutralize_index_footers "$KNOWLEDGE_SUMMARY")
         _MAP_PIECE="$KNOWLEDGE_SUMMARY"
         _RECALL_HINT=""
         if [ -f "$HERE/../scripts/recall_lessons.py" ]; then
@@ -1167,6 +1179,13 @@ elif [ "$SOURCE" = "compact" ]; then
     if [ -f "$INDEX_FILE" ] && [ ! -L "$INDEX_FILE" ] && grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _KS_NEUTRAL='_Heuristic clustering: tags with ≥2 entries, top 6 by count. Fetch matching entries with Mycelium'"'"'s `recall_lessons` helper (`--living-dir <path> --tag <tag>` or `--id L-N`)._'
+        _KS_OLD1='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/recall_lessons.py" --living-dir <path> --tag <tag>` or `--id L-N`._'
+        _KS_OLD2='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 skills/core/scripts/recall_lessons.py --living-dir <path> --tag <tag>` or `--id L-N`._'
+        _KS_OLD3='_Heuristic clustering: tags with ≥2 entries, top 6 by count. To fetch matching entries: `python3 .mycelium/helper.py recall_lessons --living-dir <path> --tag <tag>` or `--id L-N`._'
+        KNOWLEDGE_SUMMARY="${KNOWLEDGE_SUMMARY//"$_KS_OLD1"/$_KS_NEUTRAL}"
+        KNOWLEDGE_SUMMARY="${KNOWLEDGE_SUMMARY//"$_KS_OLD2"/$_KS_NEUTRAL}"
+        KNOWLEDGE_SUMMARY="${KNOWLEDGE_SUMMARY//"$_KS_OLD3"/$_KS_NEUTRAL}"
         _MAP_PIECE="$KNOWLEDGE_SUMMARY"
         _RECALL_HINT=""
         if [ -f "$HERE/../scripts/recall_lessons.py" ]; then
