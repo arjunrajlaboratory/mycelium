@@ -1,7 +1,7 @@
 {
   "schema_version": "mycelium.session_trace.v1",
   "name": "codex-yielded-and-helper-calls",
-  "description": "Anonymized Codex trace exercising export PATH + .mycelium/helper.py, same-session overlapping calls, and a yielded Bash call (no PostToolUse) closed cleanly via Codex rollout item_completed at Stop.",
+  "description": "Anonymized Codex trace exercising export PATH + .mycelium/helper.py, same-session overlapping calls, a main-agent yielded Bash call, and a Codex subagent yielded Bash call reconciled from its child rollout by main Stop.",
   "host": "codex",
   "repo_files": {
     ".living/learnings.md": "# Learnings\n\n### [2026-12-19] Seed demo learning\n- **Category**: tip\n- **Rule**: Keep trace replay learnings concise.\n- **What happened**: Seed entry for recall_lessons.\n- **Why it matters**: Gives recall_lessons a tagged match.\n- **Resolution**: Included in synthetic fixture.\n- **Tags**: [demo]\n- **mitigation_type**: structural\n- **structural_mitigation_candidate**: test_session_trace_replay.py\n",
@@ -30,13 +30,26 @@
       "type": "bash",
       "session_id": "trace-codex-1",
       "command": "echo yielded-codex-probe",
-      "skip_post_tool_use": true,
-      "codex_item_completed": true
+      "skip_post_tool_use": true
     },
     {
       "type": "bash",
       "session_id": "trace-codex-1",
-      "command": "python3 .mycelium/helper.py record_living_entry learning --living-dir .living --title 'Overlapping and yielded Codex calls flush cleanly' --category gotcha --rule 'Use .mycelium/helper.py for Mycelium utilities.' --what-happened 'Two scripts overlapped and a yielded probe skipped PostToolUse.' --why-it-matters 'Stop must reconcile yielded calls without leaking io/notes/.' --resolution 'Verified turn-end closes yielded calls.' --tag demo --mitigation-type structural --candidate 'test_session_trace_replay.py'"
+      "agent_id": "subagent-thread-1",
+      "agent_type": "research",
+      "command": "echo yielded-subagent-probe",
+      "skip_post_tool_use": true
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-codex-1",
+      "command": "python3 .mycelium/helper.py record_living_entry learning --living-dir .living --title 'Overlapping and yielded Codex calls flush cleanly' --category gotcha --rule 'Use .mycelium/helper.py for Mycelium utilities.' --what-happened 'Two scripts overlapped and main plus subagent yielded probes skipped PostToolUse.' --why-it-matters 'Stop must reconcile yielded calls without leaking io/notes/.' --resolution 'Verified turn-end closes main and subagent yielded calls.' --tag demo --mitigation-type structural --candidate 'test_session_trace_replay.py'"
+    },
+    {
+      "type": "deliver_codex_completions",
+      "session_id": "trace-codex-1",
+      "agent_id": "subagent-thread-1",
+      "mark_idle": true
     },
     {
       "type": "write_handoff",
@@ -66,12 +79,17 @@
       "analysis/demo/step_a.py",
       "analysis/demo/step_b.py"
     ],
+    "require_observations_non_unavailable": true,
+    "require_yielded_expired_reasons": [
+      "host-completed"
+    ],
     "forbid_helper_skips": true,
     "forbid_helper_actions": true,
     "forbid_redacted_summary_paths": true,
     "require_io_notes_empty": true,
     "require_io_open_empty": true,
     "require_zero_inline_note_hashes": true,
-    "require_completed_registry": true
+    "require_completed_registry": true,
+    "require_handoff_marker": "Replayed sanitized session trace through Mycelium hooks."
   }
 }

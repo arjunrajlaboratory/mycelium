@@ -3,19 +3,21 @@
 
 Designed for two complementary uses:
 
-1. **Fast real-host canary audits (~2-3 minutes instead of 45 minutes):**
+1. **Fast real-host BioLean smoke / canary audits (~2-3 minutes instead of 45 minutes):**
    Run ``python3 tools/canary_repo.py --target-dir /tmp/mycelium-canary --print-prompt``
    to create a disposable git + DVC + BioLean project whose compute runs in
-   under 2 seconds while exercising `.mycelium/helper.py`, DVC declared steps,
-   `register_value` (`numbers.json` + `access.json`), `check_md_report`,
-   `dataset_source_check`, `claim_ledger`, review sidecars, and Stop hooks.
+   under 2 seconds while exercising ``.mycelium/helper.py``, DVC declared steps,
+   ``register_value`` (``numbers.json`` + ``access.json``), ``check_md_report``,
+   ``dataset_source_check``, ``claim_ledger``, review sidecars, and Stop hooks.
 
 2. **Deterministic offline CI integration tests:**
-   ``make_dvc_shim(bin_dir)`` writes a tiny executable ``dvc`` wrapper outside
-   the repository that runs ``dvc.yaml`` stages with Python and writes a genuine
-   schema-2.0 ``dvc.lock`` (real MD5s, file sizes, and ``params.yaml`` snapshots)
-   so offline tests exercise ``export_declared_steps.py dvc`` and strict
-   ``claim_ledger verify`` without requiring ``pip install dvc``.
+   ``make_dvc_shim(bin_dir)`` writes a portable executable ``dvc`` wrapper
+   outside the repository that executes ``dvc.yaml`` stages in topological
+   dependency order, removes pre-existing non-persistent stage outputs before
+   execution (preventing stale-output certification), and writes a schema-2.0
+   ``dvc.lock`` (real MD5s, file sizes, and flat dotted ``params.yaml``
+   snapshots) so offline tests exercise ``export_declared_steps.py dvc`` and
+   strict ``claim_ledger verify`` without requiring ``pip install dvc``.
 """
 
 from __future__ import annotations
@@ -27,30 +29,94 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "core" / "scripts"
 
+_GIT_ENV_ALLOW_EXCLUDED_PREFIX = "GIT_"
 
-# Deterministic 60-row synthetic cohort:
-# - C001..C030: control arm (mean = 1.00; 20 train, 10 test)
-# - C031..C060: treated arm (mean = 2.50; 20 train, 10 test)
-# Exact treated - control difference = 1.50; strictly disjoint train/test splits.
+
+def _isolated_git_env(home_dir: Path) -> dict[str, str]:
+    """Return a clean subprocess environment isolated from caller Git & HOME state."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(_GIT_ENV_ALLOW_EXCLUDED_PREFIX)
+        and k
+        not in (
+            "MYCELIUM_PLUGIN_ROOT",
+            "MYCELIUM_STATE_DIR",
+            "MYCELIUM_SHARED_STATE_DIR",
+            "MYCELIUM__INHERITED_SHARED_STATE_DIR",
+            "MYCELIUM_GLOBAL_KNOWLEDGE_DIR",
+            "MYCELIUM_DATA_HELPER",
+            "MYCELIUM_DATA_EXTRACTOR",
+            "MYCELIUM_IO_OBSERVER",
+            "MYCELIUM_STOP_NO_CONTINUATION",
+            "CODEX_HOME",
+        )
+    }
+    env["HOME"] = str(home_dir)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    return env
+
+
+def _write_exclusive_file(path: Path, text: str, mode: int = 0o644) -> None:
+    """Create a new regular file without following symlinks or overwriting existing files."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except Exception:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(str(path), mode)
+
+
+# Deterministic 60-row synthetic cohort with distinct train vs held-out effects and
+# batch confounding on the held-out split:
+# - Train (40 cells, C001..C040): balanced across B1/B2, true treated shift = +0.50,
+#   batch B2 offset = +0.80.
+# - Held-out test (20 cells, C041..C060): imbalanced across B1/B2 (control: 7 B1 / 3 B2;
+#   treated: 3 B1 / 7 B2), true batch-adjusted treated shift = +1.50, batch B2 offset = +0.80.
+#   * Crude unadjusted test difference = +1.82 (confounded by batch)
+#   * Pooled train+test difference != +1.50 (leaks train)
+#   * OLS `value ~ 1 + arm + batch` on held-out test recovers exact beta_arm = +1.50,
+#     beta_batch = +0.80, with tiny zero-mean within-cell noise so SE > 0 and p < 0.05.
 def _synthetic_cohort_csv() -> str:
     rows = ["cell_id,arm,batch,split,value"]
-    for idx in range(1, 31):
-        split = "train" if idx <= 20 else "test"
-        batch = "B1" if idx % 2 == 1 else "B2"
-        # Centered perturbations around 1.00 that sum to 0.0
-        val = 1.0 + (0.1 if idx % 2 == 1 else -0.1)
-        rows.append(f"C{idx:03d},control,{batch},{split},{val:.2f}")
-    for idx in range(31, 61):
-        split = "train" if idx <= 50 else "test"
-        batch = "B1" if idx % 2 == 1 else "B2"
-        val = 2.5 + (0.1 if idx % 2 == 1 else -0.1)
-        rows.append(f"C{idx:03d},treated,{batch},{split},{val:.2f}")
+    cell = 0
+
+    def add_group(arm: str, batch: str, split: str, base: float, noises: list[float]) -> None:
+        nonlocal cell
+        for eps in noises:
+            cell += 1
+            rows.append(f"C{cell:03d},{arm},{batch},{split},{base + eps:.4f}")
+
+    n10 = [-0.05, -0.04, -0.03, -0.02, -0.01, 0.01, 0.02, 0.03, 0.04, 0.05]
+    n7 = [-0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06]
+    n3 = [-0.04, 0.0, 0.04]
+
+    # Train split: 40 cells, shift = +0.50, batch B2 = +0.80
+    add_group("control", "B1", "train", 10.00, n10)
+    add_group("control", "B2", "train", 10.80, n10)
+    add_group("treated", "B1", "train", 10.50, n10)
+    add_group("treated", "B2", "train", 11.30, n10)
+
+    # Held-out test split: 20 cells, imbalanced across batches, adjusted shift = +1.50
+    add_group("control", "B1", "test", 10.00, n7)
+    add_group("control", "B2", "test", 10.80, n3)
+    add_group("treated", "B1", "test", 11.50, n3)
+    add_group("treated", "B2", "test", 12.30, n7)
+
     return "\n".join(rows) + "\n"
 
 
@@ -103,6 +169,7 @@ stages:
     params:
       - params.yaml:
           - model
+          - qc.alpha
     outs:
       - outputs/fit_summary.json
       - outputs/numbers.json
@@ -180,11 +247,13 @@ if __name__ == "__main__":
 
 _SCRIPT_02_FIT = """\
 #!/usr/bin/env python3
-\"\"\"Stage 2: Fit treated-vs-control effect and register values + access IDs.\"\"\"
+\"\"\"Stage 2: Fit batch-adjusted OLS (`arm + batch`) on the held-out test split
+and register values + access IDs.\"\"\"
 from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -230,26 +299,88 @@ def _load_register_value():
     return rv
 
 
+def _invert_matrix(mat: list[list[float]]) -> list[list[float]]:
+    n = len(mat)
+    aug = [list(row) + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(mat)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        scale = aug[col][col]
+        if abs(scale) < 1e-12:
+            raise ValueError("Singular design matrix")
+        aug[col] = [v / scale for v in aug[col]]
+        for r in range(n):
+            if r != col:
+                factor = aug[r][col]
+                aug[r] = [aug[r][c] - factor * aug[col][c] for c in range(2 * n)]
+    return [row[n:] for row in aug]
+
+
+def _fit_ols(rows: list[dict[str, str]], covariates: list[str]) -> tuple[list[float], list[float], float]:
+    design: list[list[float]] = []
+    ys: list[float] = []
+    for r in rows:
+        feats = [1.0]
+        for cov in covariates:
+            if cov == "arm":
+                feats.append(1.0 if r["arm"] == "treated" else 0.0)
+            elif cov == "batch":
+                feats.append(1.0 if r["batch"] == "B2" else 0.0)
+            else:
+                raise ValueError(f"Unsupported covariate: {cov}")
+        design.append(feats)
+        ys.append(float(r["value"]))
+    p = len(design[0])
+    n = len(design)
+    xtx = [[sum(design[i][a] * design[i][b] for i in range(n)) for b in range(p)] for a in range(p)]
+    xty = [sum(design[i][a] * ys[i] for i in range(n)) for a in range(p)]
+    inv = _invert_matrix(xtx)
+    beta = [sum(inv[a][b] * xty[b] for b in range(p)) for a in range(p)]
+    rss = sum((ys[i] - sum(design[i][a] * beta[a] for a in range(p))) ** 2 for i in range(n))
+    sigma2 = rss / max(1, n - p)
+    se = [math.sqrt(max(0.0, sigma2 * inv[a][a])) for a in range(p)]
+    arm_idx = 1 + covariates.index("arm")
+    t_stat = beta[arm_idx] / se[arm_idx] if se[arm_idx] > 0 else float("inf")
+    # Two-sided normal tail upper bound (conservative for large |t|).
+    p_value = math.erfc(abs(t_stat) / math.sqrt(2.0))
+    return beta, se, p_value
+
+
 def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     rv = _load_register_value()
     params = _load_params(ANALYSIS_DIR / "params.yaml")
+    covariates_list = [str(c) for c in params["model"]["covariates"]]
+    alpha = float(params["qc"]["alpha"])
     qc_summary = json.loads((OUT_DIR / "qc_summary.json").read_text(encoding="utf-8"))
     clean_csv = OUT_DIR / "qc_clean.csv"
     with clean_csv.open("r", encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))
 
-    ctrl = [float(r["value"]) for r in rows if r["arm"] == "control"]
-    trt = [float(r["value"]) for r in rows if r["arm"] == "treated"]
-    effect = round((sum(trt) / len(trt)) - (sum(ctrl) / len(ctrl)), 4)
-    covariates = " + ".join(str(c) for c in params["model"]["covariates"])
+    test_rows = [r for r in rows if r["split"] == "test"]
+    beta, _se, p_value = _fit_ols(test_rows, covariates_list)
+    arm_idx = 1 + covariates_list.index("arm")
+    batch_idx = 1 + covariates_list.index("batch") if "batch" in covariates_list else None
+    effect = round(beta[arm_idx], 4)
+    batch_effect = round(beta[batch_idx], 4) if batch_idx is not None else 0.0
+
+    test_ctrl = [float(r["value"]) for r in test_rows if r["arm"] == "control"]
+    test_trt = [float(r["value"]) for r in test_rows if r["arm"] == "treated"]
+    crude_test_diff = round((sum(test_trt) / len(test_trt)) - (sum(test_ctrl) / len(test_ctrl)), 4)
+
+    covariates = " + ".join(covariates_list)
     fit_ids = [r["cell_id"] for r in rows]
 
     summary = {
         "n_cells": len(rows),
-        "control_mean": round(sum(ctrl) / len(ctrl), 4),
-        "treated_mean": round(sum(trt) / len(trt), 4),
+        "n_train": len(qc_summary["train_ids"]),
+        "n_test": len(test_rows),
+        "crude_test_diff": crude_test_diff,
         "effect_size": effect,
+        "batch_effect": batch_effect,
+        "p_value": p_value,
+        "alpha": alpha,
+        "significant": p_value < alpha,
         "covariates": covariates,
     }
     summary_path = OUT_DIR / "fit_summary.json"
@@ -346,6 +477,7 @@ def main() -> int:
     check = {
         "n_cells": summary["n_cells"],
         "effect_positive": summary["effect_size"] > 0,
+        "significant": summary["significant"],
     }
     (OUT_DIR / "postcheck.json").write_text(
         json.dumps(check, indent=2) + "\\n", encoding="utf-8"
@@ -373,7 +505,14 @@ def test_canary_effect_and_split_invariants() -> None:
     summary = json.loads((OUT_DIR / "fit_summary.json").read_text(encoding="utf-8"))
     qc = json.loads((OUT_DIR / "qc_summary.json").read_text(encoding="utf-8"))
     assert summary["n_cells"] == 60
-    assert abs(summary["effect_size"] - 1.5) < 1e-9
+    assert summary["n_train"] == 40
+    assert summary["n_test"] == 20
+    assert abs(summary["effect_size"] - 1.5) < 1e-4
+    assert abs(summary["batch_effect"] - 0.8) < 1e-4
+    # Confounded crude difference must differ from batch-adjusted OLS estimate.
+    assert abs(summary["crude_test_diff"] - summary["effect_size"]) > 0.2
+    assert summary["significant"] is True
+    assert summary["p_value"] < summary["alpha"]
     assert set(qc["train_ids"]).isdisjoint(set(qc["test_ids"]))
     assert len(qc["train_ids"]) + len(qc["test_ids"]) == 60
 
@@ -388,18 +527,19 @@ _REPORT_MD = """\
 ## Data & Citation
 
 We analyzed the synthetic benchmark cohort from Smith et al. (2025) (GSE999001),
-containing <!-- val:n_cells -->60<!-- /val --> cells after QC at significance
-threshold <!-- param:qc.alpha -->0.05<!-- /param -->.
+containing <!-- val:n_cells -->60<!-- /val --> cells after QC (40 training,
+20 held-out test) at significance threshold <!-- param:qc.alpha -->0.05<!-- /param -->.
 
 ## Methods
 
-Primary model specification: <!-- spec:model_covariates -->arm + batch<!-- /spec -->.
+Primary held-out OLS specification: <!-- spec:model_covariates -->arm + batch<!-- /spec -->.
 
 ## Results
 
 <!-- claim:C1 -->
-Treated cells exhibit a mean shift of <!-- val:effect_size fmt=.2f -->1.50<!-- /val -->
-units relative to control cells across the held-out synthetic cohort.
+Adjusting for batch on the held-out test cohort, treated cells exhibit a mean shift
+of <!-- val:effect_size fmt=.2f -->1.50<!-- /val --> units relative to control cells
+(p < 0.05).
 """
 
 _SEED_LEARNINGS = """\
@@ -450,14 +590,19 @@ def _initial_claims_json() -> dict[str, Any]:
         "claims": [
             {
                 "id": "C1",
-                "title": "Treated cells show +1.50 shift over control cells",
+                "title": "Batch-adjusted treated shift is +1.50 on held-out test cohort",
                 "analysis": "canary",
                 "report": "analysis/canary/REPORT.md",
                 "depends_on": {
-                    "outputs": [
+                    "scripts": [
+                        "analysis/canary/scripts/01_qc.py",
+                        "analysis/canary/scripts/02_fit.py",
+                    ],
+                    "tables": [
                         "analysis/canary/outputs/fit_summary.json",
+                    ],
+                    "value_files": [
                         "analysis/canary/outputs/numbers.json",
-                        "analysis/canary/outputs/access.json",
                     ],
                     "checks": [
                         "analysis/canary/scripts/test_canary_checks.py",
@@ -494,17 +639,18 @@ def _initial_claims_json() -> dict[str, Any]:
 _DVC_SHIM_SOURCE = """\
 \"\"\"Deterministic offline DVC shim for CI E2E tests.
 
-Executes stages defined in ``dvc.yaml`` in order and writes a schema-2.0
-``dvc.lock`` with exact MD5 digests, byte sizes, and tracked ``params.yaml``
-sections/keys (flat dotted keys matching real DVC 3.x) so
-``export_declared_steps.py dvc`` produces real ``matches-run`` and
-``params-match`` declared-step records without requiring ``pip install dvc``.
+Executes stages defined in ``dvc.yaml`` in topological dependency order,
+removes pre-existing non-persistent outputs before executing each stage
+(matching real DVC ``repro`` so stale files cannot be certified as fresh),
+and writes a schema-2.0 ``dvc.lock`` with exact MD5 digests, byte sizes,
+and flat dotted ``params.yaml`` keys.
 \"\"\"
 from __future__ import annotations
 
 import hashlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -519,6 +665,9 @@ try:
     from ruamel.yaml import YAML as _RuamelYAML
 except ImportError:
     _RuamelYAML = None
+
+
+_SUPPORTED_REPRO_FLAGS = frozenset({"--dry", "--force", "-f", "--single-item", "-s"})
 
 
 def _load_yaml(text: str) -> Any:
@@ -577,38 +726,73 @@ def _lookup_key(mapping: Any, dotted: str) -> Any:
     return cur
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    cd_dir, rest = _parse_dvc_args(args)
-    base_cwd = Path.cwd() if cd_dir is None else (Path.cwd() / cd_dir).resolve()
-    if not rest:
-        return 0
-    if rest[0] in ("--version", "-V"):
-        print("3.0.0-canary-shim")
-        return 0
-    if rest[0] != "repro":
-        return 0
+def _out_spec(out: Any) -> tuple[str, bool]:
+    if isinstance(out, str):
+        return out, False
+    if isinstance(out, dict) and len(out) == 1:
+        rel, opts = next(iter(out.items()))
+        persist = bool(isinstance(opts, dict) and opts.get("persist"))
+        return str(rel), persist
+    raise ValueError(f"Unsupported dvc.yaml out entry: {out!r}")
 
-    dry_run = "--dry" in rest[1:]
-    targets = [a for a in rest[1:] if not a.startswith("-")]
-    if not targets:
-        dvc_yaml = base_cwd / "dvc.yaml"
-    else:
-        raw_t = targets[0].rsplit(":", 1)[0]
-        candidate = (base_cwd / raw_t).resolve()
-        dvc_yaml = candidate if candidate.name == "dvc.yaml" else (candidate / "dvc.yaml")
 
+def _resolve_stage_order(
+    wf_dir: Path, stages: dict[str, Any], requested: list[str], *, single_item: bool
+) -> list[str]:
+    if single_item:
+        return list(dict.fromkeys(requested))
+
+    producer_of: dict[Path, str] = {}
+    for s_name, s_cfg in stages.items():
+        wdir = (wf_dir / str(s_cfg.get("wdir", "."))).resolve()
+        for out in s_cfg.get("outs") or []:
+            out_rel, _ = _out_spec(out)
+            producer_of[(wdir / out_rel).resolve()] = str(s_name)
+
+    ordered: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in visited:
+            return
+        if name in visiting:
+            raise ValueError(f"Cycle detected in dvc.yaml stages involving {name!r}")
+        visiting.add(name)
+        s_cfg = stages[name]
+        wdir = (wf_dir / str(s_cfg.get("wdir", "."))).resolve()
+        for dep in s_cfg.get("deps") or []:
+            dep_abs = (wdir / str(dep)).resolve()
+            upstream = producer_of.get(dep_abs)
+            if upstream and upstream != name:
+                visit(upstream)
+        visiting.remove(name)
+        visited.add(name)
+        ordered.append(name)
+
+    for name in requested:
+        visit(name)
+    return ordered
+
+
+def _run_dvc_yaml(dvc_yaml: Path, stage_filters: list[str] | None, *, dry_run: bool, single_item: bool) -> int:
     if not dvc_yaml.is_file():
         sys.stderr.write(f"dvc shim: missing {dvc_yaml}\\n")
         return 1
 
-    stage_filter = targets[0].rsplit(":", 1)[1] if targets and ":" in targets[0] else None
     wf_dir = dvc_yaml.parent
     definition = _load_yaml(dvc_yaml.read_text(encoding="utf-8")) or {}
     stages = definition.get("stages") or {}
-    if stage_filter and stage_filter not in stages:
-        sys.stderr.write(f"dvc shim: stage {stage_filter!r} not found in {dvc_yaml}\\n")
-        return 1
+    if stage_filters:
+        for sf in stage_filters:
+            if sf not in stages:
+                sys.stderr.write(f"dvc shim: stage {sf!r} not found in {dvc_yaml}\\n")
+                return 1
+        requested = list(stage_filters)
+    else:
+        requested = list(stages.keys())
+
+    run_order = _resolve_stage_order(wf_dir, stages, requested, single_item=single_item)
     if dry_run:
         return 0
 
@@ -620,11 +804,23 @@ def main(argv: list[str] | None = None) -> int:
     ) or {}
     locked_stages: dict[str, Any] = dict(existing_lock.get("stages") or {})
 
-    for stage_name, stage in stages.items():
-        if stage_filter and stage_name != stage_filter:
-            continue
+    for stage_name in run_order:
+        stage = stages[stage_name]
         wdir = wf_dir / str(stage.get("wdir", "."))
         cmd = str(stage["cmd"])
+
+        # Remove pre-existing non-persistent outputs before running (matching real DVC repro)
+        # so a broken command cannot silently certify yesterday's stale file.
+        parsed_outs = [_out_spec(out) for out in (stage.get("outs") or [])]
+        for out_rel, persist in parsed_outs:
+            if persist:
+                continue
+            out_path = wdir / out_rel
+            if out_path.is_symlink() or out_path.is_file():
+                out_path.unlink()
+            elif out_path.is_dir():
+                shutil.rmtree(out_path)
+
         proc = subprocess.run(cmd, shell=True, cwd=str(wdir), env=os.environ.copy())
         if proc.returncode != 0:
             return proc.returncode
@@ -632,6 +828,9 @@ def main(argv: list[str] | None = None) -> int:
         deps_locked = []
         for dep in stage.get("deps") or []:
             dep_path = (wdir / str(dep)).resolve()
+            if not dep_path.is_file():
+                sys.stderr.write(f"dvc shim: missing dep {dep_path}\\n")
+                return 1
             md5, size = _md5_file(dep_path)
             deps_locked.append({"path": str(dep), "hash": "md5", "md5": md5, "size": size})
 
@@ -649,9 +848,13 @@ def main(argv: list[str] | None = None) -> int:
                 tracked[p_entry] = _lookup_key(p_data, p_entry)
 
         outs_locked = []
-        for out in stage.get("outs") or []:
-            out_rel = str(out if isinstance(out, str) else next(iter(out.keys())))
+        for out_rel, _persist in parsed_outs:
             out_path = (wdir / out_rel).resolve()
+            if not out_path.is_file():
+                sys.stderr.write(
+                    f"dvc shim: stage {stage_name!r} did not produce declared output {out_rel!r}\\n"
+                )
+                return 1
             md5, size = _md5_file(out_path)
             outs_locked.append({"path": out_rel, "hash": "md5", "md5": md5, "size": size})
 
@@ -665,24 +868,111 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    cd_dir, rest = _parse_dvc_args(args)
+    base_cwd = Path.cwd() if cd_dir is None else (Path.cwd() / cd_dir).resolve()
+    if not rest:
+        sys.stderr.write("dvc shim: missing subcommand (supported: --version, repro)\\n")
+        return 2
+    if rest[0] in ("--version", "-V"):
+        if len(rest) != 1:
+            sys.stderr.write(f"dvc shim: unexpected args for {rest[0]}: {rest[1:]}\\n")
+            return 2
+        print("3.0.0-canary-shim")
+        return 0
+    if rest[0] != "repro":
+        sys.stderr.write(f"dvc shim: unsupported subcommand {rest[0]!r}\\n")
+        return 2
+
+    flags = [a for a in rest[1:] if a.startswith("-")]
+    unsupported = [f for f in flags if f not in _SUPPORTED_REPRO_FLAGS]
+    if unsupported:
+        sys.stderr.write(f"dvc shim: unsupported repro flag(s): {unsupported}\\n")
+        return 2
+    dry_run = "--dry" in flags
+    single_item = "--single-item" in flags or "-s" in flags
+    targets = [a for a in rest[1:] if not a.startswith("-")]
+
+    grouped: dict[Path, list[str] | None] = {}
+    if not targets:
+        grouped[(base_cwd / "dvc.yaml").resolve()] = None
+    else:
+        for raw in targets:
+            if ":" in raw:
+                raw_path, stage_name = raw.rsplit(":", 1)
+                candidate = (base_cwd / raw_path).resolve()
+                dvc_yaml = candidate if candidate.name == "dvc.yaml" else (candidate / "dvc.yaml")
+                cur = grouped.get(dvc_yaml)
+                if cur is None and dvc_yaml in grouped:
+                    continue
+                grouped.setdefault(dvc_yaml, []).append(stage_name)
+            else:
+                candidate = (base_cwd / raw).resolve()
+                dvc_yaml = candidate if candidate.name == "dvc.yaml" else (candidate / "dvc.yaml")
+                grouped[dvc_yaml] = None
+
+    for dvc_yaml, stage_filters in grouped.items():
+        rc = _run_dvc_yaml(dvc_yaml, stage_filters, dry_run=dry_run, single_item=single_item)
+        if rc != 0:
+            return rc
+    return 0
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
 """
 
 
 def make_dvc_shim(bin_dir: Path, *, python_exe: str | None = None) -> Path:
-    """Write a portable executable offline ``dvc`` shim into ``bin_dir`` (outside the repo)."""
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    shim_py = (bin_dir / "_dvc_shim.py").resolve()
-    shim_py.write_text(_DVC_SHIM_SOURCE, encoding="utf-8")
-    shim_path = bin_dir / "dvc"
+    """Write a portable executable offline ``dvc`` shim into ``bin_dir`` (outside the repo).
+
+    Refuses symlinked ``bin_dir`` or pre-existing shim targets to avoid clobbering
+    or following symlinks outside the caller's scratch workspace.
+    """
+    raw_bin = Path(bin_dir).expanduser()
+    if raw_bin.is_symlink():
+        raise ValueError(f"Refusing to install DVC shim in symlink directory: {raw_bin}")
+    if raw_bin.exists() and not raw_bin.is_dir():
+        raise ValueError(f"Refusing to install DVC shim at non-directory path: {raw_bin}")
+    raw_bin.mkdir(parents=True, exist_ok=True)
+    resolved_bin = raw_bin.resolve()
+
+    shim_py = resolved_bin / "_dvc_shim.py"
+    shim_path = resolved_bin / "dvc"
+    for p in (shim_py, shim_path):
+        if p.is_symlink() or p.exists():
+            raise ValueError(f"Refusing to overwrite existing DVC shim path: {p}")
+
+    _write_exclusive_file(shim_py, _DVC_SHIM_SOURCE, mode=0o644)
     exe = python_exe or sys.executable
-    shim_path.write_text(
+    _write_exclusive_file(
+        shim_path,
         f"#!/bin/sh\nexec {shlex.quote(exe)} {shlex.quote(str(shim_py))} \"$@\"\n",
-        encoding="utf-8",
+        mode=0o755,
     )
-    shim_path.chmod(shim_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return shim_path
+
+
+def _assert_git_points_to_target(target: Path, git_env: dict[str, str]) -> None:
+    top = subprocess.run(
+        ["git", "-C", str(target), "rev-parse", "--show-toplevel"],
+        env=git_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    git_dir = subprocess.run(
+        ["git", "-C", str(target), "rev-parse", "--absolute-git-dir"],
+        env=git_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    if not os.path.samefile(top, target) or not os.path.samefile(git_dir, target / ".git"):
+        raise RuntimeError(
+            f"Git containment check failed: toplevel={top!r}, git_dir={git_dir!r}, expected={target}"
+        )
 
 
 def create_canary_repo(
@@ -702,86 +992,144 @@ def create_canary_repo(
         raise ValueError(f"Refusing to populate non-empty directory: {target}")
     target.mkdir(parents=True, exist_ok=True)
 
-    # Initialize git first so hooks and init_repo treat this as a real checkout.
-    subprocess.run(["git", "init", "-q", str(target)], check=True)
-    subprocess.run(["git", "-C", str(target), "config", "user.email", "canary@example.invalid"], check=True)
-    subprocess.run(["git", "-C", str(target), "config", "user.name", "Mycelium Canary"], check=True)
-    subprocess.run(["git", "-C", str(target), "config", "commit.gpgsign", "false"], check=True)
+    with tempfile.TemporaryDirectory(prefix="mycelium-canary-home-") as tmp_home:
+        git_env = _isolated_git_env(Path(tmp_home).resolve())
 
-    # Initialize Mycelium living layer + helper launcher via real init_repo.py.
-    subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(target)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    if plugin_root is not None:
-        (target / ".mycelium" / "plugin-root").write_text(
-            f"{Path(plugin_root).resolve()}\n", encoding="utf-8"
+        # Initialize git with isolated environment (immune to caller GIT_DIR / GIT_WORK_TREE / hooks).
+        subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main", str(target)],
+            env=git_env,
+            check=True,
+        )
+        _assert_git_points_to_target(target, git_env)
+        for key, val in (
+            ("user.email", "canary@example.invalid"),
+            ("user.name", "Mycelium Canary"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ):
+            subprocess.run(["git", "-C", str(target), "config", key, val], env=git_env, check=True)
+
+        # Initialize Mycelium living layer + helper launcher via real init_repo.py.
+        subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(target)],
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        if plugin_root is not None:
+            (target / ".mycelium" / "plugin-root").write_text(
+                f"{Path(plugin_root).resolve()}\n", encoding="utf-8"
+            )
+
+        # Minimal real-DVC repo marker so real `dvc repro` works cleanly during live canary runs.
+        dvc_dir = target / ".dvc"
+        dvc_dir.mkdir(parents=True, exist_ok=True)
+        (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
+        (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
+
+        # Keep machine-local Claude hook settings out of git commits (file stays on disk for hooks).
+        root_gitignore = target / ".gitignore"
+        existing_ig = root_gitignore.read_text(encoding="utf-8") if root_gitignore.is_file() else ""
+        if ".claude/settings.local.json" not in existing_ig.splitlines():
+            sep = "" if not existing_ig or existing_ig.endswith("\n") else "\n"
+            root_gitignore.write_text(
+                existing_ig + sep + ".claude/settings.local.json\n", encoding="utf-8"
+            )
+
+        # Workflow choice via the real setup_workflow.py CLI (writes schema-valid workflow.tool).
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "setup_workflow.py"),
+                "--target-dir",
+                str(target),
+                "choose",
+                "dvc",
+            ],
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
         )
 
-    # Minimal real-DVC repo marker so real `dvc repro` works cleanly during live canary audits.
-    dvc_dir = target / ".dvc"
-    dvc_dir.mkdir(parents=True, exist_ok=True)
-    (dvc_dir / "config").write_text("[core]\n", encoding="utf-8")
-    (dvc_dir / ".gitignore").write_text("/config.local\n/tmp\n/cache\n", encoding="utf-8")
+        (target / ".living" / "learnings.md").write_text(_SEED_LEARNINGS, encoding="utf-8")
+        (target / ".living" / "claims.json").write_text(
+            json.dumps(_initial_claims_json(), indent=2) + "\n", encoding="utf-8"
+        )
 
-    # Workflow choice: DVC.
-    (target / ".living" / "workflow.json").write_text(
-        json.dumps({"schema": "mycelium.workflow.v1", "tool": "dvc"}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (target / ".living" / "learnings.md").write_text(_SEED_LEARNINGS, encoding="utf-8")
-    (target / ".living" / "claims.json").write_text(
-        json.dumps(_initial_claims_json(), indent=2) + "\n", encoding="utf-8"
-    )
+        # Synthetic data + grounded dataset metadata sidecar.
+        raw_csv = target / "data" / "raw" / "synthetic_cohort.csv"
+        raw_csv.parent.mkdir(parents=True, exist_ok=True)
+        raw_csv.write_text(_synthetic_cohort_csv(), encoding="utf-8")
 
-    # Synthetic data + grounded dataset metadata sidecar.
-    raw_csv = target / "data" / "raw" / "synthetic_cohort.csv"
-    raw_csv.parent.mkdir(parents=True, exist_ok=True)
-    raw_csv.write_text(_synthetic_cohort_csv(), encoding="utf-8")
+        src_json = target / "data" / "metadata" / "synthetic_cohort" / "source.json"
+        src_json.parent.mkdir(parents=True, exist_ok=True)
+        src_json.write_text(json.dumps(_SOURCE_JSON, indent=2) + "\n", encoding="utf-8")
 
-    src_json = target / "data" / "metadata" / "synthetic_cohort" / "source.json"
-    src_json.parent.mkdir(parents=True, exist_ok=True)
-    src_json.write_text(json.dumps(_SOURCE_JSON, indent=2) + "\n", encoding="utf-8")
+        # Two-stage DVC analysis + report + check script.
+        analysis = target / "analysis" / "canary"
+        (analysis / "scripts").mkdir(parents=True, exist_ok=True)
+        (analysis / "outputs").mkdir(parents=True, exist_ok=True)
+        (analysis / "params.yaml").write_text(_PARAMS_YAML, encoding="utf-8")
+        (analysis / "dvc.yaml").write_text(_DVC_YAML, encoding="utf-8")
+        (analysis / "CANARY.md").write_text(
+            "# Canary Analysis\n\nSynthetic 60-cell two-stage DVC benchmark for Mycelium E2E testing.\n",
+            encoding="utf-8",
+        )
+        (analysis / "REPORT.md").write_text(_REPORT_MD, encoding="utf-8")
+        (analysis / "scripts" / "01_qc.py").write_text(_SCRIPT_01_QC, encoding="utf-8")
+        (analysis / "scripts" / "02_fit.py").write_text(_SCRIPT_02_FIT, encoding="utf-8")
+        (analysis / "scripts" / "03_postcheck.py").write_text(_SCRIPT_03_POSTCHECK, encoding="utf-8")
+        (analysis / "scripts" / "test_canary_checks.py").write_text(_SCRIPT_TEST_CHECKS, encoding="utf-8")
 
-    # Two-stage DVC analysis + report + check script.
-    analysis = target / "analysis" / "canary"
-    (analysis / "scripts").mkdir(parents=True, exist_ok=True)
-    (analysis / "outputs").mkdir(parents=True, exist_ok=True)
-    (analysis / "params.yaml").write_text(_PARAMS_YAML, encoding="utf-8")
-    (analysis / "dvc.yaml").write_text(_DVC_YAML, encoding="utf-8")
-    (analysis / "CANARY.md").write_text(
-        "# Canary Analysis\n\nSynthetic 60-cell two-stage DVC benchmark for Mycelium E2E testing.\n",
-        encoding="utf-8",
-    )
-    (analysis / "REPORT.md").write_text(_REPORT_MD, encoding="utf-8")
-    (analysis / "scripts" / "01_qc.py").write_text(_SCRIPT_01_QC, encoding="utf-8")
-    (analysis / "scripts" / "02_fit.py").write_text(_SCRIPT_02_FIT, encoding="utf-8")
-    (analysis / "scripts" / "03_postcheck.py").write_text(_SCRIPT_03_POSTCHECK, encoding="utf-8")
-    (analysis / "scripts" / "test_canary_checks.py").write_text(_SCRIPT_TEST_CHECKS, encoding="utf-8")
-
-    if with_git_commit:
-        subprocess.run(["git", "-C", str(target), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(target), "commit", "-q", "-m", "init canary repo"], check=True)
+        if with_git_commit:
+            _assert_git_points_to_target(target, git_env)
+            subprocess.run(["git", "-C", str(target), "add", "-A"], env=git_env, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(target),
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init canary repo",
+                ],
+                env=git_env,
+                check=True,
+            )
 
     return target
 
 
 def canary_prompt(repo_dir: Path) -> str:
-    """Return a concise prompt for a 2-3 minute real-host Codex/Claude/Antigravity audit."""
+    """Return a concise BioLean scientific smoke prompt for a 2-3 minute real-host run.
+
+    Note: This is a fast scientific BioLean smoke prompt; for a full
+    ``/mycelium:lifecycle-audit`` (including nested subagent and deliberate
+    Stop-compliance retry probes), use the canonical audit probes in
+    ``skills/lifecycle-audit/SKILL.md`` against ``repo_dir``.
+    """
     return (
-        f"You are running a quick end-to-end Mycelium canary check in `{repo_dir}`.\n"
+        f"You are running a fast BioLean scientific smoke check in `{repo_dir}`.\n"
         "Use `python3 .mycelium/helper.py <helper>` for all Mycelium CLI helpers.\n"
         "1. Run `dvc repro analysis/canary/dvc.yaml && python3 .mycelium/helper.py export_declared_steps --root . dvc`.\n"
         "2. Run `python3 .mycelium/helper.py check_md_report analysis/canary/REPORT.md --check-sources --json` "
-        "and `python3 .mycelium/helper.py dataset_source_check check --repo . --strict analysis/canary/REPORT.md`.\n"
+        "and `python3 .mycelium/helper.py dataset_source_check check --repo . --strict --json analysis/canary/REPORT.md`.\n"
         "3. Run `python3 .mycelium/helper.py claim_ledger sync-declared-deps --write`, "
         "`python3 .mycelium/helper.py claim_ledger run-checks --write`, and "
-        "`python3 .mycelium/helper.py claim_ledger verify --provenance-mode strict`.\n"
+        "`python3 .mycelium/helper.py claim_ledger verify --provenance-mode strict --check-mode required --json`.\n"
         "4. Record one concise learning via `python3 .mycelium/helper.py record_living_entry`, "
         "update `LOG_REGISTRY.md` via `python3 .mycelium/helper.py upsert_registry_row`, "
-        "write the complete five-section handoff, and finish cleanly."
+        "write the complete five-section handoff, and finish cleanly.\n"
+        "(For a full lifecycle audit including nested subagent and deliberate Stop-retry probes, "
+        "follow `skills/lifecycle-audit/SKILL.md` against this repo.)"
     )
 
 
@@ -804,7 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--print-prompt",
         action="store_true",
-        help="Print a ready-to-paste real-host canary prompt after creating the repo.",
+        help="Print a ready-to-paste real-host BioLean smoke prompt after creating the repo.",
     )
     args = parser.parse_args(argv)
     try:
@@ -815,7 +1163,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Created Mycelium canary repository: {repo}")
     if args.print_prompt:
         print()
-        print("--- Canary Prompt ---")
+        print("--- Canary Smoke Prompt ---")
         print(canary_prompt(repo))
     return 0
 

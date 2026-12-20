@@ -1,10 +1,14 @@
 {
   "schema_version": "mycelium.session_trace.v1",
   "name": "claude-dvc-export-and-subagent-isolation",
-  "description": "Anonymized Claude trace exercising paired dvc repro + .mycelium/helper.py export_declared_steps (suppressing duplicate DECLARED STEPS reminder) alongside a concurrent read-only subagent that stops cleanly without disturbing the primary session.",
+  "description": "Anonymized Claude trace exercising unpaired vs paired dvc repro + .mycelium/helper.py export_declared_steps (positive reminder control + suppression), real agent_id subagent tracking, concurrent root isolation, and Claude PostToolUseFailure exit-code capture.",
   "host": "claude",
   "use_canary_repo": true,
   "dvc_enabled": true,
+  "repo_files": {
+    "analysis/canary/scripts/subagent_check.py": "from pathlib import Path\nPath('analysis/canary/outputs/subagent_note.txt').write_text('ok\\n', encoding='utf-8')\n",
+    "analysis/canary/scripts/fail_probe.py": "import sys\nfrom pathlib import Path\n_ = Path('data/raw/synthetic_cohort.csv').read_text(encoding='utf-8')\nsys.stderr.write('intentional failure\\n')\nraise SystemExit(1)\n"
+  },
   "events": [
     {
       "type": "session_start",
@@ -14,27 +18,45 @@
     {
       "type": "bash",
       "session_id": "trace-claude-primary",
+      "command": "dvc repro analysis/canary/dvc.yaml:qc"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-claude-primary",
       "command": "dvc repro analysis/canary/dvc.yaml && python3 .mycelium/helper.py export_declared_steps --root . dvc"
     },
     {
+      "type": "bash",
+      "session_id": "trace-claude-primary",
+      "agent_id": "claude-sub-1",
+      "agent_type": "Explore",
+      "command": "python3 analysis/canary/scripts/subagent_check.py"
+    },
+    {
+      "type": "bash",
+      "session_id": "trace-claude-primary",
+      "command": "python3 analysis/canary/scripts/fail_probe.py",
+      "expect_exit": 1
+    },
+    {
       "type": "session_start",
-      "session_id": "trace-claude-subagent",
+      "session_id": "trace-claude-other-root",
       "source": "startup"
     },
     {
       "type": "read",
-      "session_id": "trace-claude-subagent",
+      "session_id": "trace-claude-other-root",
       "path": ".living/INDEX.md"
     },
     {
       "type": "stop",
-      "session_id": "trace-claude-subagent",
+      "session_id": "trace-claude-other-root",
       "retry": false
     },
     {
       "type": "bash",
       "session_id": "trace-claude-primary",
-      "command": "python3 .mycelium/helper.py record_living_entry learning --living-dir .living --title 'Paired DVC export suppresses redundant reminder' --category tip --rule 'Chain export_declared_steps right after dvc repro.' --what-happened 'Primary ran paired DVC export while a read-only subagent stopped cleanly.' --why-it-matters 'Avoids noisy DECLARED STEPS reminders and preserves subagent isolation.' --resolution 'Verified through sanitized Claude trace replay.' --tag canary --mitigation-type structural --candidate 'test_session_trace_replay.py'"
+      "command": "python3 .mycelium/helper.py record_living_entry learning --living-dir .living --title 'Paired DVC export suppresses redundant reminder' --category tip --rule 'Chain export_declared_steps right after dvc repro.' --what-happened 'Unpaired repro reminded once, paired export suppressed a second reminder, subagent and failure hooks tracked accurately.' --why-it-matters 'Verifies positive reminder control, suppression, agent attribution, and PostToolUseFailure exit capture.' --resolution 'Verified through sanitized Claude trace replay.' --tag canary --mitigation-type structural --candidate 'test_session_trace_replay.py'"
     },
     {
       "type": "write_handoff",
@@ -49,7 +71,7 @@
   "expectations": {
     "stop_decisions": [
       {
-        "session_id": "trace-claude-subagent",
+        "session_id": "trace-claude-other-root",
         "index": 0,
         "decision": "accept"
       },
@@ -62,14 +84,48 @@
     "expected_manifest_count": 1,
     "max_skips": 0,
     "min_post_action_protocols": 1,
-    "max_declared_steps_reminders": 0,
-    "require_declared_steps_matches_run": true,
+    "min_declared_steps_reminders": 1,
+    "max_declared_steps_reminders": 1,
+    "required_scripts": [
+      "analysis/canary/scripts/subagent_check.py",
+      "analysis/canary/scripts/fail_probe.py"
+    ],
+    "required_action_exits": {
+      "analysis/canary/scripts/subagent_check.py": 0,
+      "analysis/canary/scripts/fail_probe.py": 1
+    },
+    "required_agents_seen": [
+      "claude-sub-1"
+    ],
+    "required_declared_stages": {
+      "qc": {
+        "outputs": [
+          "analysis/canary/outputs/qc_clean.csv",
+          "analysis/canary/outputs/qc_summary.json"
+        ],
+        "params": [
+          "analysis/canary/params.yaml"
+        ]
+      },
+      "fit": {
+        "outputs": [
+          "analysis/canary/outputs/fit_summary.json",
+          "analysis/canary/outputs/numbers.json",
+          "analysis/canary/outputs/access.json"
+        ],
+        "params": [
+          "analysis/canary/params.yaml"
+        ]
+      }
+    },
+    "require_observations_non_unavailable": true,
     "forbid_helper_skips": true,
     "forbid_helper_actions": true,
     "forbid_redacted_summary_paths": true,
     "require_io_notes_empty": true,
     "require_io_open_empty": true,
     "require_zero_inline_note_hashes": true,
-    "require_completed_registry": true
+    "require_completed_registry": true,
+    "require_handoff_marker": "Replayed sanitized session trace through Mycelium hooks."
   }
 }

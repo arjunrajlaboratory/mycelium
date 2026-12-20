@@ -1,23 +1,27 @@
 """Deterministic full-stack E2E integration tests across Claude, Codex, and Antigravity App.
 
 Exercises the entire Mycelium + BioLean + io_observer + data-lineage + Stop loop
-in one fast offline suite using:
+in one offline suite using:
 - Real hook scripts (zero mocked hooks)
-- Captured host payload envelopes from ``skills/core/scripts/testdata/``
+- Captured host payload envelopes from ``skills/core/scripts/testdata/`` and the
+  synthetic Antigravity App SQLite WAL step store
 - A real disposable git + 2-stage DVC + BioLean canary repository
   (``tools/canary_repo.py``) with an offline schema-2.0 DVC shim
 - ``register_value`` (``numbers.json`` + ``access.json``), ``export_declared_steps``,
   ``check_md_report --check-sources``, ``dataset_source_check --strict``,
-  ``claim_ledger`` (``sync-declared-deps``, ``run-checks``, ``verify``,
-  ``plan-review``, ``ingest-review --require-sidecar``, ``gate-crystallize``),
-  concurrent subagent isolation, simulated yielded calls (missing ``PostToolUse``),
-  PR #297 post-note work ordering, ``Stop`` block -> retry -> accept, and
-  final flushed lineage/observer invariants.
+  ``claim_ledger`` (``sync-declared-deps``, ``run-checks``, ``verify`` proving
+  actual DVC table producers, ``plan-review``, ``validate_review_report --seal-sidecar``,
+  ``ingest-review --require-sidecar``, ``gate-crystallize``),
+  unpaired vs paired DVC reminders, real ``agent_id`` subagents + concurrent root
+  isolation, deterministic yielded calls closed by ``Stop``, PR #297 post-note
+  work ordering, ``Stop`` block -> retry -> accept, non-fallback handoff +
+  exact registry finalization, and strict manifest / observation invariants.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -50,7 +54,21 @@ import review_report_meta as rrm  # noqa: E402
 import session_trace_replay as trace_replay  # noqa: E402
 import test_antigravity_app_native as ag_native  # noqa: E402
 
-_STRIPPED_ENV_VARS = frozenset(
+_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "SYSTEMROOT",
+    }
+)
+_STRIPPED_AG_ENV_VARS = frozenset(
     {
         "MYCELIUM_STATE_DIR",
         "MYCELIUM_SHARED_STATE_DIR",
@@ -65,11 +83,13 @@ _STRIPPED_ENV_VARS = frozenset(
     }
 )
 
-
+_HANDOFF_MARKER = (
+    "Executed the two-stage canary DVC pipeline, exported declared steps, "
+    "verified Markdown bindings, dataset citations, access checks, and cleared claim C1."
+)
 _VALID_HANDOFF = (
     "## What was worked on\n"
-    "- Executed the two-stage canary DVC pipeline, exported declared steps, "
-    "verified Markdown bindings, dataset citations, access checks, and cleared claim C1.\n\n"
+    f"- {_HANDOFF_MARKER}\n\n"
     "## Key decisions made\n"
     "- Kept train/test split disjointness certified via access.json and strict provenance.\n\n"
     "## Blockers & surprises\n"
@@ -93,8 +113,12 @@ def _prep_shim_path(shim_bin: Path, base_path: str) -> str:
     """Always install a python3 exec shim pinning sys.executable and prepend shim + bash dirs."""
     shim_bin.mkdir(parents=True, exist_ok=True)
     py_shim = shim_bin / "python3"
-    py_shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
-    py_shim.chmod(0o755)
+    if not py_shim.exists():
+        canary_repo._write_exclusive_file(
+            py_shim,
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+            mode=0o755,
+        )
     parts = [str(shim_bin)]
     bash = _bash_bin()
     if os.path.isabs(bash):
@@ -102,6 +126,60 @@ def _prep_shim_path(shim_bin: Path, base_path: str) -> str:
     if base_path:
         parts.append(base_path)
     return os.pathsep.join(parts)
+
+
+def _validate_provenance_def(entry_def: str, doc: dict[str, Any]) -> None:
+    try:
+        import jsonschema  # type: ignore[import-not-found]
+    except ImportError:
+        if os.environ.get("MYCELIUM_REQUIRE_JSONSCHEMA") == "1":
+            raise
+    else:
+        schema = json.loads(PROVENANCE_SCHEMA.read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator(
+            {"$ref": f"#/$defs/{entry_def}", "$defs": schema["$defs"]}
+        ).validate(doc)
+
+
+def _assert_declared_steps_canary(repo: Path) -> None:
+    """Validate exported canary DVC declared steps against schema + exact stage outputs/params."""
+    decl_files = sorted((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
+    assert len(decl_files) == 1, decl_files
+    decl_doc = json.loads(decl_files[0].read_text(encoding="utf-8"))
+    _validate_provenance_def("declared_steps", decl_doc)
+    by_stage = {s["step"]: s for s in decl_doc["steps"]}
+    assert set(by_stage) == {"qc", "fit"}, by_stage
+    assert {o["path"]: o["hash_status"] for o in by_stage["qc"]["outputs"]} == {
+        "analysis/canary/outputs/qc_clean.csv": "matches-run",
+        "analysis/canary/outputs/qc_summary.json": "matches-run",
+    }
+    assert {o["path"]: o["hash_status"] for o in by_stage["fit"]["outputs"]} == {
+        "analysis/canary/outputs/fit_summary.json": "matches-run",
+        "analysis/canary/outputs/numbers.json": "matches-run",
+        "analysis/canary/outputs/access.json": "matches-run",
+    }
+    for stage_name in ("qc", "fit"):
+        p_in = [i for i in by_stage[stage_name]["inputs"] if i["path"] == "analysis/canary/params.yaml"]
+        assert len(p_in) == 1 and p_in[0]["hash_status"] == "params-match", (stage_name, p_in)
+
+
+def _assert_strict_verify_c1_proven(stdout_json: str) -> None:
+    """Assert strict claim_ledger verify JSON proves C1's DVC table producer and all BioLean bindings."""
+    doc = json.loads(stdout_json)
+    assert doc["passed"] is True, doc
+    c1 = doc["provenance"]["claims"]["C1"]
+    assert c1["status"] == "verified", c1
+    assert any(
+        t.get("table") == "analysis/canary/outputs/fit_summary.json"
+        and t.get("status") == "verified"
+        and t.get("code") == "declared_tool_verified"
+        and t.get("declared_step") == "declared:dvc:analysis/canary/dvc.yaml:fit"
+        for t in c1["tables"]
+    ), c1["tables"]
+    assert c1["value_bindings"], c1
+    assert c1["markdown_bindings"], c1
+    assert c1["access_bindings"], c1
+    assert c1["metadata_bindings"], c1
 
 
 def _write_clean_review_and_sidecar(repo: Path, snapshot: str) -> tuple[Path, Path]:
@@ -153,51 +231,88 @@ def _write_clean_review_and_sidecar(repo: Path, snapshot: str) -> tuple[Path, Pa
     return report_path, sidecar_path
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _assert_flushed_invariants(
     repo: Path,
     *,
+    expected_host: str,
+    expected_session: str,
+    expected_dvc_actions: int = 1,
+    expected_session_log_id: str | None = None,
+    expected_yielded_call_id: str | None = None,
+    expected_yielded_expire_reason: str | None = None,
     expect_zero_skips: bool = True,
 ) -> dict[str, Any]:
-    """Verify all end-of-session lineage, observer, and provenance invariants."""
+    """Verify strict end-of-session lineage, observer, provenance, handoff, and registry invariants."""
     dl_dir = repo / ".living" / "log" / "data-lineage"
     manifests = sorted(dl_dir.glob("*.json"))
     assert len(manifests) == 1, f"Expected 1 flushed manifest in {dl_dir}, found {manifests}"
     manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
 
-    # Schema validation against provenance-schema.json whenever jsonschema is installed
-    # (or strictly enforced in CI via MYCELIUM_REQUIRE_JSONSCHEMA=1).
-    try:
-        import jsonschema  # type: ignore[import-not-found]
-    except ImportError:
-        if os.environ.get("MYCELIUM_REQUIRE_JSONSCHEMA") == "1":
-            raise
-    else:
-        schema = json.loads(PROVENANCE_SCHEMA.read_text(encoding="utf-8"))
-        jsonschema.Draft202012Validator(
-            {"$ref": "#/$defs/manifest_v2", "$defs": schema["$defs"]}
-        ).validate(manifest)
-
+    _validate_provenance_def("manifest_v2", manifest)
     assert manifest.get("schema") == "mycelium.data_lineage.manifest.v2", manifest.get("schema")
+    assert "skipped" in manifest and isinstance(manifest["skipped"], list), manifest
     if expect_zero_skips:
-        assert manifest.get("skipped", []) == [], manifest.get("skipped")
+        assert manifest["skipped"] == [], manifest["skipped"]
+    assert not manifest.get("observations_missing"), manifest.get("observations_missing")
 
-    # Summary unique_inputs / unique_outputs must never leak `<v>` or `<redacted>`.
+    # Summary must reflect real actions and never leak `<v>` or `<redacted>`.
+    actions = manifest.get("actions") or []
     summary = manifest.get("summary") or {}
+    assert summary.get("total_action_count") == len(actions), (summary, len(actions))
+    assert summary.get("unique_inputs"), summary
+    assert summary.get("unique_outputs"), summary
     for bucket in ("unique_inputs", "unique_outputs"):
         for item in summary.get(bucket) or []:
             assert item.get("path") not in ("<v>", "<redacted>"), (bucket, item)
 
     # No `.mycelium/helper.py` call should ever be logged as an analysis action.
-    for action in manifest.get("actions") or []:
+    for action in actions:
         script_path = str(action.get("script") or "")
-        assert not script_path.endswith("/.mycelium/helper.py"), action
-        assert script_path != ".mycelium/helper.py", action
+        assert Path(script_path).parts[-2:] != (".mycelium", "helper.py"), action
 
-    # `03_postcheck.py` and DVC repro must be captured in flushed actions.
-    scripts_seen = [str(a.get("script") or "") for a in (manifest.get("actions") or [])]
-    assert any(s.endswith("03_postcheck.py") for s in scripts_seen), scripts_seen
-    assert any(s.endswith("dvc.yaml") for s in scripts_seen), scripts_seen
-    assert manifest.get("observations"), "Expected non-empty observer observations in flushed manifest"
+    # Exact action multiplicity: 03_postcheck.py once, dvc.yaml exact count, all exit 0.
+    postcheck_actions = [a for a in actions if str(a.get("script") or "").endswith("03_postcheck.py")]
+    dvc_actions = [a for a in actions if str(a.get("script") or "").endswith("dvc.yaml")]
+    assert len(postcheck_actions) == 1, postcheck_actions
+    assert len(dvc_actions) == expected_dvc_actions, dvc_actions
+
+    observations = manifest.get("observations") or []
+    assert observations, "Expected non-empty observations in flushed manifest"
+    obs_by_id = {str(o.get("observation_id")): o for o in observations if o.get("observation_id")}
+
+    # Every action must link to a real, non-unavailable observation owned by the expected host/session.
+    for action in actions:
+        assert action.get("bash_exit") == 0, action
+        oid = action.get("observation_id")
+        assert oid and str(oid) in obs_by_id, (action.get("script"), oid, list(obs_by_id))
+        obs = obs_by_id[str(oid)]
+        assert obs.get("host") == expected_host, obs
+        assert obs.get("host_session_id") == expected_session, obs
+        assert obs.get("status") != "unavailable", (action.get("script"), obs)
+
+    # Verify postcheck.json output hash recorded on 03_postcheck.py matches disk.
+    postcheck_file = repo / "analysis" / "canary" / "outputs" / "postcheck.json"
+    expected_sha = _sha256_file(postcheck_file)
+    pc_action = postcheck_actions[0]
+    pc_outs = list(pc_action.get("outputs") or [])
+    pc_obs = obs_by_id[str(pc_action["observation_id"])]
+    changes_obj = pc_obs.get("changes") or {}
+    obs_changes = [
+        entry
+        for bucket in ("created", "modified", "rewritten")
+        for entry in (changes_obj.get(bucket) or [])
+        if isinstance(entry, dict)
+    ]
+    assert any(o.get("sha256") == expected_sha for o in pc_outs) and any(
+        c.get("path") == "analysis/canary/outputs/postcheck.json"
+        and isinstance(c.get("after"), dict)
+        and c["after"].get("sha256") == expected_sha
+        for c in obs_changes
+    ), (expected_sha, pc_outs, obs_changes)
 
     # Observer note sidecars must be 100% purged (0 live, 0 .done files; empty host subdirs allowed).
     notes_dir = repo / ".mycelium" / "io" / "notes"
@@ -205,22 +320,31 @@ def _assert_flushed_invariants(
         leftovers = [p for p in notes_dir.rglob("*") if p.is_file() or p.is_symlink()]
         assert leftovers == [], f"Lingering io/notes/ files: {leftovers}"
 
-    # No open foreground intervals should survive Stop (including Codex yielded calls).
+    # No open foreground intervals should survive Stop (including main & subagent Codex yielded calls).
     open_dir = repo / ".mycelium" / "io" / "open"
     if open_dir.exists():
         open_leftovers = [p for p in open_dir.rglob("*") if p.is_file() or p.is_symlink()]
         assert open_leftovers == [], f"Lingering io/open/ markers: {open_leftovers}"
 
-    # calls.ndjson must exist, be non-empty, and contain 0 inline note_hashes (sidecar-only, PR #297).
+    # calls.ndjson must exist, be non-empty, contain 0 inline note_hashes, and record yielded expiry.
     journal = repo / ".mycelium" / "io" / "calls.ndjson"
     assert journal.is_file(), f"Missing observer journal: {journal}"
-    journal_lines = [raw for raw in journal.read_text(encoding="utf-8").splitlines() if raw.strip()]
-    assert journal_lines, "Observer journal calls.ndjson must be non-empty"
-    for lineno, raw in enumerate(journal_lines, 1):
-        rec = json.loads(raw)
-        assert "note_hashes" not in rec, (lineno, rec)
+    journal_recs = [
+        json.loads(raw) for raw in journal.read_text(encoding="utf-8").splitlines() if raw.strip()
+    ]
+    assert journal_recs, "Observer journal calls.ndjson must be non-empty"
+    for idx, rec in enumerate(journal_recs, 1):
+        assert "note_hashes" not in rec, (idx, rec)
+    if expected_yielded_call_id and expected_yielded_expire_reason:
+        assert any(
+            r.get("ev") == "expire"
+            and r.get("call") == expected_yielded_call_id
+            and r.get("reason") == expected_yielded_expire_reason
+            for r in journal_recs
+        ), (expected_yielded_call_id, expected_yielded_expire_reason, journal_recs)
 
-    # Shared resume handoff published with all five sections.
+    # Shared resume handoff published with all five headings AND distinctive authored sentence
+    # (proving the deterministic 5-heading Stop fallback did NOT overwrite the authored handoff).
     shared_handoff = repo / ".mycelium" / "last-session.md"
     assert shared_handoff.is_file()
     handoff_text = shared_handoff.read_text(encoding="utf-8")
@@ -232,10 +356,16 @@ def _assert_flushed_invariants(
         "## Next steps",
     ):
         assert heading in handoff_text, (heading, handoff_text)
+    assert _HANDOFF_MARKER in handoff_text, handoff_text
 
-    # LOG_REGISTRY.md finalized exact-once with complete status and no lingering active row.
+    # LOG_REGISTRY.md finalized exact-once with complete status for the exact session_id.
     reg_text = (repo / ".living" / "log" / "LOG_REGISTRY.md").read_text(encoding="utf-8")
     assert reg_text.count("| complete |") == 1 and "| active |" not in reg_text, reg_text
+    target_log_sid = expected_session_log_id or str(manifest.get("session_id") or "")
+    assert target_log_sid
+    assert any(
+        f"| {target_log_sid} |" in line and "| complete |" in line for line in reg_text.splitlines()
+    ), (target_log_sid, reg_text)
 
     return manifest
 
@@ -250,7 +380,9 @@ class _HostEnvelopeDriver:
         self.bash = _bash_bin()
         self._call_seq = 0
         self._turn_seq: dict[str, int] = {}
-        self._transcripts: dict[str, Path] = {}
+        self._transcripts: dict[tuple[str, str | None], Path] = {}
+        self._home = (self.tmp_path / f"{host}-home").resolve()
+        self._home.mkdir(parents=True, exist_ok=True)
         if host == "codex":
             self._codex_home: Path | None = (self.tmp_path / "codex-home").resolve()
             (self._codex_home / "sessions" / "2026" / "12" / "20").mkdir(parents=True, exist_ok=True)
@@ -264,10 +396,13 @@ class _HostEnvelopeDriver:
             (TESTDATA_DIR / "codex-0.171-posttooluse-bash.json").read_text(encoding="utf-8")
         )
 
-        self.env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_VARS}
+        self.env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
         self.env.update(
             {
-                "PATH": _prep_shim_path(shim_bin, os.environ.get("PATH", "")),
+                "HOME": str(self._home),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "PATH": _prep_shim_path(shim_bin, self.env.get("PATH", "")),
                 "MYCELIUM_HOOK_HOST": host,
                 "MYCELIUM_KNOWLEDGE_DIR": str(self.tmp_path / "knowledge"),
                 "MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1",
@@ -276,16 +411,27 @@ class _HostEnvelopeDriver:
         if self._codex_home is not None:
             self.env["CODEX_HOME"] = str(self._codex_home)
 
-    def _transcript_for(self, sid: str) -> Path:
-        path = self._transcripts.get(sid)
+    def _transcript_for(self, sid: str, agent_id: str | None = None) -> Path:
+        key = (sid, agent_id)
+        path = self._transcripts.get(key)
         if path is None:
             if self._codex_home is not None:
-                path = self._codex_home / "sessions" / "2026" / "12" / "20" / f"rollout-{sid}.jsonl"
+                sess_dir = self._codex_home / "sessions" / "2026" / "12" / "20"
+                if agent_id is not None:
+                    path = sess_dir / f"rollout-2026-12-20T00-00-00-{agent_id}.jsonl"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    meta = {"type": "session_meta", "payload": {"id": agent_id, "session_id": sid}}
+                    path.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+                else:
+                    path = sess_dir / f"rollout-2026-12-20T00-00-00-{sid}.jsonl"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("", encoding="utf-8")
             else:
-                path = self.tmp_path / f"{self.host}-{sid}-transcript.jsonl"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("", encoding="utf-8")
-            self._transcripts[sid] = path
+                suffix = f"-{agent_id}" if agent_id else ""
+                path = self.tmp_path / f"{self.host}-{sid}{suffix}-transcript.jsonl"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("", encoding="utf-8")
+            self._transcripts[key] = path
         return path
 
     def _turn_id(self, sid: str) -> str:
@@ -319,8 +465,10 @@ class _HostEnvelopeDriver:
         assert res.returncode == 0, res.stderr
         return json.loads(res.stdout) if res.stdout.strip() else {}
 
-    def _bash_pre_payload(self, sid: str, cmd: str, call_id: str) -> dict[str, Any]:
-        transcript = self._transcript_for(sid)
+    def _bash_pre_payload(
+        self, sid: str, cmd: str, call_id: str, *, agent_id: str | None = None, agent_type: str | None = None
+    ) -> dict[str, Any]:
+        transcript = self._transcript_for(sid, agent_id)
         if self.host == "claude":
             p = copy.deepcopy(self.claude_tpl["bash_pre"])
             p["session_id"] = sid
@@ -328,26 +476,38 @@ class _HostEnvelopeDriver:
             p["transcript_path"] = str(transcript)
             p["tool_use_id"] = call_id
             p["tool_input"] = {"command": cmd, "description": "E2E command"}
-            return p
-        return {
-            "cwd": str(self.repo),
-            "hook_event_name": "PreToolUse",
-            "model": "gpt-6.3-astra",
-            "permission_mode": "default",
-            "session_id": sid,
-            "tool_input": {"command": cmd},
-            "tool_name": "Bash",
-            "tool_use_id": call_id,
-            "transcript_path": str(transcript),
-            "turn_id": self._turn_id(sid),
-        }
+        else:
+            p = {
+                "cwd": str(self.repo),
+                "hook_event_name": "PreToolUse",
+                "model": "gpt-6.3-astra",
+                "permission_mode": "default",
+                "session_id": sid,
+                "tool_input": {"command": cmd},
+                "tool_name": "Bash",
+                "tool_use_id": call_id,
+                "transcript_path": str(transcript),
+                "turn_id": self._turn_id(sid),
+            }
+        if agent_id is not None:
+            p["agent_id"] = agent_id
+        if agent_type is not None:
+            p["agent_type"] = agent_type
+        return p
 
-    def _append_codex_item_completed(
-        self, sid: str, cmd: str, call_id: str, exit_code: int
+    def append_codex_item_completed(
+        self,
+        sid: str,
+        cmd: str,
+        call_id: str,
+        exit_code: int,
+        *,
+        agent_id: str | None = None,
+        mark_idle: bool = False,
     ) -> None:
         item = copy.deepcopy(self.codex_tpl["transcript_item_completed"])
         item["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        item["payload"]["thread_id"] = sid
+        item["payload"]["thread_id"] = agent_id or sid
         item["payload"]["turn_id"] = self._turn_id(sid)
         item["payload"]["item"]["id"] = call_id
         item["payload"]["item"]["command"] = ["/bin/zsh", "-lc", cmd]
@@ -355,44 +515,76 @@ class _HostEnvelopeDriver:
         item["payload"]["item"]["parsed_cmd"] = [{"type": "unknown", "cmd": cmd}]
         item["payload"]["item"]["status"] = "completed" if exit_code == 0 else "failed"
         item["payload"]["item"]["exit_code"] = exit_code
-        with self._transcript_for(sid).open("a", encoding="utf-8") as handle:
+        with self._transcript_for(sid, agent_id).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(item) + "\n")
+            if mark_idle:
+                idle_rec = {
+                    "type": "event_msg",
+                    "payload": {"type": "task_complete", "turn_id": self._turn_id(sid)},
+                }
+                handle.write(json.dumps(idle_rec) + "\n")
 
     def _bash_post_payload(
-        self, sid: str, cmd: str, call_id: str, exit_code: int, stdout: str, stderr: str
-    ) -> dict[str, Any]:
-        transcript = self._transcript_for(sid)
+        self,
+        sid: str,
+        cmd: str,
+        call_id: str,
+        exit_code: int,
+        stdout: str,
+        stderr: str,
+        *,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        transcript = self._transcript_for(sid, agent_id)
         if self.host == "claude":
-            p = copy.deepcopy(self.claude_tpl["bash_post"])
-            p["session_id"] = sid
-            p["cwd"] = str(self.repo)
-            p["transcript_path"] = str(transcript)
-            p["tool_use_id"] = call_id
-            p["tool_input"] = {"command": cmd, "description": "E2E command"}
-            p["tool_response"] = {
-                "stdout": stdout,
-                "stderr": stderr,
-                "interrupted": False,
-                "isImage": False,
-                "noOutputExpected": False,
+            if exit_code == 0:
+                p = copy.deepcopy(self.claude_tpl["bash_post"])
+                p["session_id"] = sid
+                p["cwd"] = str(self.repo)
+                p["transcript_path"] = str(transcript)
+                p["tool_use_id"] = call_id
+                p["tool_input"] = {"command": cmd, "description": "E2E command"}
+                p["tool_response"] = {
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "interrupted": False,
+                    "isImage": False,
+                    "noOutputExpected": False,
+                }
+                event_kind = "PostToolUse"
+            else:
+                p = copy.deepcopy(self.claude_tpl["bash_failure"])
+                p["session_id"] = sid
+                p["cwd"] = str(self.repo)
+                p["transcript_path"] = str(transcript)
+                p["tool_use_id"] = call_id
+                p["tool_input"] = {"command": cmd, "description": "E2E command"}
+                err_tail = (stderr or stdout).strip()
+                p["error"] = f"Exit code {exit_code}" + (f"\n{err_tail}" if err_tail else "")
+                p["is_interrupt"] = False
+                event_kind = "PostToolUseFailure"
+        else:
+            self.append_codex_item_completed(sid, cmd, call_id, exit_code, agent_id=agent_id)
+            p = {
+                "cwd": str(self.repo),
+                "hook_event_name": "PostToolUse",
+                "model": "gpt-6.3-astra",
+                "permission_mode": "default",
+                "session_id": sid,
+                "tool_input": {"command": cmd},
+                "tool_name": "Bash",
+                "tool_response": stdout,
+                "tool_use_id": call_id,
+                "transcript_path": str(transcript),
+                "turn_id": self._turn_id(sid),
             }
-            return p
-        # Real Codex shape from codex-0.171-posttooluse-bash.json: tool_response is output text
-        # only, while transcript_path holds item_completed CommandExecution with exact exit_code.
-        self._append_codex_item_completed(sid, cmd, call_id, exit_code)
-        return {
-            "cwd": str(self.repo),
-            "hook_event_name": "PostToolUse",
-            "model": "gpt-6.3-astra",
-            "permission_mode": "default",
-            "session_id": sid,
-            "tool_input": {"command": cmd},
-            "tool_name": "Bash",
-            "tool_response": stdout,
-            "tool_use_id": call_id,
-            "transcript_path": str(transcript),
-            "turn_id": self._turn_id(sid),
-        }
+            event_kind = "PostToolUse"
+        if agent_id is not None:
+            p["agent_id"] = agent_id
+        if agent_type is not None:
+            p["agent_type"] = agent_type
+        return event_kind, p
 
     def run_bash_call(
         self,
@@ -401,9 +593,14 @@ class _HostEnvelopeDriver:
         *,
         expect_exit: int | None = 0,
         skip_post_tool_use: bool = False,
-    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
         call_id = self._next_call_id("bash")
-        pre_res = self._run_hook("mycelium-io-observer.sh", self._bash_pre_payload(sid, cmd, call_id))
+        pre_res = self._run_hook(
+            "mycelium-io-observer.sh",
+            self._bash_pre_payload(sid, cmd, call_id, agent_id=agent_id, agent_type=agent_type),
+        )
         assert pre_res.returncode == 0, pre_res.stderr
 
         proc = subprocess.run(
@@ -419,22 +616,20 @@ class _HostEnvelopeDriver:
             assert proc.returncode == expect_exit, (cmd, proc.returncode, proc.stdout, proc.stderr)
 
         if skip_post_tool_use:
-            if self.host == "codex":
-                # Real Codex yielded call writes item_completed to rollout transcript even when PostToolUse is skipped.
-                self._append_codex_item_completed(sid, cmd, call_id, proc.returncode)
-            return proc, ""
+            return proc, "", call_id
 
-        post_payload = self._bash_post_payload(
-            sid, cmd, call_id, proc.returncode, proc.stdout, proc.stderr
+        event_kind, post_payload = self._bash_post_payload(
+            sid, cmd, call_id, proc.returncode, proc.stdout, proc.stderr, agent_id=agent_id, agent_type=agent_type
         )
-        pa_res = self._run_hook("mycelium-post-action.sh", post_payload)
-        assert pa_res.returncode == 0, pa_res.stderr
+        ctx = ""
+        if event_kind == "PostToolUse":
+            pa_res = self._run_hook("mycelium-post-action.sh", post_payload)
+            assert pa_res.returncode == 0, pa_res.stderr
+            if pa_res.stdout.strip():
+                ctx = json.loads(pa_res.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
         dt_res = self._run_hook("mycelium-data-tracker.sh", post_payload)
         assert dt_res.returncode == 0, dt_res.stderr
-        ctx = ""
-        if pa_res.stdout.strip():
-            ctx = json.loads(pa_res.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
-        return proc, ctx
+        return proc, ctx, call_id
 
     def edit_file_call(self, sid: str, rel_path: str, content: str) -> None:
         call_id = self._next_call_id("edit")
@@ -466,8 +661,10 @@ class _HostEnvelopeDriver:
         assert self._run_hook("mycelium-activity-tracker.sh", post_payload).returncode == 0
         assert self._run_hook("mycelium-io-observer.sh", post_payload).returncode == 0
 
-    def read_living_file(self, sid: str, rel_path: str) -> None:
-        payload = {
+    def read_living_file(
+        self, sid: str, rel_path: str, *, agent_id: str | None = None, agent_type: str | None = None
+    ) -> None:
+        payload: dict[str, Any] = {
             "session_id": sid,
             "cwd": str(self.repo),
             "hook_event_name": "PostToolUse",
@@ -475,6 +672,10 @@ class _HostEnvelopeDriver:
             "tool_input": {"file_path": str(self.repo / rel_path)},
             "tool_response": {},
         }
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        if agent_type is not None:
+            payload["agent_type"] = agent_type
         assert self._run_hook("mycelium-read-tracker.sh", payload).returncode == 0
 
     def stop(self, sid: str, *, retry: bool = False) -> dict[str, Any]:
@@ -487,8 +688,11 @@ class _HostEnvelopeDriver:
         }
         res = self._run_hook("mycelium-stop-check.sh", payload)
         assert res.returncode == 0, res.stderr
-        self._turn_seq[sid] = self._turn_seq.get(sid, 1) + 1
-        return json.loads(res.stdout) if res.stdout.strip() else {}
+        parsed = json.loads(res.stdout) if res.stdout.strip() else {}
+        # Preserve turn_id across a blocked Stop; advance only on accept.
+        if parsed.get("decision") != "block":
+            self._turn_seq[sid] = self._turn_seq.get(sid, 1) + 1
+        return parsed
 
 
 @pytest.mark.parametrize("host", ["claude", "codex"])
@@ -500,7 +704,7 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     driver = _HostEnvelopeDriver(host, repo, tmp_path, shim_bin)
 
     primary_sid = f"e2e-{host}-primary"
-    subagent_sid = f"e2e-{host}-subagent"
+    other_root_sid = f"e2e-{host}-other-root"
 
     # 1. SessionStart: seeds/verifies .mycelium/helper.py, builds neutral INDEX.md,
     #    and injects verified recall_lessons command in KNOWLEDGE MAP.
@@ -515,40 +719,32 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     assert rec_argv[2] == "recall_lessons"
     assert "python3 .mycelium/helper.py" not in (repo / ".living" / "INDEX.md").read_text(encoding="utf-8")
 
-    # 2. DVC repro + paired launcher export_declared_steps in one command.
-    _proc, pa_ctx = driver.run_bash_call(
+    # 2a. Positive control: unpaired `dvc repro` emits both the first-run Post-Action Protocol
+    #     (with verified `.mycelium/helper.py` commands) and the `DECLARED STEPS:` reminder.
+    _proc_u, unpaired_ctx, _ = driver.run_bash_call(primary_sid, "dvc repro analysis/canary/dvc.yaml:qc")
+    assert "MYCELIUM POST-ACTION PROTOCOL:" in unpaired_ctx, unpaired_ctx
+    assert "DECLARED STEPS:" in unpaired_ctx, unpaired_ctx
+    assert "skills/core/scripts/record_living_entry.py" not in unpaired_ctx, unpaired_ctx
+    assert "skills/core/scripts/upsert_registry_row.py" not in unpaired_ctx, unpaired_ctx
+    assert "skills/core/scripts/upsert_table_row.py" not in unpaired_ctx, unpaired_ctx
+
+    # 2b. Paired `dvc repro` + `.mycelium/helper.py export_declared_steps` suppresses `DECLARED STEPS:`.
+    _proc, pa_ctx, _ = driver.run_bash_call(
         primary_sid,
         "dvc repro analysis/canary/dvc.yaml && python3 .mycelium/helper.py export_declared_steps --root . dvc",
     )
-    assert "MYCELIUM POST-ACTION PROTOCOL:" in pa_ctx, pa_ctx
     assert "DECLARED STEPS:" not in pa_ctx, pa_ctx
-    assert "skills/core/scripts/record_living_entry.py" not in pa_ctx, pa_ctx
-    assert "skills/core/scripts/upsert_registry_row.py" not in pa_ctx, pa_ctx
-    assert "skills/core/scripts/upsert_table_row.py" not in pa_ctx, pa_ctx
-    # Confirm declared steps exported for both stages with matches-run + params-match.
-    decl_files = list((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
-    assert len(decl_files) == 1
-    decl_doc = json.loads(decl_files[0].read_text(encoding="utf-8"))
-    assert sorted(s["step"] for s in decl_doc["steps"]) == ["fit", "qc"], decl_doc
-    out_statuses = [o["hash_status"] for s in decl_doc["steps"] for o in s["outputs"]]
-    assert out_statuses and all(st == "matches-run" for st in out_statuses), out_statuses
-    param_statuses = [
-        i["hash_status"]
-        for s in decl_doc["steps"]
-        for i in s["inputs"]
-        if str(i.get("path") or "").endswith("params.yaml")
-    ]
-    assert len(param_statuses) == 2 and all(st == "params-match" for st in param_statuses), param_statuses
+    _assert_declared_steps_canary(repo)
 
     # 3. Full BioLean verification pipeline via `.mycelium/helper.py` with `export PATH=...` preamble.
-    md_proc, _ = driver.run_bash_call(
+    md_proc, _, _ = driver.run_bash_call(
         primary_sid,
         'export PATH="$PWD/.venv/bin:$PATH"; '
         "python3 .mycelium/helper.py check_md_report analysis/canary/REPORT.md --check-sources --json",
     )
     md_json = json.loads(md_proc.stdout)
     assert md_json["summary"]["checked_spans"] == 4 and md_json["findings"] == [], md_json
-    src_proc, _ = driver.run_bash_call(
+    src_proc, _, _ = driver.run_bash_call(
         primary_sid,
         'export PATH="$PWD/.venv/bin:$PATH"; '
         "python3 .mycelium/helper.py dataset_source_check check --repo . --strict --json analysis/canary/REPORT.md",
@@ -557,14 +753,20 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     assert src_json["passed"] is True, src_json
     assert src_json["source_files"] == ["data/metadata/synthetic_cohort/source.json"], src_json
     assert src_json["checked_markdown"] == ["analysis/canary/REPORT.md"], src_json
+
     driver.run_bash_call(
         primary_sid,
         'export PATH="$PWD/.venv/bin:$PATH"; '
         "python3 .mycelium/helper.py claim_ledger sync-declared-deps --write && "
-        f"python3 .mycelium/helper.py claim_ledger run-checks --python {shlex.quote(sys.executable)} --write && "
-        "python3 .mycelium/helper.py claim_ledger verify --provenance-mode strict --check-mode required",
+        f"python3 .mycelium/helper.py claim_ledger run-checks --python {shlex.quote(sys.executable)} --write",
     )
-    plan_proc, _ = driver.run_bash_call(
+    verify_proc, _, _ = driver.run_bash_call(
+        primary_sid,
+        "python3 .mycelium/helper.py claim_ledger verify --provenance-mode strict --check-mode required --json",
+    )
+    _assert_strict_verify_c1_proven(verify_proc.stdout)
+
+    plan_proc, _, _ = driver.run_bash_call(
         primary_sid,
         "python3 .mycelium/helper.py claim_ledger plan-review --analysis-dir analysis/canary --write --json",
     )
@@ -581,22 +783,41 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
         "python3 .mycelium/helper.py claim_ledger gate-crystallize C1",
     )
 
-    # 4. Concurrent subagent start/read/Stop must not disturb primary session state.
-    driver.session_start(subagent_sid)
-    driver.read_living_file(subagent_sid, ".living/INDEX.md")
-    sub_stop = driver.stop(subagent_sid)
-    assert sub_stop.get("decision") != "block", sub_stop
+    # 4a. Real subagent probe (same parent session_id + agent_id): must not touch primary log/owner.
     run_dir = repo / ".mycelium" / "run" / host / primary_sid
-    assert (run_dir / "active-session-log.tmp").is_file()
+    active_tmp_before = (run_dir / "active-session-log.tmp").read_bytes()
+    sub_agent_id = f"subagent-{host}-1"
+    driver.read_living_file(primary_sid, ".living/INDEX.md", agent_id=sub_agent_id, agent_type="Explore")
+    sub_yield_id: str | None = None
+    if host == "codex":
+        # Codex subagents send no independent Stop; main Stop reconciles their exited calls from child rollout.
+        _, _, sub_yield_id = driver.run_bash_call(
+            primary_sid,
+            "echo codex-subagent-probe",
+            skip_post_tool_use=True,
+            agent_id=sub_agent_id,
+            agent_type="research",
+        )
+        driver.append_codex_item_completed(
+            primary_sid, "echo codex-subagent-probe", sub_yield_id, 0, agent_id=sub_agent_id, mark_idle=True
+        )
+    assert (run_dir / "active-session-log.tmp").read_bytes() == active_tmp_before
 
-    # 5. Simulated yielded call (PreToolUse with NO matching PostToolUse) opens an observer
-    #    interval that Stop's turn-end / close_codex_completed must cleanly expire without
-    #    stalling or leaking io/notes/ sidecars.
-    driver.run_bash_call(primary_sid, "echo yielded-probe", skip_post_tool_use=True)
+    # 4b. Concurrent independent root session (separate session_id) must not disturb primary state.
+    driver.session_start(other_root_sid)
+    driver.read_living_file(other_root_sid, ".living/INDEX.md")
+    other_stop = driver.stop(other_root_sid)
+    assert other_stop.get("decision") != "block", other_stop
+    assert (run_dir / "active-session-log.tmp").read_bytes() == active_tmp_before
+
+    # 5. Simulated yielded main-agent call (PreToolUse with NO PostToolUse). On Codex, withhold
+    #    item_completed until right before Stop so mid-turn PostToolUse cannot race the 15s grace window.
+    _, _, yielded_call_id = driver.run_bash_call(primary_sid, "echo yielded-probe", skip_post_tool_use=True)
     open_session_dir = repo / ".mycelium" / "io" / "open" / host / primary_sid
-    assert any(open_session_dir.iterdir()), f"Expected open marker for yielded call in {open_session_dir}"
+    yielded_marker = open_session_dir / yielded_call_id
+    assert yielded_marker.is_file(), f"Expected open marker for {yielded_call_id}"
 
-    # 6. Note-ordering regression (PR #297): edit `.living/decisions.md` BEFORE a post-note script run.
+    # 6. Note-ordering regression (PR #297): edit `.living/decisions.md` BEFORE `03_postcheck.py`.
     decisions_text = (repo / ".living" / "decisions.md").read_text(encoding="utf-8")
     driver.edit_file_call(
         primary_sid,
@@ -607,14 +828,23 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     )
     driver.run_bash_call(primary_sid, "python3 analysis/canary/scripts/03_postcheck.py")
 
-    # Yielded call from step 5 must STILL be open right before Stop (proving Stop's turn-end
-    # itself closes it rather than an earlier mid-turn PostToolUse).
-    assert any(open_session_dir.iterdir()), f"Expected yielded marker still open before Stop in {open_session_dir}"
+    # Right before Stop, the exact yielded call marker MUST still be open (proving Stop closes it).
+    assert yielded_marker.is_file(), f"Yielded marker {yielded_call_id} closed prematurely before Stop"
+    if host == "codex":
+        driver.append_codex_item_completed(primary_sid, "echo yielded-probe", yielded_call_id, 0)
 
-    # First Stop MUST BLOCK because 03_postcheck.py ran AFTER the .living/ edit, and
-    # MUST emit the verified `.mycelium/helper.py record_living_entry` command.
+    # First Stop MUST BLOCK, MUST clear yielded open markers, MUST preserve active registry state,
+    # and MUST emit the verified `.mycelium/helper.py record_living_entry` command.
     first_stop = driver.stop(primary_sid)
     assert first_stop.get("decision") == "block", first_stop
+    assert not yielded_marker.exists(), f"Stop failed to close yielded marker {yielded_call_id}"
+    if sub_yield_id is not None:
+        assert not (open_session_dir / sub_yield_id).exists(), f"Main Stop failed to close Codex subagent {sub_yield_id}"
+
+    assert (run_dir / "active-session-log.tmp").is_file(), "Blocked Stop must preserve active session marker"
+    reg_mid = (repo / ".living" / "log" / "LOG_REGISTRY.md").read_text(encoding="utf-8")
+    assert "| complete |" not in reg_mid, reg_mid
+
     reason = first_stop["reason"]
     assert "skills/core/scripts/record_living_entry.py" not in reason, reason
     cmds = re.findall(r"`([^`]*)`", reason)
@@ -624,8 +854,7 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     assert os.path.samefile(rec_cmd_words[1], repo / ".mycelium" / "helper.py")
     assert rec_cmd_words[2:4] == ["record_living_entry", "learning"]
 
-    # 7. Compliant retry: run the EXACT Stop-printed launcher prefix (replacing --help with fields),
-    #    update LOG_REGISTRY.md via `.mycelium/helper.py upsert_registry_row`, and write handoff.
+    # 7. Compliant retry executing the exact Stop-printed launcher prefix + upsert_registry_row + handoff.
     recorder_prefix = cmds[0].replace(" --help", "")
     driver.run_bash_call(
         primary_sid,
@@ -642,7 +871,6 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
         "--mitigation-type structural "
         "--candidate 'test_e2e_full_lifecycle.py'",
     )
-    # Extract active session ID from active log and upsert LOG_REGISTRY.md via helper.py.
     active_log = Path((run_dir / "active-session-log.tmp").read_text(encoding="utf-8").splitlines()[0].strip())
     log_text = active_log.read_text(encoding="utf-8")
     m_sid = re.search(r"^session_id:\s*(\S+)", log_text, re.MULTILINE)
@@ -657,12 +885,21 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     )
     (run_dir / "last-session.md").write_text(_VALID_HANDOFF, encoding="utf-8")
 
-    # Second Stop MUST ACCEPT cleanly.
+    # Second Stop MUST ACCEPT cleanly (optional systemMessage allowed; invalid decision rejected).
     second_stop = driver.stop(primary_sid, retry=True)
-    assert second_stop.get("decision") != "block", second_stop
+    assert trace_replay._classify_stop_decision(second_stop) == "accept", second_stop
 
-    # 8. Assert all end-of-session flushed lineage, observer, and provenance invariants.
-    _assert_flushed_invariants(repo, expect_zero_skips=True)
+    # 8. Assert strict end-of-session flushed lineage, observer, provenance, handoff, and registry invariants.
+    _assert_flushed_invariants(
+        repo,
+        expected_host=host,
+        expected_session=primary_sid,
+        expected_dvc_actions=2,
+        expected_session_log_id=session_log_id,
+        expected_yielded_call_id=yielded_call_id,
+        expected_yielded_expire_reason="host-completed" if host == "codex" else "turn-ended",
+        expect_zero_skips=True,
+    )
 
     # Strict provenance verification stays green after flush against committed lineage + declared steps.
     post_verify = subprocess.run(
@@ -675,6 +912,7 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
             "strict",
             "--check-mode",
             "required",
+            "--json",
         ],
         cwd=str(repo),
         env=driver.env,
@@ -683,6 +921,7 @@ def test_full_stack_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
         check=False,
     )
     assert post_verify.returncode == 0, post_verify.stdout + post_verify.stderr
+    _assert_strict_verify_c1_proven(post_verify.stdout)
 
 
 def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -692,7 +931,7 @@ def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str((tmp_path / "knowledge").resolve()))
     monkeypatch.setenv("MYCELIUM_KNOWLEDGE_AUDIT_WAIT", "1")
-    for var in _STRIPPED_ENV_VARS:
+    for var in _STRIPPED_AG_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
 
     repo = canary_repo.create_canary_repo(tmp_path / "canary-ag", plugin_root=PLUGIN_ROOT)
@@ -701,6 +940,7 @@ def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("PATH", _prep_shim_path(shim_bin, os.environ.get("PATH", "")))
 
     cid = ag_native.CID
+    ag_session_id = f"{cid}-turn-0"
     brain = home / ".gemini" / "antigravity" / "brain" / cid
     transcript = brain / ".system_generated" / "logs" / "transcript_full.jsonl"
     transcript.parent.mkdir(parents=True, exist_ok=True)
@@ -731,7 +971,12 @@ def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: 
             "args": {"CommandLine": cmd, "WaitMsBeforeAsync": 5000, "toolSummary": "canary"},
         }
         pre_payload = {**base_payload(inv_num), "stepIdx": step_idx, "toolCall": tool_call}
-        ag.pre_tool_use(pre_payload, host=ag.APP_HOST)
+        observed = ag.pre_tool_use(pre_payload, host=ag.APP_HOST)
+        assert len(observed) == 1, (step_idx, observed)
+        assert os.path.samefile(observed[0][0], repo)
+        assert observed[0][1] == ag_session_id
+        assert observed[0][2] == ag.observer_call_id(step_idx)
+
         proc = subprocess.run(
             [_bash_bin(), "-c", cmd],
             cwd=str(repo),
@@ -820,14 +1065,16 @@ def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: 
             "dvc repro analysis/canary/dvc.yaml && python3 .mycelium/helper.py export_declared_steps --root . dvc",
             inv_num=1,
         )
-        run_ag_command(
-            "python3 .mycelium/helper.py check_md_report analysis/canary/REPORT.md --check-sources --json && "
-            "python3 .mycelium/helper.py dataset_source_check check --repo . --strict analysis/canary/REPORT.md && "
-            "python3 .mycelium/helper.py claim_ledger sync-declared-deps --write && "
-            f"python3 .mycelium/helper.py claim_ledger run-checks --python {shlex.quote(sys.executable)} --write && "
-            "python3 .mycelium/helper.py claim_ledger verify --provenance-mode strict --check-mode required",
+        _assert_declared_steps_canary(repo)
+        ver_proc = run_ag_command(
+            "python3 .mycelium/helper.py check_md_report analysis/canary/REPORT.md --check-sources --json >/dev/null && "
+            "python3 .mycelium/helper.py dataset_source_check check --repo . --strict --json analysis/canary/REPORT.md >/dev/null && "
+            "python3 .mycelium/helper.py claim_ledger sync-declared-deps --write >/dev/null && "
+            f"python3 .mycelium/helper.py claim_ledger run-checks --python {shlex.quote(sys.executable)} --write >/dev/null && "
+            "python3 .mycelium/helper.py claim_ledger verify --provenance-mode strict --check-mode required --json",
             inv_num=2,
         )
+        _assert_strict_verify_c1_proven(ver_proc.stdout)
 
         # 3. Mid-turn compaction CHECKPOINT invalidates prior token and re-delivers base context +
         #    pending Post-Action Protocol (with verified helper.py paths and no duplicate DECLARED STEPS).
@@ -917,20 +1164,62 @@ def test_full_stack_e2e_antigravity_app_real_hooks(tmp_path: Path, monkeypatch: 
             "--candidate 'test_e2e_full_lifecycle.py'",
             inv_num=7,
         )
-        run_dir = repo / ".mycelium" / "run" / ag.APP_HOST / f"{cid}-turn-0"
+        run_dir = repo / ".mycelium" / "run" / ag.APP_HOST / ag_session_id
         (run_dir / "last-session.md").write_text(_VALID_HANDOFF, encoding="utf-8")
 
         second_stop = ag.dispatch("Stop", {**stop_payload, "executionNum": 1}, host=ag.APP_HOST)
         assert second_stop == {}, second_stop
 
-        # 6. Verify native-state.json accepted + flushed lineage & observer invariants.
+        # 6. Verify native-state.json accepted + strict flushed lineage & non-unavailable observer invariants.
         state_path = repo / ".mycelium" / "antigravity-app" / cid / "native-state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         assert state["turns"]["0"]["status"] == "accepted", state
         assert state["turns"]["0"].get("uncertain") is not True, state
-        _assert_flushed_invariants(repo, expect_zero_skips=True)
+        _assert_flushed_invariants(
+            repo,
+            expected_host=ag.APP_HOST,
+            expected_session=ag_session_id,
+            expected_dvc_actions=1,
+            expect_zero_skips=True,
+        )
     finally:
         store.close()
+
+
+def test_assert_flushed_invariants_rejects_unavailable_and_corrupted_manifests(tmp_path: Path) -> None:
+    """P2-4 mutation guard: broken PreToolUse (unavailable observation) or corrupted
+    manifests (duplicate action / missing skipped / empty summary) MUST fail."""
+    fake = tmp_path / "mut-repo"
+    (fake / ".living" / "log" / "data-lineage").mkdir(parents=True)
+    (fake / ".mycelium" / "io").mkdir(parents=True)
+    (fake / ".mycelium" / "io" / "calls.ndjson").write_text('{"kind":"pre","call":"c1"}\n', encoding="utf-8")
+    (fake / ".mycelium" / "last-session.md").write_text(_VALID_HANDOFF, encoding="utf-8")
+    (fake / ".living" / "log" / "LOG_REGISTRY.md").write_text(
+        "| 2026-12-20 | 2026-12-20-001 | x | main | 0m | 1 | s | | complete | | [log](a.md) |\n",
+        encoding="utf-8",
+    )
+    (fake / "analysis" / "canary" / "outputs").mkdir(parents=True)
+    (fake / "analysis" / "canary" / "outputs" / "postcheck.json").write_text("{}\n", encoding="utf-8")
+
+    corrupt = {
+        "schema": "mycelium.data_lineage.manifest.v2",
+        "session_id": "2026-12-20-001",
+        "actions": [
+            {"script": "analysis/canary/scripts/03_postcheck.py", "bash_exit": 0, "observation_id": "codex:c1"},
+            {"script": "analysis/canary/scripts/03_postcheck.py", "bash_exit": 0, "observation_id": "codex:c1"},
+            {"script": "analysis/canary/dvc.yaml", "bash_exit": 0, "observation_id": "codex:c2"},
+        ],
+        "observations": [
+            {"observation_id": "codex:c1", "host": "codex", "host_session_id": "s1", "status": "unavailable", "reason": "no-pre-snapshot"},
+            {"observation_id": "codex:c2", "host": "codex", "host_session_id": "s1", "status": "unavailable", "reason": "no-pre-snapshot"},
+        ],
+        "summary": {},
+    }
+    (fake / ".living" / "log" / "data-lineage" / "2026-12-20-001.json").write_text(
+        json.dumps(corrupt), encoding="utf-8"
+    )
+    with pytest.raises(AssertionError):
+        _assert_flushed_invariants(fake, expected_host="codex", expected_session="s1")
 
 
 _CURATED_TRACE_FILES = trace_replay.discover_traces([trace_replay.TRACES_DIR])
