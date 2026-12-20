@@ -603,6 +603,7 @@ class State:
             self.requested_state,
             self.plugin_root,
         ) = argv[:9]
+        self.initial_shared_state_dir = self.shared_state_dir
         self.ops = argv[9:]
 
     def assign(self, name: str, value: str) -> None:
@@ -1042,12 +1043,13 @@ class State:
         except (OSError, ValueError, ImportError) as exc:
             sys.stderr.write(f"Mycelium: helper launcher not updated: {exc}\n")
 
-    def check_helper(self) -> None:
+    def check_helper(self, orig_shared: str = "") -> None:
         """Verify `.mycelium/helper.py` dispatches to this active plugin install.
 
         Emits `MYCELIUM_HELPER_VERIFIED` (`true`/`false`) and never fails the
-        state batch. Fails closed on custom `MYCELIUM_STATE_DIR` overrides
-        (including symlinked ancestors), symlinks on `.mycelium`, `helper.py`,
+        state batch. Fails closed on custom `MYCELIUM_STATE_DIR` or inherited
+        `MYCELIUM_SHARED_STATE_DIR` overrides (including raw `..` traversal or
+        symlinked ancestors), symlinks on `.mycelium`, `helper.py`,
         `plugin-root`, or intermediate bundle directories, byte mismatch,
         missing/stale `.mycelium/plugin-root`, or any verification error so
         callers fall back to direct bundled scripts.
@@ -1065,9 +1067,17 @@ class State:
                 repo_path = Path(repo_phys)
                 expected_shared = repo_path / ".mycelium"
                 custom_redirect = False
-                for candidate in (self.requested_state, self.shared_state_dir):
+                for candidate in (
+                    self.requested_state,
+                    orig_shared,
+                    self.initial_shared_state_dir,
+                    self.shared_state_dir,
+                ):
                     if not candidate:
                         continue
+                    if ".." in Path(candidate).parts:
+                        custom_redirect = True
+                        break
                     try:
                         validated = self.validate_requested_state(repo_phys, candidate)
                     except OpFailed:
@@ -1136,6 +1146,8 @@ class State:
                     self.seed_helper()
                 elif op == "check:helper":
                     self.check_helper()
+                elif op.startswith("check:helper="):
+                    self.check_helper(op[len("check:helper="):])
                 else:
                     raise OpFailed
             except Busy:

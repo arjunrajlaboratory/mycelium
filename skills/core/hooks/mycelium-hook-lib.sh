@@ -58,6 +58,8 @@ mycelium__state() {
   local offset=0
   local kind="" a="" b="" c="" d=""
   local last_ok=0 failed=0 unsafe=0 busy=0 ended=false
+  local orig_shared="${MYCELIUM_SHARED_STATE_DIR:-}"
+  local idx=0
 
   MYCELIUM__STATE_FAILED=0
   MYCELIUM__STATE_UNSAFE=0
@@ -65,6 +67,13 @@ mycelium__state() {
   MYCELIUM__STATE_HELD=""
   MYCELIUM__STATE_REASON=""
   (( ${#ops[@]} > 0 )) || return 0
+  if [[ -n "$orig_shared" ]]; then
+    for (( idx = 0; idx < ${#ops[@]}; idx++ )); do
+      if [[ "${ops[$idx]}" == "check:helper" ]]; then
+        ops[$idx]="check:helper=${orig_shared}"
+      fi
+    done
+  fi
   for op in "${ops[@]}"; do
     case "$op" in
       select:*|owns)
@@ -259,9 +268,21 @@ mycelium_payload_owns_active_session() {
   mycelium__state "$1" "$2" owns
 }
 
-# Render a value as one shell word for a command the agent will run: paths and
-# front-matter text are data, never syntax (quotes, backticks, $(...)).
-mycelium_shell_word() { printf '%q' "$1"; }
+# Render a value as one POSIX shell word (equivalent to Python's shlex.quote):
+# bare for safe ASCII words, otherwise single-quoted with `'` -> `'"'"'`.
+# Avoids bash `%q` emitting `$'...'` ANSI-C quoting for non-ASCII UTF-8 paths
+# under LC_ALL=C (which Python's shlex.split() does not decode) and avoids
+# backslash replacement quirks under Bash 5.2+ patsub_replacement.
+mycelium_shell_word() {
+  local val="$1"
+  local safe_re='^[A-Za-z0-9_@%+=:,./-]+$'
+  if [[ -n "$val" && "$val" =~ $safe_re ]]; then
+    printf '%s' "$val"
+  else
+    local q="'" rep="'\"'\"'"
+    printf "'%s'" "${val//$q/$rep}"
+  fi
+}
 
 # Verify once per hook process whether REPO_ROOT/.mycelium/helper.py is intact
 # and dispatches to this active bundle. Runs in a subshell so parent lock and

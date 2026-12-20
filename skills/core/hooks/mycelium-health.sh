@@ -128,6 +128,8 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${STATE_OPS[@]}"; then
     fi
     MYCELIUM_OWNER_STATE=invalid
     MYCELIUM_OWNER_ID=""
+    MYCELIUM_HELPER_VERIFIED=false
+    _MYCELIUM_HELPER_CHECKED_ROOT="$REPO_ROOT"
   else
     mycelium__state_release_held
     # A refusal with a known cause (a symlink in .living/ or the state tree)
@@ -879,7 +881,7 @@ _science_keep_recorded() {
 }
 if [[ "$(mycelium_hook_host)" == "claude" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" \
   && -f "$_SCIENCE_HELPER" ]] && _science_plugin_on_in_settings && ! _science_keep_recorded; then
-  _SCIENCE_CMD="python3 $(mycelium_helper_cmd setup_claude_science "$_SCIENCE_HELPER") --target-dir $(printf '%q' "$REPO_ROOT") status"
+  _SCIENCE_CMD="python3 $(mycelium_helper_cmd setup_claude_science "$_SCIENCE_HELPER") --target-dir $(mycelium_shell_word "$REPO_ROOT") status"
   _ADVISORY_AT=${#MESSAGES}
   MESSAGES="${MESSAGES}CLAUDE SCIENCE: If this session lists anything named \`claude-science\`, or you cannot tell, run Mycelium's \`setup_claude_science.py status\` check once before any analysis. The full command is \`${_SCIENCE_CMD}\`; do what it prints. The name can be on a skill, an agent type, a tool or an MCP server. Exit 2 means the Claude Science core plugin is enabled in this repository with no recorded answer: ask the user its question first, and never turn the plugin off without their yes. Until they answer, and whatever they answer, run analysis as scripts through the shell or the repository's workflow tool, not in that plugin's cells: Mycelium does not record what runs there. If nothing in this session has that name, skip this.${MYCELIUM_NL}${MYCELIUM_NL}"
   note_advisory "$_ADVISORY_AT"

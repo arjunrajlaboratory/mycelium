@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   launches) before emitting `python3 <repo>/.mycelium/helper.py <helper>`
   commands instead of raw plugin cache paths, failing closed to bundled script
   paths when unverified. `PostToolUse` DVC export suppression now also matches
-  quoted, ANSI-C, newline-separated, and backslash-escaped spaced
-  launcher/`--root` paths while rejecting lookalike script names, and generated
-  `.living/INDEX.md` footers and migrated `CLAUDE.md` recall callouts emit
+  quoted (including escaped double quotes and apostrophes), ANSI-C, and
+  backslash-escaped spaced launcher/`--root` paths while rejecting lookalike
+  script names and heredoc bodies, and generated `.living/INDEX.md` footers and
+  migrated `CLAUDE.md` recall callouts emit
   `python3 .mycelium/helper.py recall_lessons`.
 
 ### Fixed

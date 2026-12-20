@@ -79,9 +79,10 @@ if str(HERE) not in sys.path:
 import io_observer  # noqa: E402
 import shell_ast  # noqa: E402
 
-BUILDER_VERSION = 8  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
+BUILDER_VERSION = 9  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
 #                     6: declared-step records; 7: dir members & verified wrapper join;
-#                     8: wrapper argv & partial-step verification
+#                     8: wrapper argv & partial-step verification;
+#                     9: _frame drops redacted <v>/<redacted> placeholders.
 DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 INDEX_SCHEMA = "mycelium.lineage_index.v1"
 QUERY_SCHEMA = "mycelium.lineage_query.v1"

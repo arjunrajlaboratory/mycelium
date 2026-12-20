@@ -285,12 +285,12 @@ DVC_Q="[\"']"
 DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
 DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:];&|()]|$)'
 DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
-_EXPORT_Q_DQ='"([^"]*/)?(helper|mycelium_helper)\.py"'
-_EXPORT_Q_SQ="'([^']*/)?(helper|mycelium_helper)\\.py'"
+_EXPORT_Q_DQ='"(([^"\\]|\\.)*/)?(helper|mycelium_helper)\.py"'
+_EXPORT_Q_SQ="'(([^']|'\"'\"'|'\\\\'')*/)?(helper|mycelium_helper)\\.py'"
 _EXPORT_Q_ANSIC="\\\$'(([^'\\\\]|\\\\.)*/)?(helper|mycelium_helper)\\.py'"
 _EXPORT_Q_BARE='(([^[:space:];&|()"'\''\\]|\\.)*/)?(helper|mycelium_helper)\.py'
-_EXPORT_ROOT_VAL='"([^"\\]|\\.)+"|'\''[^'\'']+'\''|\$'\''([^'\''\\]|\\.)+'\''|([^[:space:];&|()"'\''\\]|\\.)+'
-EXPORT_LAUNCHER_RE='(^|[;&|'"$MYCELIUM_NL"'][[:space:]]*)([^[:space:];&|()]*[/])?python3?[[:space:]]+('"${_EXPORT_Q_DQ}|${_EXPORT_Q_SQ}|${_EXPORT_Q_ANSIC}|${_EXPORT_Q_BARE}"')[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+('"${_EXPORT_ROOT_VAL}"')|=('"${_EXPORT_ROOT_VAL}"'))[[:space:]]+)?dvc([[:space:]]+[0-9]*[<>][^[:space:];&|()]*)*([[:space:]]*([;&|'"$MYCELIUM_NL"']|$))'
+_EXPORT_ROOT_VAL='"([^"\\]|\\.)+"|'\''([^'\'']|'\''"'\''"'\''|'\''\\'\'''\'')+'\''|\$'\''([^'\''\\]|\\.)+'\''|([^[:space:];&|()"'\''\\]|\\.)+'
+EXPORT_LAUNCHER_RE='(^|[;&|][[:space:]]*)([^[:space:];&|()]*[/])?python3?[[:space:]]+('"${_EXPORT_Q_DQ}|${_EXPORT_Q_SQ}|${_EXPORT_Q_ANSIC}|${_EXPORT_Q_BARE}"')[[:space:]]+["'\'']?export[_-]declared[_-]steps(\.py)?["'\'']?[[:space:]]+(--root([[:space:]]+('"${_EXPORT_ROOT_VAL}"')|=('"${_EXPORT_ROOT_VAL}"'))[[:space:]]+)?dvc([[:space:]]+[0-9]*[<>][^[:space:];&|()]*)*([[:space:]]*([;&|]|$))'
 if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
   && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE \
   && "$COMMAND" != *export_declared_steps.py* \

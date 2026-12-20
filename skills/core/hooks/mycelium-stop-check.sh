@@ -835,8 +835,8 @@ mycelium_living_howto() {
   helper_cmd=$(mycelium_helper_cmd record_living_entry "$helper")
   living="${REPO_ROOT:-.}/.living"
   [[ "${1:-}" != record ]] || lead="record it"
-  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %s learning --living-dir %q --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Add a new entry for this work rather than rewriting an existing one; updating the Source: citations or mitigation_type of an existing entry, as the post-action protocol asks, is fine. Then update %s.' \
-    "$lead" "$helper_cmd" "$living" "$HANDOFF_PATH"
+  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %s learning --living-dir %s --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Add a new entry for this work rather than rewriting an existing one; updating the Source: citations or mitigation_type of an existing entry, as the post-action protocol asks, is fine. Then update %s.' \
+    "$lead" "$helper_cmd" "$(mycelium_shell_word "$living")" "$HANDOFF_PATH"
 }
 # mycelium_with_unrecorded REASON FILE_COUNT: append the unrecorded-work
 # sentence. When no file change was seen at all, the "0 files changed" lead
