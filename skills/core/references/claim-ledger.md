@@ -327,9 +327,13 @@ and evaluates deterministically to one of five effective states:
 ## Common commands
 
 Run these from the **project repository root** (so `--repo` defaults to the
-project's `.living/claims.json`) via the verified repository launcher
-`.mycelium/helper.py` (no `$MYCELIUM_PLUGIN_ROOT` or `$(cat .mycelium/plugin-root)`
-shell variables needed):
+project's `.living/claims.json`) via Mycelium's intact repository launcher
+`.mycelium/helper.py` (`# mycelium-helper-shim:v1`, no `$MYCELIUM_PLUGIN_ROOT`
+or `$(cat .mycelium/plugin-root)` shell variables needed). In a fresh clone or
+standalone terminal without a managed `.mycelium/helper.py` (or if dispatch
+fails on stderr), invoke
+`python3 "$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py" <subcommand>`
+directly instead:
 
 ```bash
 python3 .mycelium/helper.py claim_ledger init --analysis my-analysis

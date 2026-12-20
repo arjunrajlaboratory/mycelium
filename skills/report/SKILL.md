@@ -13,9 +13,9 @@ description: >
 
 Resolve bundled `skills/` and `network/` paths relative to the Mycelium plugin
 root—the ancestor containing `.codex-plugin/` and `.claude-plugin/`. Resolve
-reports and `.living/` paths relative to the user's repository. Verify
-`# mycelium-helper-shim:v1` in `.mycelium/helper.py` first. If missing, custom,
-or erroring, run the active bundle script.
+reports and `.living/` paths relative to the user's repository. Confirm
+`.mycelium/helper.py` is Mycelium's intact `# mycelium-helper-shim:v1` shim.
+If missing, modified, or dispatch fails, use the bundled script.
 
 Generate a structured report from an analysis, routing to the appropriate report convention pack installed in this repository.
 

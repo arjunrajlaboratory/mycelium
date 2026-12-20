@@ -21,8 +21,8 @@ Manurung, MIT License. See issue #91.
 # Mycelium — Harden
 
 Resolve `.living/` and test paths relative to the user's working repository.
-Verify `# mycelium-helper-shim:v1` in `.mycelium/helper.py` first. If missing,
-custom, or erroring, run the active bundle script.
+Confirm `.mycelium/helper.py` is Mycelium's intact `# mycelium-helper-shim:v1`
+shim. If missing, modified, or dispatch fails, use the bundled script.
 
 Turn a learning the project keeps having to remember into a test that
 remembers it. A learning counts as `structural` only once its check has

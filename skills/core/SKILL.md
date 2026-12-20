@@ -14,14 +14,16 @@ description: >
 
 ## Bundled paths
 
-In an initialized repository whose `.mycelium/helper.py` carries Mycelium's
-`# mycelium-helper-shim:v1` header, prefer running bundled Mycelium helper
-scripts from the repository root via `python3 .mycelium/helper.py <helper> [args...]`
-(for example, `python3 .mycelium/helper.py recall_lessons --living-dir .living/ ...`;
+In an initialized repository whose `.mycelium/helper.py` is Mycelium's intact
+launcher shim (`# mycelium-helper-shim:v1`, matching the bundled shim), prefer
+running bundled Mycelium helper scripts from the repository root via
+`python3 .mycelium/helper.py <helper> [args...]` (for example,
+`python3 .mycelium/helper.py recall_lessons --living-dir .living/ ...`;
 no `P=$(cat .mycelium/plugin-root)` shell variables needed). If `.mycelium/helper.py`
-is absent, user-authored, or exits with a launcher/missing-dispatcher error on
-stderr (which also returns exit 2 — never treat a launcher error as a `status`
-helper's exit-2 answer), fall back to `python3 "<plugin-root>/skills/core/scripts/<helper>.py" ...`
+is absent, modified/user-authored, or exits with a launcher/missing-dispatcher
+diagnostic on stderr (which also returns exit 2 — never treat a launcher error
+as a `status` helper's exit-2 answer, and never retry a helper's own post-dispatch
+failure), fall back to `python3 "<plugin-root>/skills/core/scripts/<helper>.py" ...`
 from the active skill bundle. Always resolve non-script paths beginning with
 `skills/`, `network/`, or `todo/` (as well as pre-init `init_repo.py`,
 `migrate_existing_repos.py`, `validate_review_report.py`, and convention upgrades)

@@ -236,9 +236,9 @@ tables that hold no samples (expression matrices, layers, Seurat objects).
 
 ## 2. Run it
 
-From the project root (after verifying `.mycelium/helper.py` carries
-`# mycelium-helper-shim:v1`; if it is absent, user-authored, or exits with a
-launcher/dispatcher diagnostic on stderr, run the active skill bundle's
+From the project root (after confirming `.mycelium/helper.py` matches Mycelium's
+intact `# mycelium-helper-shim:v1` shim; if it is missing, modified, or exits
+with a launcher/dispatcher diagnostic on stderr, run the active skill bundle's
 `skills/core/scripts/data_contract_check.py` directly):
 
 ```bash

@@ -17,13 +17,14 @@ not in this project.
 - **Run bundled helper scripts** from the repository root with
   `python3 .mycelium/helper.py <helper> [args...]` (for example,
   `python3 .mycelium/helper.py recall_lessons --living-dir .living/ --tag <tag>`;
-  `--list` lists supported helpers) once `.mycelium/helper.py` is present and
-  carries Mycelium's `# mycelium-helper-shim:v1` header (never run a
-  user-authored `.mycelium/helper.py` as Mycelium's launcher). It requires no
-  shell variables (`$P`/`$S`) or `$(cat .mycelium/plugin-root)` preambles. If
-  `.mycelium/helper.py` is missing, user-authored, or exits with a launcher /
-  plugin-root / missing-dispatcher error on stderr (which also returns exit 2),
-  fall back to the active skill bundle's `skills/core/scripts/<helper>.py`
+  `--list` lists supported helpers) once `.mycelium/helper.py` matches
+  Mycelium's intact `# mycelium-helper-shim:v1` launcher shim (never run a
+  modified or user-authored `.mycelium/helper.py` as Mycelium's launcher). It
+  requires no shell variables (`$P`/`$S`) or `$(cat .mycelium/plugin-root)`
+  preambles. If `.mycelium/helper.py` is missing, modified/user-authored, or
+  exits with a launcher / plugin-root / missing-dispatcher diagnostic on stderr
+  (which also returns exit 2; never retry a dispatched helper's own non-zero
+  exit), fall back to the active skill bundle's `skills/core/scripts/<helper>.py`
   (use `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/<helper>.py"`
   only when `.mycelium/helper.py` is absent and `.mycelium/plugin-root` itself
   points to a valid install).
