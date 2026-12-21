@@ -302,7 +302,28 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
     assert clone_smk.returncode == 0, clone_smk.stdout + clone_smk.stderr
     assert (fresh_clone / "analysis" / "canary_r" / "outputs" / "fit_summary.json").is_file()
 
-    # Verify na.action = na.fail refuses NA-producing factor levels instead of silently dropping rows.
+    # Verify inherited MYCELIUM_REGISTER_VALUE cannot hijack 02_fit.R away from the declared vendored helper!
+    hijack_marker = tmp_path / "hijack-called.txt"
+    fake_rv = tmp_path / "fake_register_value.py"
+    fake_rv.write_text(
+        f"from pathlib import Path\nPath({str(hijack_marker)!r}).write_text('hijacked', encoding='utf-8')\n"
+        "raise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+    hijack_env = dict(env)
+    hijack_env["MYCELIUM_REGISTER_VALUE"] = str(fake_rv)
+    hijack_proc = subprocess.run(
+        ["Rscript", "--vanilla", "analysis/canary_r/scripts/02_fit.R"],
+        cwd=str(repo),
+        env=hijack_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hijack_proc.returncode == 0, hijack_proc.stdout + hijack_proc.stderr
+    assert not hijack_marker.exists(), "Inherited MYCELIUM_REGISTER_VALUE hijacked vendored helper!"
+
+    # Verify na.action = na.fail refuses NA-producing factor levels AND split-vs-QC membership mismatch fails!
     test_csv = repo / "analysis" / "canary_r" / "outputs" / "test.csv"
     orig_test_csv = test_csv.read_text(encoding="utf-8")
     try:
@@ -316,6 +337,20 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
             check=False,
         )
         assert na_proc.returncode != 0, na_proc.stdout + na_proc.stderr
+
+        # Substituting an unknown cell_id in test.csv must be rejected against qc_clean.csv!
+        test_csv.write_text(orig_test_csv.replace("R041,", "R999,", 1), encoding="utf-8")
+        mismatch_proc = subprocess.run(
+            ["Rscript", "--vanilla", "analysis/canary_r/scripts/02_fit.R"],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert mismatch_proc.returncode != 0 and "do not match qc_clean.csv" in mismatch_proc.stderr, (
+            mismatch_proc.stdout + mismatch_proc.stderr
+        )
     finally:
         test_csv.write_text(orig_test_csv, encoding="utf-8")
 
@@ -333,12 +368,13 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
         p_cov = subprocess.run(["snakemake", "--cores", "1"], cwd=str(repo), env=env, capture_output=True, text=True)
         assert p_cov.returncode != 0 and "Unsupported model.covariates" in p_cov.stderr, p_cov.stderr
 
-        # 3) Changing alpha to 0.01 must propagate into fit_summary.json and pass test_canary_r_checks.py.
-        params_path.write_text(orig_params.replace("alpha: 0.05", "alpha: 0.01"), encoding="utf-8")
+        # 3) Changing alpha to a high-precision value (0.01666667) must round-trip cleanly through
+        #    fit_summary.json and pass test_canary_r_checks.py's 1e-12 check!
+        params_path.write_text(orig_params.replace("alpha: 0.05", "alpha: 0.01666667"), encoding="utf-8")
         p_alpha = subprocess.run(["snakemake", "--cores", "1"], cwd=str(repo), env=env, capture_output=True, text=True)
         assert p_alpha.returncode == 0, p_alpha.stdout + p_alpha.stderr
         fit_alpha = json.loads((repo / "analysis" / "canary_r" / "outputs" / "fit_summary.json").read_text(encoding="utf-8"))
-        assert abs(fit_alpha["alpha"] - 0.01) < 1e-12, fit_alpha
+        assert abs(fit_alpha["alpha"] - 0.01666667) < 1e-12, fit_alpha
         chk = subprocess.run(
             [sys.executable, "analysis/canary_r/scripts/test_canary_r_checks.py"],
             cwd=str(repo),
@@ -496,6 +532,8 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         encoding="utf-8",
     )
     for bad_args in (
+        [],
+        ["first"],
         ["--cores", "--dry-run"],
         ["-configfile"],
         ["-c0"],
@@ -508,7 +546,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         assert (work / "b.txt").read_text(encoding="utf-8") == "stale\n"
         assert not (work / "a.txt").exists()
 
-    p_dry = subprocess.run([str(shim), "-n", "--cores", "1"], cwd=str(work), env=env, capture_output=True, text=True)
+    p_dry = subprocess.run([str(shim), "-n"], cwd=str(work), env=env, capture_output=True, text=True)
     assert p_dry.returncode == 0, p_dry.stderr
     assert (work / "b.txt").read_text(encoding="utf-8") == "stale\n"
     assert not (work / "a.txt").exists()
@@ -532,6 +570,19 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
     assert p_dflt.returncode == 0, p_dflt.stderr
     assert (dflt / "first.txt").is_file()
     assert not (dflt / "other.txt").exists()
+
+    # 2b. Shim creates missing declared output parent directories automatically (matching real Snakemake).
+    mkp = tmp_path / "mkparent"
+    mkp.mkdir()
+    (mkp / "in.txt").write_text("nested-ok\n", encoding="utf-8")
+    (mkp / "Snakefile").write_text(
+        'rule nested:\n    input:\n        "in.txt",\n    output:\n        "sub/deep/out.txt",\n'
+        '    shell:\n        "cp in.txt sub/deep/out.txt"\n',
+        encoding="utf-8",
+    )
+    p_mkp = subprocess.run([str(shim), "--cores", "1"], cwd=str(mkp), env=env, capture_output=True, text=True)
+    assert p_mkp.returncode == 0, p_mkp.stderr
+    assert (mkp / "sub" / "deep" / "out.txt").read_text(encoding="utf-8") == "nested-ok\n"
 
     # 3. Missing unproduced input on shell-less aggregate rule (`rule all`) fails before execution.
     agg = tmp_path / "agg"
@@ -566,7 +617,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         'rule r2:\n    input:\n        "a.txt",\n    output:\n        "b.txt",\n    shell:\n        "touch b.txt"\n',
         encoding="utf-8",
     )
-    p_cyc = subprocess.run([str(shim), "r1"], cwd=str(cyc), env=env, capture_output=True, text=True)
+    p_cyc = subprocess.run([str(shim), "--cores", "1", "r1"], cwd=str(cyc), env=env, capture_output=True, text=True)
     assert p_cyc.returncode != 0 and "cycle" in p_cyc.stderr.lower()
 
     # 6. Path security: escaping output, link/../a traversal, symlinked output, directory output, FIFO output,
@@ -580,7 +631,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         'rule bad:\n    output:\n        "../outside.txt",\n    shell:\n        "echo x > ../outside.txt"\n',
         encoding="utf-8",
     )
-    p_esc = subprocess.run([str(shim), "bad"], cwd=str(esc), env=env, capture_output=True, text=True)
+    p_esc = subprocess.run([str(shim), "--cores", "1", "bad"], cwd=str(esc), env=env, capture_output=True, text=True)
     assert p_esc.returncode != 0 and outside.read_text(encoding="utf-8") == "keep\n"
 
     trav = tmp_path / "trav"
@@ -593,7 +644,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         'rule bad:\n    output:\n        "link/../a.txt",\n    shell:\n        "echo x > a.txt"\n',
         encoding="utf-8",
     )
-    p_trav = subprocess.run([str(shim), "bad"], cwd=str(trav), env=env, capture_output=True, text=True)
+    p_trav = subprocess.run([str(shim), "--cores", "1", "bad"], cwd=str(trav), env=env, capture_output=True, text=True)
     assert p_trav.returncode != 0 and (trav / "a.txt").read_text(encoding="utf-8") == "local-keep\n"
 
     sym = tmp_path / "sym"
@@ -603,7 +654,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         'rule bad:\n    output:\n        "link.txt",\n    shell:\n        "echo x > link.txt"\n',
         encoding="utf-8",
     )
-    p_sym = subprocess.run([str(shim), "bad"], cwd=str(sym), env=env, capture_output=True, text=True)
+    p_sym = subprocess.run([str(shim), "--cores", "1", "bad"], cwd=str(sym), env=env, capture_output=True, text=True)
     assert p_sym.returncode != 0 and outside.read_text(encoding="utf-8") == "keep\n"
 
     dir_out = tmp_path / "dirout"
@@ -612,7 +663,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         'rule bad:\n    output:\n        "adir",\n    shell:\n        "true"\n',
         encoding="utf-8",
     )
-    p_dir = subprocess.run([str(shim), "bad"], cwd=str(dir_out), env=env, capture_output=True, text=True)
+    p_dir = subprocess.run([str(shim), "--cores", "1", "bad"], cwd=str(dir_out), env=env, capture_output=True, text=True)
     assert p_dir.returncode != 0 and "Directory output" in p_dir.stderr
 
     fifo_dir = tmp_path / "fifodir"
@@ -622,7 +673,9 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         'rule bad:\n    output:\n        "pipe.out",\n    shell:\n        "true"\n',
         encoding="utf-8",
     )
-    p_fifo = subprocess.run([str(shim), "bad"], cwd=str(fifo_dir), env=env, capture_output=True, text=True)
+    p_fifo = subprocess.run(
+        [str(shim), "--cores", "1", "bad"], cwd=str(fifo_dir), env=env, capture_output=True, text=True
+    )
     assert p_fifo.returncode != 0 and "Non-regular output" in p_fifo.stderr
     assert stat.S_ISFIFO((fifo_dir / "pipe.out").lstat().st_mode)
 
@@ -739,10 +792,12 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
     assert p_fmt.returncode != 0 and "formatting" in p_fmt.stderr.lower()
     assert (fmt_dir / "out.txt").read_text(encoding="utf-8") == "keep-out\n"
 
-    # Snakefile syntax errors / unsupported directives / duplicate shell / output-without-shell fail cleanly (no traceback).
+    # Snakefile syntax errors / unsupported directives / malformed rule ordering / unindented literals fail cleanly.
     for label, sf_body in (
         ("named_input", 'rule r:\n    input:\n        a="x.txt",\n    shell:\n        "true"\n'),
         ("dup_shell", 'rule r:\n    shell:\n        "true"\n        "true"\n'),
+        ("out_after_shell", 'rule r:\n    shell:\n        "true"\n    output:\n        "x.txt",\n'),
+        ("unindented_shell", 'rule r:\n    output:\n        "x.txt",\n    shell:\n"touch x.txt"\n'),
         ("out_no_shell", 'rule r:\n    output:\n        "x.txt",\n'),
         ("bad_syntax", 'rule r:\n    shell:\n        "unterminated\n'),
     ):
@@ -751,6 +806,7 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         (bad_sf / "Snakefile").write_text(sf_body, encoding="utf-8")
         p_sf = subprocess.run([str(shim), "--cores", "1"], cwd=str(bad_sf), env=env, capture_output=True, text=True)
         assert p_sf.returncode != 0 and "Traceback" not in p_sf.stderr, (label, p_sf.stderr)
+        assert not (bad_sf / "x.txt").exists()
 
     # 7. Generator preflight, `--target-dir .` preservation, and staging-directory failure boundary.
     empty_dir = tmp_path / "existing-empty"
@@ -856,6 +912,8 @@ def test_snakemake_r_canary_cli_print_prompt(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Created Mycelium R + Snakemake canary repository:" in proc.stdout
+    assert "XDG_CACHE_HOME=" in proc.stdout and "$PWD" not in proc.stdout
+    assert f"{target.resolve() / '.snakemake' / 'cache'}" in proc.stdout
     assert "export_declared_steps --root . snakemake" in proc.stdout
     assert "plan-review" in proc.stdout
     assert "validate_review_report --seal-sidecar" in proc.stdout

@@ -305,6 +305,18 @@ test_df <- read.csv(file.path(out_dir, "test.csv"), stringsAsFactors = FALSE)
 if (nrow(qc_df) < cfg$min_rows) {
   stop(sprintf("QC cohort has %d rows, below params.yaml qc.min_rows=%d", nrow(qc_df), cfg$min_rows), call. = FALSE)
 }
+if (anyDuplicated(qc_df$cell_id) || anyDuplicated(train_df$cell_id) || anyDuplicated(test_df$cell_id)) {
+  stop("Duplicate cell_id detected in qc_clean.csv, train.csv, or test.csv", call. = FALSE)
+}
+if (!identical(sort(as.character(train_df$cell_id)), sort(as.character(qc_df$cell_id[qc_df$split == "train"])))) {
+  stop("train.csv cell_ids do not match qc_clean.csv train subset", call. = FALSE)
+}
+if (!identical(sort(as.character(test_df$cell_id)), sort(as.character(qc_df$cell_id[qc_df$split == "test"])))) {
+  stop("test.csv cell_ids do not match qc_clean.csv test subset", call. = FALSE)
+}
+if (!identical(sort(c(as.character(train_df$cell_id), as.character(test_df$cell_id))), sort(as.character(qc_df$cell_id)))) {
+  stop("train.csv + test.csv cell_ids do not partition qc_clean.csv", call. = FALSE)
+}
 
 rownames(test_df) <- as.character(seq_len(nrow(test_df)))
 test_df$arm <- factor(test_df$arm, levels = c("control", "treated"))
@@ -339,7 +351,7 @@ fit_json <- sprintf(
     '  "n_train": %d,\\n',
     '  "n_test": %d,\\n',
     '  "df": %d,\\n',
-    '  "alpha": %.6g,\\n',
+    '  "alpha": %.15g,\\n',
     '  "effect_size": %.6f,\\n',
     '  "se": %.6f,\\n',
     '  "batch_effect": %.6f,\\n',
@@ -368,13 +380,16 @@ for (stale in c(file.path(out_dir, "access.json"), file.path(out_dir, "numbers.j
   if (file.exists(stale)) unlink(stale)
 }
 
-# Load vendored helpers from analysis/_lib/ (declared as Snakemake inputs so clones run standalone).
+# Load vendored helpers from analysis/_lib/ (declared as Snakemake inputs so clones run standalone)
+# and pin MYCELIUM_REGISTER_VALUE so inherited env overrides cannot bypass the declared vendored helper.
 lib_dir <- normalizePath(file.path("analysis", "_lib"), mustWork = TRUE)
+Sys.setenv(MYCELIUM_REGISTER_VALUE = normalizePath(file.path(lib_dir, "register_value.py"), mustWork = TRUE))
 source(file.path(lib_dir, "record_access.R"))
 
+split_union_ids <- c(as.character(train_df$cell_id), as.character(test_df$cell_id))
 record_ids("qc_cells", as.character(qc_df$cell_id), axis = "row", role = "used",
            source = file.path(out_dir, "qc_clean.csv"), namespace = "canary_r")
-record_ids("cohort_cells", as.character(qc_df$cell_id), axis = "row", role = "read",
+record_ids("cohort_cells", split_union_ids, axis = "row", role = "read",
            source = file.path(out_dir, "qc_clean.csv"), namespace = "canary_r")
 record_ids("train_cells", as.character(train_df$cell_id), axis = "row", role = "used",
            source = file.path(out_dir, "train.csv"), namespace = "canary_r")
@@ -808,11 +823,13 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
     rules: dict[str, dict[str, Any]] = {}
     cur_name: str | None = None
     cur_sec: str | None = None
+    cur_sec_indent = 0
     sec_ended_without_comma = False
     for lineno, raw_line in enumerate(text.splitlines(), 1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        indent = len(raw_line) - len(raw_line.lstrip(" \\t"))
         m_rule = _RULE_RE.match(raw_line)
         if m_rule:
             cur_name = m_rule.group(1)
@@ -820,13 +837,19 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
                 raise ValueError(f"Duplicate rule {cur_name!r} at line {lineno}")
             rules[cur_name] = {"input": [], "output": [], "shell": None}
             cur_sec = None
+            cur_sec_indent = 0
             sec_ended_without_comma = False
             continue
         if cur_name is None:
             raise ValueError(f"Unexpected top-level statement at line {lineno}: {raw_line!r}")
         m_sec = _SECTION_RE.match(raw_line)
         if m_sec:
+            if rules[cur_name]["shell"] is not None:
+                raise ValueError(
+                    f"Unexpected directive {m_sec.group(1)!r} after shell block in rule {cur_name!r} at line {lineno}"
+                )
             cur_sec = m_sec.group(1)
+            cur_sec_indent = indent
             sec_ended_without_comma = False
             rest = m_sec.group(2).strip()
             if rest and not rest.startswith("#"):
@@ -834,8 +857,6 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
                 if cur_sec == "shell":
                     if has_comma:
                         raise ValueError(f"Unexpected trailing comma in shell block of rule {cur_name!r}")
-                    if rules[cur_name]["shell"] is not None:
-                        raise ValueError(f"Multiple shell blocks in rule {cur_name!r}")
                     _validate_shell_literal(cur_name, lit)
                     rules[cur_name]["shell"] = lit
                 else:
@@ -844,6 +865,10 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
             continue
         if cur_sec is None:
             raise ValueError(f"Unexpected line inside rule {cur_name!r} at line {lineno}: {raw_line!r}")
+        if indent <= cur_sec_indent:
+            raise ValueError(
+                f"Insufficient indentation inside {cur_sec}: block of rule {cur_name!r} at line {lineno}: {raw_line!r}"
+            )
         lit, has_comma = _parse_string_literal(stripped)
         if cur_sec == "shell":
             if has_comma:
@@ -909,6 +934,7 @@ def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, list[str], boo
     targets: list[str] = []
     dry_run = False
     show_version = False
+    has_cores = False
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -944,12 +970,16 @@ def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, list[str], boo
             if i >= len(argv):
                 raise ValueError(f"Missing argument for {tok}")
             _validate_cores_value(argv[i], tok)
+            has_cores = True
         elif tok.startswith("--cores="):
             _validate_cores_value(tok.split("=", 1)[1], "--cores")
+            has_cores = True
         elif tok.startswith("--jobs="):
             _validate_cores_value(tok.split("=", 1)[1], "--jobs")
+            has_cores = True
         elif tok.startswith(("-c", "-j")) and len(tok) > 2:
             _validate_cores_value(tok[2:], tok[:2])
+            has_cores = True
         elif tok in ("--forceall", "-F", "--quiet", "-q"):
             pass
         elif tok.startswith("-"):
@@ -959,6 +989,8 @@ def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, list[str], boo
         i += 1
     if show_version and (len(argv) != 1):
         raise ValueError("--version/-v cannot be combined with other arguments")
+    if not show_version and not dry_run and not has_cores:
+        raise ValueError("Missing required --cores / --jobs option for Snakemake execution")
     return snakefile, directory, targets, dry_run, show_version
 
 
@@ -1139,14 +1171,23 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"snakemake-shim: {exc}\\n")
             return 1
 
-        # Remove stale declared outputs and stale metadata before running the rule.
+        # Remove stale declared outputs and stale metadata, then ensure output parent dirs exist
+        # (matching real Snakemake behavior) before running the rule.
         try:
-            for out_p, _, meta_p in rule_meta_paths:
+            for out_p, out_rel, meta_p in rule_meta_paths:
                 if os.path.lexists(out_p):
                     out_p.unlink()
                 if os.path.lexists(meta_p):
                     meta_p.unlink()
-        except OSError as exc:
+                out_parent = out_p.parent
+                if out_parent != run_root:
+                    _check_contained_path(run_root, out_parent.relative_to(run_root).as_posix())
+                    if os.path.lexists(out_parent):
+                        pst = out_parent.lstat()
+                        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                            raise ValueError(f"Output parent is not a regular directory: {out_parent}")
+                    out_parent.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
             sys.stderr.write(f"snakemake-shim: {exc}\\n")
             return 1
 
@@ -1551,12 +1592,15 @@ def create_snakemake_r_canary_repo(
 
 def canary_r_prompt(repo_dir: Path) -> str:
     """Return a ready-to-paste real-host BioLean smoke prompt for the R + Snakemake canary."""
+    resolved_repo = Path(repo_dir).resolve()
+    cache_dir_q = shlex.quote(str(resolved_repo / ".snakemake" / "cache"))
     return (
-        f"You are running a full Mycelium + BioLean R/Snakemake smoke test in `{repo_dir}`.\n"
+        f"You are running a full Mycelium + BioLean R/Snakemake smoke test in `{resolved_repo}`.\n"
         "Use `python3 .mycelium/helper.py <helper>` for all Mycelium CLI helpers.\n"
         "Turn 1 (execute workflow, checks, sealed review, and flush lineage on Stop):\n"
-        "1. Run `snakemake --cores 1` as an isolated single command, then run "
-        "`python3 .mycelium/helper.py export_declared_steps --root . snakemake`.\n"
+        f"1. Run `XDG_CACHE_HOME={cache_dir_q} snakemake --cores 1` as an isolated single command "
+        "(using the literal cache path avoids sandbox cache errors and keeps call isolation clean), "
+        "then run `python3 .mycelium/helper.py export_declared_steps --root . snakemake`.\n"
         "2. Verify `check_md_report analysis/canary_r/REPORT.md --check-sources`, "
         "`dataset_source_check check --repo . --strict analysis/canary_r/REPORT.md`, and "
         "`claim_ledger sync-declared-deps --write` -> `run-checks --write` -> "
