@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Base-R + Snakemake canary builder, offline Snakemake 9 shim, real-R Ubuntu CI
+  provisioning, and full-stack real-hook E2E suite (`tools/snakemake_r_canary.py`,
+  `tools/test_snakemake_r_canary.py`, `skills/core/scripts/test_e2e_snakemake_r.py`,
+  `.github/workflows/validate-skill.yml`, `skills/lifecycle-audit/SKILL.md`).**
+  - Adds `tools/snakemake_r_canary.py` (`create_snakemake_r_canary_repo` using
+    `setup_workflow choose snakemake`, zero-CRAN base-R `01_qc.R` / `02_fit.R` /
+    `03_postcheck.R`, real bundled `skills/core/scripts/record_access.R` OS-pipe
+    `register_value.py` integration, 2-rule root `Snakefile`, hardened offline
+    Snakemake 9 `make_snakemake_shim` writing `.snakemake/metadata/<b64>` JSON
+    records, and CLI `--target-dir` / `--print-prompt`).
+  - Adds `skills/core/scripts/test_e2e_snakemake_r.py` (`pytest.mark.platform`,
+    skipping cleanly when `Rscript` is absent) driving real Claude Code and Codex
+    hooks across `snakemake --cores 1`, `export_declared_steps snakemake`,
+    `check_md_report`, `dataset_source_check`, strict `claim_ledger verify` +
+    upstream `qc_clean.csv` tamper contradiction detection, direct `Rscript`
+    post-note ordering + Stop block→retry→accept, and flushed `manifest_v2`
+    invariants; provisions `r-base-core` in `.github/workflows/validate-skill.yml`
+    so real `Rscript` executes on every Ubuntu CI run.
+
 - **Deterministic full-stack E2E lifecycle suite, sanitized session-trace replay,
   and tiny scientific canary repo builder
   (`skills/core/scripts/test_e2e_full_lifecycle.py`,

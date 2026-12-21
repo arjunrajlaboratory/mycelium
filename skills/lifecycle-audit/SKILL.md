@@ -35,10 +35,11 @@ dispatched the hook.
   BioLean smoke canary (DVC, `.mycelium/helper.py`, `register_value`, `check_md_report`,
   `dataset_source_check`, `claim_ledger`, and Stop in ~2–3 minutes), run
   `python3 tools/canary_repo.py --target-dir <dir> --print-prompt` from the
-  Mycelium source checkout; note that its `--print-prompt` output is a scientific
-  smoke prompt, so for a full lifecycle audit (including nested subagent and
-  deliberate Stop-compliance retry probes), run this skill's canonical audit
-  probes below against that generated repository.
+  Mycelium source checkout (or `python3 tools/snakemake_r_canary.py --target-dir <dir>
+  --print-prompt` for the base-R + Snakemake + `record_access.R` stack); note that
+  its `--print-prompt` output is a scientific smoke prompt, so for a full lifecycle
+  audit (including nested subagent and deliberate Stop-compliance retry probes), run
+  this skill's canonical audit probes below against that generated repository.
 - Confirm the requested host is installed. For a CLI, inspect current help
   rather than guessing flags; for Antigravity use the actual IDE, App or CLI
   under test and its own native tools.
