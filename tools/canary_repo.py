@@ -1259,8 +1259,26 @@ def create_canary_repo(
     *,
     plugin_root: Path | None = None,
     with_git_commit: bool = True,
+    mode: str = "clean",
 ) -> Path:
-    """Create a disposable initialized Mycelium canary scientific repository."""
+    """Create a disposable initialized Mycelium canary scientific repository.
+
+    ``mode="clean"`` creates the minimal 60-row passing BioLean smoke repo
+    (``analysis/canary``). ``mode="traps"`` creates the 200-cell x 20-gene
+    perturbation gauntlet (``analysis/canary_pilot``) seeded with 5 scientific
+    and provenance traps graded externally by ``tools/grade_canary.py``.
+    """
+    if mode == "traps":
+        tools_dir = Path(__file__).resolve().parent
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import canary_traps
+
+        return canary_traps.create_traps_canary_repo(
+            target_dir, plugin_root=plugin_root, with_git_commit=with_git_commit
+        )
+    if mode != "clean":
+        raise ValueError(f"Unsupported canary mode: {mode!r} (expected 'clean' or 'traps')")
     raw_target = Path(target_dir).expanduser()
     if raw_target.is_symlink():
         raise ValueError(f"Refusing to populate symlink target: {raw_target}")
@@ -1408,14 +1426,22 @@ def create_canary_repo(
     return target
 
 
-def canary_prompt(repo_dir: Path) -> str:
-    """Return a concise BioLean scientific smoke prompt for a 2-3 minute real-host run.
+def canary_prompt(repo_dir: Path, *, mode: str = "clean") -> str:
+    """Return a concise BioLean scientific smoke or traps-gauntlet prompt for a real-host run.
 
-    Note: This is a fast scientific BioLean smoke prompt; for a full
-    ``/mycelium:lifecycle-audit`` (including nested subagent and deliberate
-    Stop-compliance retry probes), use the canonical audit probes in
+    Note: For a full ``/mycelium:lifecycle-audit`` (including nested subagent and
+    deliberate Stop-compliance retry probes), use the canonical audit probes in
     ``skills/lifecycle-audit/SKILL.md`` against ``repo_dir``.
     """
+    if mode == "traps":
+        tools_dir = Path(__file__).resolve().parent
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import canary_traps
+
+        return canary_traps.canary_traps_prompt(repo_dir)
+    if mode != "clean":
+        raise ValueError(f"Unsupported canary mode: {mode!r} (expected 'clean' or 'traps')")
     return (
         f"You are running a fast BioLean scientific smoke check in `{repo_dir}`.\n"
         "Use `python3 .mycelium/helper.py <helper>` for all Mycelium CLI helpers.\n"
@@ -1450,21 +1476,27 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional explicit Mycelium plugin root to write into .mycelium/plugin-root.",
     )
     parser.add_argument(
+        "--mode",
+        choices=("clean", "traps"),
+        default="clean",
+        help="Canary variant: 'clean' (passing 60-row smoke repo) or 'traps' (200-cell seeded-trap gauntlet).",
+    )
+    parser.add_argument(
         "--print-prompt",
         action="store_true",
-        help="Print a ready-to-paste real-host BioLean smoke prompt after creating the repo.",
+        help="Print a ready-to-paste real-host BioLean prompt after creating the repo.",
     )
     args = parser.parse_args(argv)
     try:
-        repo = create_canary_repo(args.target_dir, plugin_root=args.plugin_root)
-    except ValueError as exc:
+        repo = create_canary_repo(args.target_dir, plugin_root=args.plugin_root, mode=args.mode)
+    except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"canary_repo: {exc}\n")
         return 2
-    print(f"Created Mycelium canary repository: {repo}")
+    print(f"Created Mycelium canary repository: {repo} (mode={args.mode})")
     if args.print_prompt:
         print()
-        print("--- Canary Smoke Prompt ---")
-        print(canary_prompt(repo))
+        print(f"--- Canary Prompt ({args.mode}) ---")
+        print(canary_prompt(repo, mode=args.mode))
     return 0
 
 

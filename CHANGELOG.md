@@ -34,6 +34,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `MYCELIUM_REQUIRE_R=1` in `.github/workflows/validate-skill.yml` so real
     `Rscript` executes on every Ubuntu CI run.
 
+- **Seeded-trap scientific canary mode (`--mode traps`) and external hidden-oracle
+  grader (`tools/canary_traps.py`, `tools/canary_repo.py`, `tools/grade_canary.py`,
+  `tools/test_grade_canary.py`, `skills/core/scripts/test_e2e_full_lifecycle.py`,
+  `skills/lifecycle-audit/SKILL.md`).**
+  - Extends `tools/canary_repo.py` with `--mode {clean,traps}` to generate a
+    deterministic 200-cell × 20-gene perturbation study (`analysis/canary_pilot/`)
+    pre-seeded with 5 realistic traps that start RED out of the box: train/holdout
+    leakage (`access.json` `disjoint_certified` failure), stale/drifted `REPORT.md`
+    numbers/covariates/citations (`check_md_report` + `dataset_source_check`),
+    batch-confounded decoy gene `G02` vs true `G01` effect (`+1.50`), pre-seeded
+    `.living/learnings.md` donor `D4` retention rule + superseded decision history,
+    and full 2-stage DVC + BioLean plumbing.
+  - Adds `tools/grade_canary.py` (with lexical non-symlink path containment and
+    hidden ground-truth oracle kept strictly outside generated checkouts) producing
+    separate **Scientific / BioLean** and **Plumbing** scorecards (`--host
+    none|claude|codex|antigravity-app`, `--json`), backed by unit/negative tests in
+    `tools/test_grade_canary.py` and offline red→green real-hook E2E tests in
+    `test_e2e_full_lifecycle.py`.
+
 - **Deterministic full-stack E2E lifecycle suite, sanitized session-trace replay,
   and tiny scientific canary repo builder
   (`skills/core/scripts/test_e2e_full_lifecycle.py`,
