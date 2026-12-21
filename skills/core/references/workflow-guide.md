@@ -166,8 +166,31 @@ rule expression_fit_fit:
 - `snakemake -n` lists what is out of date and why, without running it.
 - In a sandbox that only allows writes inside the repository (Codex's
   default), Snakemake fails at startup because it keeps a cache in the
-  user's cache folder. Prefix its commands with
-  `XDG_CACHE_HOME="$PWD/.snakemake/cache"`, from the repository root.
+  user's cache folder. Prefix its commands with a **literal** absolute
+  path, e.g. `XDG_CACHE_HOME=/abs/path/to/repo/.snakemake/cache snakemake --cores 1`,
+  from the repository root. Avoid shell expansion like `"$PWD/.snakemake/cache"`
+  when using strict claim provenance: `$` expansion classifies the call as
+  `unisolated` and prevents Tier-2 output hash certification.
+- **Strict claim provenance with Snakemake:** Because Snakemake does not
+  hash outputs (`at-export`) and Snakemake 9 metadata omits the Snakefile
+  path (`workflow_file: null`), follow three rules when claims use
+  `"provenance": "strict"`:
+  1. Run `snakemake` as an isolated single shell command (do not compound it
+     with `&& python3 .mycelium/helper.py export_declared_steps ...`; export
+     in the next call or via the `onsuccess:` handler).
+  2. List `"Snakefile"` (or the entry Snakefile) explicitly under
+     `depends_on.scripts` in `.living/claims.json`, since
+     `sync-declared-deps` cannot infer it from `workflow_file: null`.
+  3. Mid-session, run `claim_ledger verify --provenance-mode advisory`;
+     run strict `verify --provenance-mode strict`, `ingest-review --clear`,
+     and `gate-crystallize` after `Stop` flushes the session lineage
+     manifest to `.living/log/data-lineage/`.
+- **R scripts (`Rscript --vanilla` and `record_access.R`):** Invoke R
+  scripts in rules and direct checks with `Rscript --vanilla` so startup
+  files (`.Rprofile`) cannot alter results and Mycelium can certify
+  `pre-run-proven` script hashes with `single-stage` isolation. When using
+  `record_access.R`, vendor both `record_access.R` and `register_value.py`
+  into `analysis/_lib/` and list both as rule inputs.
 - The exporter reads Snakemake's default record in `.snakemake/metadata/`.
   With `--persistence-backend` set to anything else, or a run moved with
   `--directory` or `workdir:`, it finds nothing and says so: tell the user

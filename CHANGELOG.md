@@ -95,6 +95,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Clarify Snakemake and R strict-provenance guidance (`skills/core/references/workflow-guide.md`).**
+  Replaces the sandboxed `XDG_CACHE_HOME="$PWD/.snakemake/cache"` recipe (whose
+  `$` expansion marks calls `unisolated`) with a literal absolute cache path,
+  and documents isolated `snakemake` calls, explicit `"Snakefile"` entries in
+  `claims.json` (`workflow_file: null` under real Snakemake 9), post-Stop
+  strict clearance for `at-export` outputs, `Rscript --vanilla` for
+  `pre-run-proven` script hashes, and vendoring both `record_access.R` and
+  `register_value.py` in `analysis/_lib/`.
+
 - **Runtime hooks and generated guidance prefer verified `.mycelium/helper.py`
   (`mycelium_helper.py`, `mycelium_hook_state.py`, `mycelium-hook-lib.sh`,
   `mycelium-health.sh`, `mycelium-stop-check.sh`, `mycelium-post-action.sh`,
