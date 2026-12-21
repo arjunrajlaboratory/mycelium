@@ -24,6 +24,10 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    env:
+      # Ubuntu provisions r-base-core; the R + Snakemake canary and E2E tests
+      # must run here, never silently skip.
+      MYCELIUM_REQUIRE_R: "1"
     # Fail a hung run instead of waiting for GitHub's 6-hour default.
     # Recent green runs take at most ~7 min (Linux).
     timeout-minutes: 30
@@ -45,14 +49,17 @@ jobs:
           # data_contract_check reads .h5ad obs through h5py; its tests skip without it.
           pip install h5py
 
-      # Browser tests for the HTML report template (test_html_report_template.py)
-      # and PDF-figure inlining (poppler's pdftocairo). Both skip cleanly where
-      # these are absent, so only this job provisions them.
-      - name: Install HTML report test dependencies
+      # Browser tests for the HTML report template (test_html_report_template.py),
+      # PDF-figure inlining (poppler's pdftocairo), and the base-R + Snakemake E2E
+      # canary (r-base-core). All skip cleanly where absent, so only this job
+      # provisions them.
+      - name: Install HTML report and R test dependencies
         run: |
           pip install playwright
           python -m playwright install --with-deps chromium
-          sudo apt-get install -y poppler-utils
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils r-base-core
+          Rscript --version
           # The HTML lint tests need scitexlintr >= 0.2 (its HTML frontend).
           pip install "scitexlintr>=0.2"
 

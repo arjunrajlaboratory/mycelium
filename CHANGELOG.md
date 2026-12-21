@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Base-R + Snakemake canary builder, offline Snakemake 9 shim, real-R Ubuntu CI
+  provisioning, and full-stack real-hook E2E suite (`tools/snakemake_r_canary.py`,
+  `tools/test_snakemake_r_canary.py`, `skills/core/scripts/test_e2e_snakemake_r.py`,
+  `.github/workflows/validate-skill.yml`, `skills/lifecycle-audit/SKILL.md`).**
+  - Adds `tools/snakemake_r_canary.py` (`create_snakemake_r_canary_repo` using
+    `setup_workflow choose snakemake`, zero-CRAN base-R `01_qc.R` / `02_fit.R` /
+    `03_postcheck.R` reading `params.yaml` with `na.action = na.fail`, vendored
+    `analysis/_lib/record_access.R` + `analysis/_lib/register_value.py` declared
+    as workflow inputs plus fallback to `python3` when `MYCELIUM_PYTHON` is
+    exported empty, 2-rule root `Snakefile`, hardened offline Snakemake 9
+    `make_snakemake_shim` executing rules under `bash -euo pipefail` and writing
+    real Snakemake 9 `.snakemake/metadata/<b64>` JSON records, and CLI
+    `--target-dir` / `--print-prompt`).
+  - Adds `skills/core/scripts/test_e2e_snakemake_r.py` (`pytest.mark.platform`,
+    failing loudly when `MYCELIUM_REQUIRE_R=1` and skipping cleanly otherwise if
+    `Rscript` is absent) driving real Claude Code and Codex hooks across
+    `snakemake --cores 1`, `export_declared_steps snakemake` (`workflow_file: null`),
+    `check_md_report`, `dataset_source_check`, strict `claim_ledger verify` +
+    unconfounded upstream `qc_summary.json` drift (`ambiguous_workflow_step_drifted`)
+    and `qc_clean.csv` tamper (`access_source_stale`) detection, direct `Rscript`
+    static input/output lineage + post-note ordering + Stop block→retry→accept,
+    and flushed `manifest_v2` invariants; provisions `r-base-core` with
+    `MYCELIUM_REQUIRE_R=1` in `.github/workflows/validate-skill.yml` so real
+    `Rscript` executes on every Ubuntu CI run.
+
 - **Seeded-trap scientific canary mode (`--mode traps`) and external hidden-oracle
   grader (`tools/canary_traps.py`, `tools/canary_repo.py`, `tools/grade_canary.py`,
   `tools/test_grade_canary.py`, `skills/core/scripts/test_e2e_full_lifecycle.py`,

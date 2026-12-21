@@ -35,9 +35,11 @@ dispatched the hook.
   BioLean smoke canary (DVC, `.mycelium/helper.py`, `register_value`, `check_md_report`,
   `dataset_source_check`, `claim_ledger`, and Stop in ~2–3 minutes), run
   `python3 tools/canary_repo.py --target-dir <dir> --print-prompt` from the
-  Mycelium source checkout; to run the seeded-trap scientific + BioLean benchmark
-  (5 planted leakage, confounding, prose-drift, living-memory, and plumbing traps)
-  and score the finished run against the external hidden oracle, generate with
+  Mycelium source checkout (or `python3 tools/snakemake_r_canary.py --target-dir <dir>
+  --print-prompt` for the base-R + Snakemake + `record_access.R` stack); to run the
+  seeded-trap scientific + BioLean benchmark (5 planted leakage, confounding,
+  prose-drift, living-memory, and plumbing traps) and score the finished run against
+  the external hidden oracle, generate with
   `python3 tools/canary_repo.py --target-dir <dir> --mode traps --print-prompt`
   and afterward grade with `python3 tools/grade_canary.py <dir> --host <host>`.
   Note that `--print-prompt` outputs a scientific smoke/benchmark prompt, so for a
