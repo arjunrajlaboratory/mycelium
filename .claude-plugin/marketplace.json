@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Self-documenting, self-improving framework for analytical repositories",
-    "version": "0.13.0"
+    "version": "0.13.1"
   },
   "plugins": [
     {
