@@ -83,6 +83,25 @@ _R_VALID_HANDOFF = (
 )
 
 
+_EXPECTED_SNAKEMAKE_INPUTS = {
+    "canary_r_qc": {
+        "data/raw/synthetic_cohort_r.csv",
+        "analysis/canary_r/scripts/01_qc.R",
+        "analysis/canary_r/params.yaml",
+    },
+    "canary_r_fit": {
+        "analysis/canary_r/outputs/qc_clean.csv",
+        "analysis/canary_r/outputs/train.csv",
+        "analysis/canary_r/outputs/test.csv",
+        "analysis/canary_r/outputs/qc_summary.json",
+        "analysis/canary_r/scripts/02_fit.R",
+        "analysis/canary_r/params.yaml",
+        "analysis/_lib/record_access.R",
+        "analysis/_lib/register_value.py",
+    },
+}
+
+
 def _assert_snakemake_declared_steps(repo: Path) -> None:
     decl_dir = repo / ".living" / "log" / "declared-steps" / "snakemake"
     decl_files = sorted(decl_dir.glob("*.json"))
@@ -109,6 +128,7 @@ def _assert_snakemake_declared_steps(repo: Path) -> None:
         rname = st["step"]
         assert rname in expected_outputs, rname
         assert st["workflow_file"] is None, st
+        assert {i["path"] for i in st["inputs"]} == _EXPECTED_SNAKEMAKE_INPUTS[rname], st["inputs"]
         assert {o["path"] for o in st["outputs"]} == expected_outputs[rname], st["outputs"]
         assert all(i["hash_status"] == "matches-run" for i in st["inputs"]), st["inputs"]
 
@@ -307,7 +327,9 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
         + "\n### [2026-12-20] Base-R held-out OLS specification\n"
         "- **Decision**: Fit `lm(value ~ arm + batch)` strictly on 20 held-out test cells.\n",
     )
-    _, _, postcheck_call_id = driver.run_bash_call(sid, "Rscript analysis/canary_r/scripts/03_postcheck.R")
+    _, _, postcheck_call_id = driver.run_bash_call(
+        sid, "Rscript --vanilla analysis/canary_r/scripts/03_postcheck.R"
+    )
 
     # First Stop MUST BLOCK because 03_postcheck.R ran after `.living/decisions.md` was edited,
     # preserving active-session-log.tmp and active registry status while emitting the verified helper command.
@@ -370,6 +392,8 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
         assert obs["status"] == "no-known-overlap", obs
         assert act.get("observation_status") == obs["status"], (act, obs)
     assert smk_actions[0].get("script_sha256_origin") == "pre-run-proven", smk_actions[0]
+    assert r_actions[0].get("script_sha256_origin") == "pre-run-proven", r_actions[0]
+    assert r_actions[0].get("call_isolation") == "single-stage", r_actions[0]
     assert r_actions[0].get("script_sha256") == e2e_base._sha256_file(
         repo / "analysis" / "canary_r" / "scripts" / "03_postcheck.R"
     ), r_actions[0]

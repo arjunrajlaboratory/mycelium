@@ -15,10 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.github/workflows/validate-skill.yml`, `skills/lifecycle-audit/SKILL.md`).**
   - Adds `tools/snakemake_r_canary.py` (`create_snakemake_r_canary_repo` using
     `setup_workflow choose snakemake`, zero-CRAN base-R `01_qc.R` / `02_fit.R` /
-    `03_postcheck.R` reading `params.yaml`, real bundled
-    `skills/core/scripts/record_access.R` OS-pipe `register_value.py` integration
-    plus fallback to `python3` when `MYCELIUM_PYTHON` is exported empty, 2-rule
-    root `Snakefile`, hardened offline Snakemake 9 `make_snakemake_shim` writing
+    `03_postcheck.R` reading `params.yaml` with `na.action = na.fail`, vendored
+    `analysis/_lib/record_access.R` + `analysis/_lib/register_value.py` declared
+    as workflow inputs plus fallback to `python3` when `MYCELIUM_PYTHON` is
+    exported empty, 2-rule root `Snakefile`, hardened offline Snakemake 9
+    `make_snakemake_shim` executing rules under `bash -euo pipefail` and writing
     real Snakemake 9 `.snakemake/metadata/<b64>` JSON records, and CLI
     `--target-dir` / `--print-prompt`).
   - Adds `skills/core/scripts/test_e2e_snakemake_r.py` (`pytest.mark.platform`,

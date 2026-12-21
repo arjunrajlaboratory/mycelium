@@ -3,30 +3,34 @@
 
 Builds a minimal, realistic, sub-2-second scientific repository exercising the
 entire R + Snakemake + BioLean + Mycelium lifecycle with ZERO CRAN package
-dependencies (pure base R ``read.csv``, ``write.csv``, ``lm()``) and Mycelium's
-real bundled ``skills/core/scripts/record_access.R`` OS-pipe bridge:
+dependencies (pure base R ``read.csv``, ``write.csv``, ``lm()``) and vendored
+``analysis/_lib/record_access.R`` + ``analysis/_lib/register_value.py``:
 
 - Real Git repo initialized via ``init_repo.py`` and ``setup_workflow.py choose snakemake``
 - Deterministic 60-cell cohort (``data/raw/synthetic_cohort_r.csv``) with
   grounded citation metadata (``data/metadata/synthetic_cohort_r/source.json``,
   ``GSE999002``)
+- Vendored ``analysis/_lib/record_access.R`` and ``analysis/_lib/register_value.py``
+  declared as Snakemake inputs so fresh clones run standalone and helper edits
+  invalidate downstream fits
 - Two-rule root ``Snakefile`` (``rule all`` -> ``canary_r_qc`` -> ``canary_r_fit``)
   executing pure base-R scripts that read ``analysis/canary_r/params.yaml``:
   1. ``analysis/canary_r/scripts/01_qc.R`` (parameter-checked 40/20 deterministic
      train/test split)
   2. ``analysis/canary_r/scripts/02_fit.R`` (parameter-driven ``lm(value ~ arm + batch)``
-     on held-out test cells, real ``record_access.R`` -> ``register_value.py``
-     ``access.json`` fingerprints + disjointness attestation, and canonical
-     ``numbers.json``)
+     with ``na.action = na.fail`` on held-out test cells, real ``record_access.R`` ->
+     ``register_value.py`` ``access.json`` fingerprints derived from the fitted model
+     frame + disjointness attestation, and canonical ``numbers.json``)
 - Standalone base-R post-check script (``analysis/canary_r/scripts/03_postcheck.R``)
-  for direct ``Rscript`` lineage tracking and post-note work ordering
+  for direct ``Rscript --vanilla`` lineage tracking and post-note work ordering
 - Stdlib ``unittest`` check script (``analysis/canary_r/scripts/test_canary_r_checks.py``)
 - Markdown report (``analysis/canary_r/REPORT.md``) with ``val:``, ``param:``,
   ``cite:``, and ``claim:C1`` spans
 - Hardened offline Snakemake 9 shim (``make_snakemake_shim``) that executes
-  declarative ``Snakefile`` rules in topological order and writes real
-  Snakemake 9 ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records
-  consumed by ``export_declared_steps.py snakemake``.
+  declarative ``Snakefile`` rules in topological order under Bash strict mode
+  (``bash -euo pipefail``) and writes real Snakemake 9
+  ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records consumed by
+  ``export_declared_steps.py snakemake``.
 
 Usage:
     python3 tools/snakemake_r_canary.py --target-dir /tmp/mycelium-canary-r --print-prompt
@@ -149,7 +153,7 @@ rule canary_r_qc:
         "analysis/canary_r/outputs/test.csv",
         "analysis/canary_r/outputs/qc_summary.json",
     shell:
-        "Rscript analysis/canary_r/scripts/01_qc.R"
+        "Rscript --vanilla analysis/canary_r/scripts/01_qc.R"
 
 
 rule canary_r_fit:
@@ -160,12 +164,14 @@ rule canary_r_fit:
         "analysis/canary_r/outputs/qc_summary.json",
         "analysis/canary_r/scripts/02_fit.R",
         "analysis/canary_r/params.yaml",
+        "analysis/_lib/record_access.R",
+        "analysis/_lib/register_value.py",
     output:
         "analysis/canary_r/outputs/fit_summary.json",
         "analysis/canary_r/outputs/numbers.json",
         "analysis/canary_r/outputs/access.json",
     shell:
-        "Rscript analysis/canary_r/scripts/02_fit.R"
+        "Rscript --vanilla analysis/canary_r/scripts/02_fit.R"
 """
 
 _R_PARAMS_HELPER = """\
@@ -279,7 +285,7 @@ writeLines(qc_json, file.path(out_dir, "qc_summary.json"))
 
 _SCRIPT_02_FIT_R = (
     "#!/usr/bin/env Rscript\n"
-    "# Stage 2 (base R): params.yaml-driven held-out OLS + real record_access.R + register_value.\n\n"
+    "# Stage 2 (base R): params.yaml-driven held-out OLS + vendored record_access.R + register_value.\n\n"
     + _R_PARAMS_HELPER
     + """
 cfg <- read_canary_params(file.path("analysis", "canary_r", "params.yaml"))
@@ -300,12 +306,20 @@ if (nrow(qc_df) < cfg$min_rows) {
   stop(sprintf("QC cohort has %d rows, below params.yaml qc.min_rows=%d", nrow(qc_df), cfg$min_rows), call. = FALSE)
 }
 
+rownames(test_df) <- as.character(seq_len(nrow(test_df)))
 test_df$arm <- factor(test_df$arm, levels = c("control", "treated"))
 test_df$batch <- factor(test_df$batch, levels = c("B1", "B2"))
 
 rhs <- paste(cfg$covariates, collapse = " + ")
 fml <- as.formula(paste("value ~", rhs))
-fit <- lm(fml, data = test_df)
+# Refuse NA-omitted observations (e.g. unexpected factor levels) rather than silently dropping rows.
+fit <- lm(fml, data = test_df, na.action = na.fail)
+fitted_idx <- match(rownames(model.frame(fit)), rownames(test_df))
+if (any(is.na(fitted_idx)) || length(fitted_idx) != nrow(model.frame(fit))) {
+  stop("Failed to map fitted model frame rows back to test cell_ids", call. = FALSE)
+}
+fitted_cell_ids <- as.character(test_df$cell_id[fitted_idx])
+
 coefs <- summary(fit)$coefficients
 effect_size <- unname(coefs["armtreated", "Estimate"])
 effect_se <- unname(coefs["armtreated", "Std. Error"])
@@ -337,7 +351,7 @@ fit_json <- sprintf(
   rhs,
   nrow(qc_df),
   nrow(train_df),
-  nrow(test_df),
+  length(fitted_cell_ids),
   df_resid,
   alpha,
   effect_size,
@@ -354,9 +368,9 @@ for (stale in c(file.path(out_dir, "access.json"), file.path(out_dir, "numbers.j
   if (file.exists(stale)) unlink(stale)
 }
 
-# Resolve bundled Mycelium scripts from .mycelium/plugin-root and exercise REAL record_access.R.
-plugin_root <- trimws(readLines(file.path(".mycelium", "plugin-root"), warn = FALSE)[1])
-source(file.path(plugin_root, "skills", "core", "scripts", "record_access.R"))
+# Load vendored helpers from analysis/_lib/ (declared as Snakemake inputs so clones run standalone).
+lib_dir <- normalizePath(file.path("analysis", "_lib"), mustWork = TRUE)
+source(file.path(lib_dir, "record_access.R"))
 
 record_ids("qc_cells", as.character(qc_df$cell_id), axis = "row", role = "used",
            source = file.path(out_dir, "qc_clean.csv"), namespace = "canary_r")
@@ -366,22 +380,26 @@ record_ids("train_cells", as.character(train_df$cell_id), axis = "row", role = "
            source = file.path(out_dir, "train.csv"), namespace = "canary_r")
 record_ids("test_cells", as.character(test_df$cell_id), axis = "row", role = "used",
            source = file.path(out_dir, "test.csv"), namespace = "canary_r")
-record_ids("fit_cells", as.character(test_df$cell_id), axis = "row", role = "used",
+record_ids("fit_cells", fitted_cell_ids, axis = "row", role = "used",
            source = file.path(out_dir, "test.csv"), namespace = "canary_r")
 record_disjoint("train_cells", as.character(train_df$cell_id),
                 "test_cells", as.character(test_df$cell_id),
                 axis = "row", namespace = "canary_r")
 
-# Register canonical scalar values into outputs/numbers.json via Mycelium's register_value.py.
-register_canary_values <- function(plugin_root_path) {
+# Register canonical scalar values into outputs/numbers.json via vendored analysis/_lib/register_value.py.
+register_canary_values <- function(lib_dir_path) {
   py_bin <- Sys.getenv("MYCELIUM_PYTHON", unset = "python3")
   if (!nzchar(py_bin)) py_bin <- "python3"
+  # Resolve path-valued MYCELIUM_PYTHON against repo root BEFORE setwd(), preserving PATH lookup for bare names.
+  if (grepl("[/\\\\]", py_bin)) {
+    py_bin <- normalizePath(py_bin, mustWork = TRUE)
+  }
   py_code <- paste(
     "import json, sys",
     "from pathlib import Path",
-    "plugin_root = Path(sys.argv[1])",
+    "lib_dir = Path(sys.argv[1])",
     "summary_path = Path(sys.argv[2]).resolve()",
-    "sys.path.insert(0, str(plugin_root / 'skills' / 'core' / 'scripts'))",
+    "sys.path.insert(0, str(lib_dir))",
     "import register_value as rv",
     "doc = json.loads(summary_path.read_text(encoding='utf-8'))",
     "for key in ('n_cells', 'n_test', 'effect_size', 'batch_effect'):",
@@ -391,25 +409,25 @@ register_canary_values <- function(plugin_root_path) {
   old_wd <- getwd()
   on.exit(setwd(old_wd), add = TRUE)
   setwd(file.path("analysis", "canary_r"))
-  rc <- system2(py_bin, c("-c", shQuote(py_code), shQuote(plugin_root_path), shQuote(file.path("outputs", "fit_summary.json"))))
+  rc <- system2(py_bin, c("-c", shQuote(py_code), shQuote(lib_dir_path), shQuote(file.path("outputs", "fit_summary.json"))))
   if (!identical(as.integer(rc), 0L)) {
     stop(sprintf("register_value call failed with exit status %s", rc), call. = FALSE)
   }
 }
-register_canary_values(plugin_root)
+register_canary_values(lib_dir)
 """
 )
 
 _SCRIPT_03_POSTCHECK_R = """\
 #!/usr/bin/env Rscript
-# Standalone base-R post-check script exercising direct Rscript read.csv/write.csv
-# static lineage detection, io_observer hashing, and post-note Stop ordering.
+# Standalone base-R post-check script exercising direct Rscript --vanilla
+# read.csv/write.csv static lineage detection, io_observer hashing, and post-note Stop ordering.
 
 test_df <- read.csv("analysis/canary_r/outputs/test.csv", stringsAsFactors = FALSE)
 stopifnot(nrow(test_df) == 20L)
 test_df$arm <- factor(test_df$arm, levels = c("control", "treated"))
 test_df$batch <- factor(test_df$batch, levels = c("B1", "B2"))
-fit <- lm(value ~ arm + batch, data = test_df)
+fit <- lm(value ~ arm + batch, data = test_df, na.action = na.fail)
 eff <- unname(coef(fit)["armtreated"])
 stopifnot(is.finite(eff), eff > 1.0)
 
@@ -538,6 +556,8 @@ def _claims_json() -> dict[str, Any]:
                         "Snakefile",
                         "analysis/canary_r/scripts/01_qc.R",
                         "analysis/canary_r/scripts/02_fit.R",
+                        "analysis/_lib/record_access.R",
+                        "analysis/_lib/register_value.py",
                     ],
                     "tables": [
                         "analysis/canary_r/outputs/fit_summary.json",
@@ -597,12 +617,12 @@ _SNAKEMAKE_SHIM_SOURCE = '''\
 Parses declarative ``rule <name>:`` blocks (``input:``, ``output:``, ``shell:``)
 from a ``Snakefile``, verifies lexical non-symlink containment of workflow paths,
 inputs, outputs, and metadata destinations before touching disk, executes rules
-in topological order (defaulting to the first declared rule, matching Snakemake),
-removes stale declared outputs before running each rule, validates every rule
-output before publishing any completion record, and atomically writes real
-Snakemake 9 ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records (without
-inventing a non-standard ``snakefile`` field) consumed by
-``export_declared_steps.py snakemake``.
+in topological order (defaulting to the first declared rule, matching Snakemake)
+under Bash strict mode (``bash -euo pipefail``), removes stale declared outputs
+before running each rule, validates every rule output before publishing any
+completion record, and atomically writes real Snakemake 9
+``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records (without inventing
+a non-standard ``snakefile`` field) consumed by ``export_declared_steps.py snakemake``.
 """
 from __future__ import annotations
 
@@ -613,6 +633,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -742,7 +763,7 @@ def _read_text_regular_nofollow(path: Path, max_bytes: int = _MAX_SNAKEFILE_BYTE
         os.close(fd)
 
 
-def _parse_string_literal(raw: str) -> str:
+def _parse_string_literal(raw: str) -> tuple[str, bool]:
     try:
         tokens = [
             tok
@@ -761,7 +782,9 @@ def _parse_string_literal(raw: str) -> str:
         raise ValueError(f"Unsupported or malformed Snakefile literal: {raw!r}") from exc
     if not tokens:
         raise ValueError(f"Empty Snakefile literal: {raw!r}")
+    has_trailing_comma = False
     if tokens[-1].type == tokenize.OP and tokens[-1].string == ",":
+        has_trailing_comma = True
         tokens = tokens[:-1]
     if len(tokens) != 1 or tokens[0].type != tokenize.STRING:
         raise ValueError(f"Expected single string literal in Snakefile, got: {raw!r}")
@@ -771,13 +794,21 @@ def _parse_string_literal(raw: str) -> str:
         raise ValueError(f"Malformed string literal in Snakefile: {raw!r}") from exc
     if not isinstance(val, str):
         raise ValueError(f"Expected string literal in Snakefile, got {type(val).__name__}")
-    return val
+    return val, has_trailing_comma
+
+
+def _validate_shell_literal(rname: str, lit: str) -> None:
+    if "{" in lit or "}" in lit:
+        raise ValueError(
+            f"Unsupported Snakemake shell formatting expression in rule {rname!r}: {lit!r}"
+        )
 
 
 def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
     rules: dict[str, dict[str, Any]] = {}
     cur_name: str | None = None
     cur_sec: str | None = None
+    sec_ended_without_comma = False
     for lineno, raw_line in enumerate(text.splitlines(), 1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
@@ -789,31 +820,45 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
                 raise ValueError(f"Duplicate rule {cur_name!r} at line {lineno}")
             rules[cur_name] = {"input": [], "output": [], "shell": None}
             cur_sec = None
+            sec_ended_without_comma = False
             continue
         if cur_name is None:
             raise ValueError(f"Unexpected top-level statement at line {lineno}: {raw_line!r}")
         m_sec = _SECTION_RE.match(raw_line)
         if m_sec:
             cur_sec = m_sec.group(1)
+            sec_ended_without_comma = False
             rest = m_sec.group(2).strip()
             if rest and not rest.startswith("#"):
-                lit = _parse_string_literal(rest)
+                lit, has_comma = _parse_string_literal(rest)
                 if cur_sec == "shell":
+                    if has_comma:
+                        raise ValueError(f"Unexpected trailing comma in shell block of rule {cur_name!r}")
                     if rules[cur_name]["shell"] is not None:
                         raise ValueError(f"Multiple shell blocks in rule {cur_name!r}")
+                    _validate_shell_literal(cur_name, lit)
                     rules[cur_name]["shell"] = lit
                 else:
                     rules[cur_name][cur_sec].append(lit)
+                    sec_ended_without_comma = not has_comma
             continue
         if cur_sec is None:
             raise ValueError(f"Unexpected line inside rule {cur_name!r} at line {lineno}: {raw_line!r}")
-        lit = _parse_string_literal(stripped)
+        lit, has_comma = _parse_string_literal(stripped)
         if cur_sec == "shell":
+            if has_comma:
+                raise ValueError(f"Unexpected trailing comma in shell block of rule {cur_name!r}")
             if rules[cur_name]["shell"] is not None:
                 raise ValueError(f"Multiple shell blocks in rule {cur_name!r}")
+            _validate_shell_literal(cur_name, lit)
             rules[cur_name]["shell"] = lit
         else:
+            if sec_ended_without_comma:
+                raise ValueError(
+                    f"Missing comma separator between string literals in rule {cur_name!r} {cur_sec} at line {lineno}"
+                )
             rules[cur_name][cur_sec].append(lit)
+            sec_ended_without_comma = not has_comma
     if not rules:
         raise ValueError("Snakefile contains no rules")
     for rname, spec in rules.items():
@@ -838,6 +883,16 @@ def _sha256_regular(path: Path) -> str:
         return h.hexdigest()
     finally:
         os.close(fd)
+
+
+def _find_strict_bash() -> str:
+    for candidate in ("/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("bash")
+    if found:
+        return found
+    raise ValueError("bash executable not found for Snakemake strict shell execution")
 
 
 def _validate_cores_value(val: str, flag: str) -> None:
@@ -937,6 +992,7 @@ def main(argv: list[str]) -> int:
         )
         sf_text = _read_text_regular_nofollow(sf_path)
         rules = _parse_snakefile(sf_text)
+        bash_exe = _find_strict_bash()
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"snakemake-shim: {exc}\\n")
         return 1
@@ -959,6 +1015,8 @@ def main(argv: list[str]) -> int:
                 out_p, out_rel = _check_contained_path(run_root, raw_out)
                 _assert_regular_if_exists(out_p, "output")
                 _meta_path_for_output(run_root, out_rel)
+                if out_rel in seen_in:
+                    raise ValueError(f"Rule {rname!r} output aliases its own input: {out_rel}")
                 if out_rel in producer_of:
                     raise ValueError(
                         f"Duplicate producer for output {out_rel}: {producer_of[out_rel]}, {rname}"
@@ -1042,9 +1100,11 @@ def main(argv: list[str]) -> int:
 
     for rname in order:
         spec = norm_rules[rname]
-        # Preflight inputs, outputs, and metadata destinations for this rule BEFORE unlinking anything.
+        # Preflight inputs, outputs, filesystem aliases, and metadata destinations BEFORE unlinking anything.
         input_checksums: dict[str, str] = {}
         in_rels: list[str] = []
+        input_inodes: dict[tuple[int, int], str] = {}
+        seen_out_inodes: dict[tuple[int, int], str] = {}
         rule_meta_paths: list[tuple[Path, str, Path]] = []
         try:
             _assert_metadata_dir_safe(run_root)
@@ -1052,11 +1112,27 @@ def main(argv: list[str]) -> int:
                 _check_contained_path(run_root, in_rel)
                 if not os.path.lexists(in_p):
                     raise ValueError(f"Missing input {in_rel} for rule {rname}")
+                in_st = in_p.lstat()
+                if stat.S_ISLNK(in_st.st_mode) or not stat.S_ISREG(in_st.st_mode):
+                    raise ValueError(f"Expected regular non-symlink input {in_rel} for rule {rname}")
+                input_inodes[(in_st.st_dev, in_st.st_ino)] = in_rel
                 input_checksums[in_rel] = f"sha256:{_sha256_regular(in_p)}"
                 in_rels.append(in_rel)
             for out_p, out_rel in spec["output"]:
                 _check_contained_path(run_root, out_rel)
                 _assert_regular_if_exists(out_p, "output")
+                if os.path.lexists(out_p):
+                    out_st = out_p.lstat()
+                    out_key = (out_st.st_dev, out_st.st_ino)
+                    if out_key in input_inodes:
+                        raise ValueError(
+                            f"Rule {rname!r} output {out_rel!r} aliases input {input_inodes[out_key]!r}"
+                        )
+                    if out_key in seen_out_inodes:
+                        raise ValueError(
+                            f"Rule {rname!r} output {out_rel!r} aliases output {seen_out_inodes[out_key]!r}"
+                        )
+                    seen_out_inodes[out_key] = out_rel
                 meta_p = _meta_path_for_output(run_root, out_rel)
                 rule_meta_paths.append((out_p, out_rel, meta_p))
         except (OSError, ValueError) as exc:
@@ -1076,7 +1152,11 @@ def main(argv: list[str]) -> int:
 
         starttime = time.time()
         shell_cmd = str(spec["shell"])
-        proc = subprocess.run(["/bin/sh", "-c", shell_cmd], cwd=str(run_root), check=False)
+        proc = subprocess.run(
+            [bash_exe, "-euo", "pipefail", "-c", shell_cmd],
+            cwd=str(run_root),
+            check=False,
+        )
         if proc.returncode != 0:
             sys.stderr.write(f"snakemake-shim: rule {rname} failed with exit code {proc.returncode}\\n")
             return proc.returncode
@@ -1216,8 +1296,41 @@ def _run_checked(argv: list[str], *, cwd: Path | None = None, env: dict[str, str
         raise RuntimeError(f"snakemake_r_canary setup step {step!r} failed (rc={proc.returncode}): {detail}")
 
 
+def _prune_python_bytecode(root: Path) -> None:
+    """Remove any copied Python bytecode caches so generated repos never track host .pyc paths."""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            if fname.endswith((".pyc", ".pyo", ".pyd")):
+                p = dp / fname
+                if not p.is_symlink():
+                    p.unlink()
+        if dp.name == "__pycache__" and not dp.is_symlink():
+            shutil.rmtree(dp, ignore_errors=True)
+
+
+def _snapshot_staged_tree(entry: Path) -> tuple[list[tuple[Path, tuple[int, int]]], list[Path]]:
+    """Record exact (rel_path, (dev, ino)) of staged non-dir entries and staged dirs (bottom-up)."""
+    files: list[tuple[Path, tuple[int, int]]] = []
+    dirs: list[Path] = []
+    st = entry.lstat()
+    if stat.S_ISDIR(st.st_mode):
+        for dirpath, _dirnames, filenames in os.walk(entry, topdown=False, followlinks=False):
+            dp = Path(dirpath)
+            rel_dp = dp.relative_to(entry)
+            for fname in filenames:
+                fp = dp / fname
+                fst = fp.lstat()
+                files.append((rel_dp / fname, (fst.st_dev, fst.st_ino)))
+            dirs.append(rel_dp)
+    else:
+        files.append((Path("."), (st.st_dev, st.st_ino)))
+    return files, dirs
+
+
 def _publish_staged_into_existing_dir(stage_dir: Path, raw_target: Path, target: Path) -> None:
-    """Publish staged entries into an existing empty directory while preserving its inode & mode."""
+    """Publish staged entries into an existing empty directory while preserving its inode, mode,
+    and any concurrent files added by another process if rollback is triggered."""
     if raw_target.is_symlink():
         raise ValueError(f"Target became a symlink during setup: {raw_target}")
     if not target.is_dir():
@@ -1226,23 +1339,36 @@ def _publish_staged_into_existing_dir(stage_dir: Path, raw_target: Path, target:
         raise ValueError(f"Target directory became non-empty during setup: {target}")
 
     entries = sorted(stage_dir.iterdir(), key=lambda p: p.name)
-    moved: list[Path] = []
+    snapshots = {entry.name: _snapshot_staged_tree(entry) for entry in entries}
+    moved: list[tuple[Path, list[tuple[Path, tuple[int, int]]], list[Path]]] = []
     try:
         for entry in entries:
             dest = target / entry.name
             if os.path.lexists(dest):
                 raise ValueError(f"Concurrent path appeared in target directory during setup: {dest}")
             os.rename(entry, dest)
-            moved.append(dest)
+            files, dirs = snapshots[entry.name]
+            moved.append((dest, files, dirs))
     except BaseException:
-        for dest in reversed(moved):
-            try:
-                if dest.is_dir() and not dest.is_symlink():
-                    shutil.rmtree(dest, ignore_errors=True)
-                elif os.path.lexists(dest):
-                    dest.unlink()
-            except OSError:
-                pass
+        # Roll back ONLY files still proven by (dev, ino) to belong to this setup and empty dirs,
+        # never recursively deleting concurrent additions written by another process.
+        for dest, files, dirs in reversed(moved):
+            for rel_f, expected_key in files:
+                fp = dest if rel_f == Path(".") else (dest / rel_f)
+                try:
+                    if os.path.lexists(fp):
+                        fst = fp.lstat()
+                        if (fst.st_dev, fst.st_ino) == expected_key:
+                            fp.unlink()
+                except OSError:
+                    pass
+            for rel_d in dirs:
+                dp = dest if rel_d == Path(".") else (dest / rel_d)
+                try:
+                    if os.path.lexists(dp) and not dp.is_symlink() and dp.is_dir():
+                        dp.rmdir()
+                except OSError:
+                    pass
         raise
     stage_dir.rmdir()
 
@@ -1299,7 +1425,7 @@ def create_snakemake_r_canary_repo(
             existing_lines = set(existing_ig.splitlines())
             additions = [
                 pat
-                for pat in (".claude/settings.local.json", ".snakemake/")
+                for pat in (".claude/settings.local.json", ".snakemake/", "__pycache__/", "*.py[cod]")
                 if pat not in existing_lines
             ]
             if additions:
@@ -1333,6 +1459,12 @@ def create_snakemake_r_canary_repo(
             src_json.parent.mkdir(parents=True, exist_ok=True)
             src_json.write_text(json.dumps(_SOURCE_JSON, indent=2) + "\n", encoding="utf-8")
 
+            # Vendor the candidate's actual registration helpers into analysis/_lib/ (declared in Snakefile).
+            lib_dir = stage_dir / "analysis" / "_lib"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(plugin_scripts / "record_access.R", lib_dir / "record_access.R")
+            shutil.copyfile(plugin_scripts / "register_value.py", lib_dir / "register_value.py")
+
             # Root Snakefile + base-R analysis directory.
             (stage_dir / "Snakefile").write_text(_SNAKEFILE, encoding="utf-8")
             analysis = stage_dir / "analysis" / "canary_r"
@@ -1361,6 +1493,8 @@ def create_snakemake_r_canary_repo(
             (analysis / "scripts" / "02_fit.R").write_text(_SCRIPT_02_FIT_R, encoding="utf-8")
             (analysis / "scripts" / "03_postcheck.R").write_text(_SCRIPT_03_POSTCHECK_R, encoding="utf-8")
             (analysis / "scripts" / "test_canary_r_checks.py").write_text(_SCRIPT_TEST_CHECKS, encoding="utf-8")
+
+            _prune_python_bytecode(stage_dir)
 
             if with_git_commit:
                 canary_repo._assert_git_points_to_target(stage_dir, git_env)
@@ -1430,7 +1564,7 @@ def canary_r_prompt(repo_dir: Path) -> str:
         "the Stop hook to flush the session lineage manifest for Snakemake's `at-export` outputs).\n"
         "3. Run `claim_ledger plan-review --analysis-dir analysis/canary_r --write`, write a clean "
         "review + sidecar and seal it with `validate_review_report --seal-sidecar <review-path>`, "
-        "then run `Rscript analysis/canary_r/scripts/03_postcheck.R`.\n"
+        "then run `Rscript --vanilla analysis/canary_r/scripts/03_postcheck.R`.\n"
         "4. Record a brief learning via `python3 .mycelium/helper.py record_living_entry`, update "
         "`LOG_REGISTRY.md` via `upsert_registry_row`, write the five-section handoff, and finish Turn 1.\n"
         "Turn 2 / post-Stop check (once Stop has flushed `.living/log/data-lineage/`):\n"
