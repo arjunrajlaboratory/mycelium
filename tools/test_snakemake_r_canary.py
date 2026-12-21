@@ -839,6 +839,16 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
     assert empty_dir.stat().st_ino == orig_ino
     assert stat.S_IMODE(empty_dir.stat().st_mode) == orig_mode
     assert (empty_dir / "Snakefile").is_file()
+    assert (
+        subprocess.run(
+            ["git", "-C", str(empty_dir), "config", "--get", "maintenance.auto"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        == "false"
+    )
 
     # Refuses non-empty, symlink, and file targets.
     with pytest.raises(ValueError, match="non-empty"):

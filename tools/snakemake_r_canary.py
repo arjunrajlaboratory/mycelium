@@ -1361,7 +1361,10 @@ def _snapshot_staged_tree(entry: Path) -> tuple[list[tuple[Path, tuple[int, int]
             rel_dp = dp.relative_to(entry)
             for fname in filenames:
                 fp = dp / fname
-                fst = fp.lstat()
+                try:
+                    fst = fp.lstat()
+                except FileNotFoundError:
+                    continue
                 files.append((rel_dp / fname, (fst.st_dev, fst.st_ino)))
             dirs.append(rel_dp)
     else:
@@ -1451,6 +1454,8 @@ def create_snakemake_r_canary_repo(
                 ("user.name", "Mycelium Canary"),
                 ("commit.gpgsign", "false"),
                 ("core.hooksPath", "/dev/null"),
+                ("maintenance.auto", "false"),
+                ("gc.auto", "0"),
             ):
                 _run_checked(["git", "-C", str(stage_dir), "config", key, val], env=git_env, step=f"git config {key}")
 
@@ -1564,6 +1569,10 @@ def create_snakemake_r_canary_repo(
                         "core.hooksPath=/dev/null",
                         "-c",
                         "commit.gpgsign=false",
+                        "-c",
+                        "maintenance.auto=false",
+                        "-c",
+                        "gc.auto=0",
                         "commit",
                         "-q",
                         "-m",
