@@ -2,22 +2,27 @@
 
 Drives real Mycelium shell hooks (zero mocked hooks) against a disposable base-R +
 2-rule Snakemake canary repository (``tools/snakemake_r_canary.py``), verifying:
-- ``SessionStart`` verified ``.mycelium/helper.py`` seeding and KNOWLEDGE MAP
+- ``SessionStart`` verified ``.mycelium/helper.py`` seeding, ``recall_lessons``, and KNOWLEDGE MAP
 - Real ``Rscript`` execution inside ``snakemake --cores 1`` + real ``record_access.R``
   OS-pipe ``register_value.py`` bridge + ``export_declared_steps --root . snakemake``
-- Schema-valid ``.living/log/declared-steps/snakemake/*.json`` records
+- Schema-valid ``.living/log/declared-steps/snakemake/*.json`` records matching real
+  Snakemake 9 metadata (``workflow_file: null``)
 - ``check_md_report --check-sources``, ``dataset_source_check --strict``, and
   ``claim_ledger`` (``sync-declared-deps``, ``run-checks``, ``verify --provenance-mode
   strict`` combining Snakemake declared steps with real ``io_observer`` output hashes,
   ``plan-review``, ``validate_review_report --seal-sidecar``,
   ``ingest-review --require-sidecar``, ``gate-crystallize C1``)
-- Direct ``Rscript analysis/canary_r/scripts/03_postcheck.R`` lineage tracking and
-  post-note work ordering before ``Stop`` (block -> verified helper retry -> accept)
+- Direct ``Rscript analysis/canary_r/scripts/03_postcheck.R`` static input/output
+  lineage tracking and post-note work ordering before ``Stop`` (block -> verified helper
+  retry -> accept)
 - Strict flushed ``manifest_v2`` invariants (``Snakefile`` + ``03_postcheck.R`` actions,
-  non-unavailable observations, exact ``postcheck.csv`` SHA-256, 0 skips, 0 lingering
-  ``io/notes/`` or ``io/open/``, 0 inline ``note_hashes``, finalized ``LOG_REGISTRY.md``)
-- Post-flush strict ``claim_ledger verify`` passing, followed by upstream ``qc_clean.csv``
-  tamper triggering a strict provenance contradiction.
+  ``no-known-overlap`` observations, ``pre-run-proven`` script hashes, exact ``fit_summary.json`` /
+  ``numbers.json`` / ``access.json`` / ``test.csv`` / ``postcheck.csv`` SHA-256s, 0 skips,
+  0 lingering ``io/notes/`` or ``io/open/``, 0 inline ``note_hashes``, 5-heading handoff,
+  finalized ``LOG_REGISTRY.md``)
+- Post-flush strict ``claim_ledger verify`` passing, followed by unconfounded upstream
+  ``qc_summary.json`` drift (``ambiguous_workflow_step_drifted``) and ``qc_clean.csv``
+  tamper (``access_source_stale`` + ``ambiguous_workflow_step_drifted``).
 """
 
 from __future__ import annotations
@@ -51,10 +56,18 @@ import snakemake_r_canary  # noqa: E402
 import test_e2e_full_lifecycle as e2e_base  # noqa: E402
 
 _HAS_RSCRIPT = shutil.which("Rscript") is not None
+_REQUIRE_R = os.environ.get("MYCELIUM_REQUIRE_R") == "1"
 
 _R_HANDOFF_MARKER = (
     "Executed the two-rule R + Snakemake canary workflow, exported Snakemake declared steps, "
     "verified base-R OLS bindings via record_access.R, and cleared claim C1."
+)
+_R_REQUIRED_HANDOFF_HEADINGS = (
+    "## What was worked on",
+    "## Key decisions made",
+    "## Blockers & surprises",
+    "## Current state",
+    "## Next steps",
 )
 _R_VALID_HANDOFF = (
     "## What was worked on\n"
@@ -95,9 +108,23 @@ def _assert_snakemake_declared_steps(repo: Path) -> None:
         st = doc["steps"][0]
         rname = st["step"]
         assert rname in expected_outputs, rname
-        assert st["workflow_file"] == "Snakefile", st
+        assert st["workflow_file"] is None, st
         assert {o["path"] for o in st["outputs"]} == expected_outputs[rname], st["outputs"]
         assert all(i["hash_status"] == "matches-run" for i in st["inputs"]), st["inputs"]
+
+
+def _assert_all_bindings_verified(c1: dict[str, Any]) -> None:
+    assert c1["contradictions"] == [], c1
+    for bucket in ("value_bindings", "markdown_bindings", "access_bindings", "metadata_bindings"):
+        assert c1[bucket], (bucket, c1)
+        assert all(b.get("status") == "verified" for b in c1[bucket]), (bucket, c1[bucket])
+
+
+def _fit_table_entry(doc: dict[str, Any]) -> dict[str, Any]:
+    tables = doc["provenance"]["claims"]["C1"]["tables"]
+    matches = [t for t in tables if t.get("table") == "analysis/canary_r/outputs/fit_summary.json"]
+    assert len(matches) == 1, tables
+    return matches[0]
 
 
 def _assert_strict_verify_r_c1(stdout_json: str) -> None:
@@ -105,20 +132,29 @@ def _assert_strict_verify_r_c1(stdout_json: str) -> None:
     assert doc["passed"] is True, doc
     c1 = doc["provenance"]["claims"]["C1"]
     assert c1["status"] == "verified", c1
-    assert any(
-        t.get("table") == "analysis/canary_r/outputs/fit_summary.json" and t.get("status") == "verified"
-        for t in c1["tables"]
-    ), c1["tables"]
-    assert c1["value_bindings"], c1
-    assert c1["markdown_bindings"], c1
-    assert c1["access_bindings"], c1
-    assert c1["metadata_bindings"], c1
+    fit_entry = _fit_table_entry(doc)
+    assert fit_entry["status"] == "verified", fit_entry
+    assert fit_entry.get("code") == "observed_sole_script_verified", fit_entry
+    assert fit_entry.get("script") == "Snakefile", fit_entry
+    _assert_all_bindings_verified(c1)
 
 
-@pytest.mark.skipif(not _HAS_RSCRIPT, reason="R is not installed")
+def _obs_changes(obs: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        entry
+        for bucket in ("created", "modified", "rewritten")
+        for entry in ((obs.get("changes") or {}).get(bucket) or [])
+        if isinstance(entry, dict)
+    ]
+
+
+@pytest.mark.skipif(not _HAS_RSCRIPT and not _REQUIRE_R, reason="R is not installed")
 @pytest.mark.parametrize("host", ["claude", "codex"])
 def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) -> None:
     """Full-stack R + Snakemake + BioLean + io_observer + Stop E2E across Claude and Codex."""
+    if not _HAS_RSCRIPT:
+        pytest.fail("Rscript is required when MYCELIUM_REQUIRE_R=1")
+
     repo = snakemake_r_canary.create_snakemake_r_canary_repo(
         tmp_path / f"canary-r-{host}", plugin_root=PLUGIN_ROOT
     )
@@ -133,6 +169,7 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     start_ctx = start_out.get("hookSpecificOutput", {}).get("additionalContext", "")
     assert (repo / ".mycelium" / "helper.py").read_bytes() == mh.LAUNCHER_SHIM_BYTES
     assert "KNOWLEDGE MAP" in start_ctx
+    assert "recall_lessons" in start_ctx, start_ctx
 
     # 2. Run Snakemake as an isolated single command (so io_observer attributes its output
     #    hashes with call_isolation=isolated for strict Snakemake provenance), then export declared steps.
@@ -182,12 +219,9 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     )
     mid_adv_doc = json.loads(mid_adv.stdout)
     assert mid_adv_doc["passed"] is True, mid_adv_doc
-    assert mid_adv_doc["provenance"]["claims"]["C1"]["value_bindings"], mid_adv_doc
-    assert mid_adv_doc["provenance"]["claims"]["C1"]["markdown_bindings"], mid_adv_doc
-    assert mid_adv_doc["provenance"]["claims"]["C1"]["access_bindings"], mid_adv_doc
-    assert mid_adv_doc["provenance"]["claims"]["C1"]["metadata_bindings"], mid_adv_doc
+    _assert_all_bindings_verified(mid_adv_doc["provenance"]["claims"]["C1"])
 
-    # 4. Plan review, write sealed review + sidecar, ingest, and confirm gate-crystallize C1 passes.
+    # 4. Plan review and write sealed review + sidecar (clearance occurs after Stop flushes lineage).
     plan_proc, _, _ = driver.run_bash_call(
         sid,
         "python3 .mycelium/helper.py claim_ledger plan-review --analysis-dir analysis/canary_r --write --json",
@@ -250,7 +284,8 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
 
     # 5. Seed active registry row, then exercise post-note Rscript work ordering before Stop.
     run_dir = repo / ".mycelium" / "run" / host / sid
-    active_log = Path((run_dir / "active-session-log.tmp").read_text(encoding="utf-8").splitlines()[0].strip())
+    active_log_marker = run_dir / "active-session-log.tmp"
+    active_log = Path(active_log_marker.read_text(encoding="utf-8").splitlines()[0].strip())
     m_sid = re.search(r"^session_id:\s*(\S+)", active_log.read_text(encoding="utf-8"), re.MULTILINE)
     assert m_sid, active_log.read_text(encoding="utf-8")
     session_log_id = m_sid.group(1)
@@ -274,12 +309,16 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     )
     _, _, postcheck_call_id = driver.run_bash_call(sid, "Rscript analysis/canary_r/scripts/03_postcheck.R")
 
-    # First Stop MUST BLOCK because 03_postcheck.R ran after `.living/decisions.md` was edited.
+    # First Stop MUST BLOCK because 03_postcheck.R ran after `.living/decisions.md` was edited,
+    # preserving active-session-log.tmp and active registry status while emitting the verified helper command.
     first_stop = driver.stop(sid)
     assert trace_replay._classify_stop_decision(first_stop) == "block", first_stop
+    assert active_log_marker.is_file(), "Blocked Stop must preserve active-session-log.tmp"
+    assert "| active |" in (repo / ".living" / "log" / "LOG_REGISTRY.md").read_text(encoding="utf-8")
     cmds = re.findall(r"`([^`]*)`", first_stop["reason"])
     assert len(cmds) == 1, first_stop["reason"]
     recorder_prefix = cmds[0].replace(" --help", "")
+    assert ".mycelium/helper.py record_living_entry learning" in recorder_prefix, recorder_prefix
 
     # Compliant retry via verified `.mycelium/helper.py` + 5-section handoff -> second Stop ACCEPTS.
     driver.run_bash_call(
@@ -302,7 +341,7 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     second_stop = driver.stop(sid, retry=True)
     assert trace_replay._classify_stop_decision(second_stop) == "accept", second_stop
 
-    # 6. Verify strict flushed manifest_v2, observation, postcheck.json hash, handoff, and registry invariants.
+    # 6. Verify strict flushed manifest_v2, observation, postcheck.csv hash, handoff, and registry invariants.
     manifests = sorted((repo / ".living" / "log" / "data-lineage").glob("*.json"))
     assert len(manifests) == 1, manifests
     manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
@@ -310,6 +349,8 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     assert manifest["session_id"] == session_log_id
     assert manifest["skipped"] == [], manifest["skipped"]
     assert manifest["summary"]["observations_missing"] == [], manifest["summary"]
+    summary_dump = json.dumps(manifest["summary"])
+    assert "<v>" not in summary_dump and "<redacted>" not in summary_dump, summary_dump
 
     actions = manifest["actions"]
     smk_actions = [a for a in actions if str(a.get("script") or "").endswith("Snakefile")]
@@ -325,28 +366,55 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     for act in actions:
         assert act["bash_exit"] == 0
         assert act["host"] == host and act["host_session_id"] == sid
-        assert act.get("observation_status") != "unavailable"
         obs = obs_by_key[(sid, act["observation_id"])]
-        assert obs["status"] != "unavailable"
+        assert obs["status"] == "no-known-overlap", obs
+        assert act.get("observation_status") == obs["status"], (act, obs)
+    assert smk_actions[0].get("script_sha256_origin") == "pre-run-proven", smk_actions[0]
+    assert r_actions[0].get("script_sha256") == e2e_base._sha256_file(
+        repo / "analysis" / "canary_r" / "scripts" / "03_postcheck.R"
+    ), r_actions[0]
 
-    # Exact postcheck.csv SHA-256 recorded by 03_postcheck.R static R I/O action + live io_observer.
+    # Confirm io_observer captured exact disk SHA-256 hashes for Snakemake outputs (fit_summary, numbers, access).
+    smk_obs = obs_by_key[(sid, smk_actions[0]["observation_id"])]
+    smk_obs_by_path = {
+        c["path"]: (c.get("after") or {}).get("sha256")
+        for c in _obs_changes(smk_obs)
+        if isinstance(c.get("path"), str)
+    }
+    for rel_out in (
+        "analysis/canary_r/outputs/fit_summary.json",
+        "analysis/canary_r/outputs/numbers.json",
+        "analysis/canary_r/outputs/access.json",
+    ):
+        assert smk_obs_by_path.get(rel_out) == e2e_base._sha256_file(repo / rel_out), (
+            rel_out,
+            smk_obs_by_path,
+        )
+
+    # Confirm 03_postcheck.R static R I/O lineage captured BOTH test.csv input AND postcheck.csv output SHA-256s.
+    test_csv_sha = e2e_base._sha256_file(repo / "analysis" / "canary_r" / "outputs" / "test.csv")
+    assert any(
+        inp.get("rel_path") == "analysis/canary_r/outputs/test.csv"
+        and inp.get("sha256") == test_csv_sha
+        and inp.get("hash_origin") == "pre-run-proven"
+        for inp in (r_actions[0].get("inputs") or [])
+    ), (test_csv_sha, r_actions[0])
+
     postcheck_file = repo / "analysis" / "canary_r" / "outputs" / "postcheck.csv"
     expected_sha = e2e_base._sha256_file(postcheck_file)
     r_obs = obs_by_key[(sid, r_actions[0]["observation_id"])]
-    obs_changes = [
-        entry
-        for bucket in ("created", "modified", "rewritten")
-        for entry in ((r_obs.get("changes") or {}).get(bucket) or [])
-        if isinstance(entry, dict)
-    ]
-    assert any(o.get("sha256") == expected_sha for o in (r_actions[0].get("outputs") or [])) and any(
+    obs_changes = _obs_changes(r_obs)
+    assert any(
+        o.get("rel_path") == "analysis/canary_r/outputs/postcheck.csv" and o.get("sha256") == expected_sha
+        for o in (r_actions[0].get("outputs") or [])
+    ) and any(
         c.get("path") == "analysis/canary_r/outputs/postcheck.csv"
         and isinstance(c.get("after"), dict)
         and c["after"].get("sha256") == expected_sha
         for c in obs_changes
     ), (expected_sha, r_actions[0], obs_changes)
 
-    # Zero lingering io/notes or io/open, clean calls.ndjson, authored handoff, finalized LOG_REGISTRY.md.
+    # Zero lingering io/notes or io/open, clean calls.ndjson, 5-heading handoff, finalized LOG_REGISTRY.md.
     for sub in ("notes", "open"):
         sub_dir = repo / ".mycelium" / "io" / sub
         if sub_dir.exists():
@@ -359,10 +427,13 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     assert journal_recs and all("note_hashes" not in r for r in journal_recs)
     handoff_text = (repo / ".mycelium" / "last-session.md").read_text(encoding="utf-8")
     assert _R_HANDOFF_MARKER in handoff_text
+    for heading in _R_REQUIRED_HANDOFF_HEADINGS:
+        assert heading in handoff_text, (heading, handoff_text)
     reg_text = (repo / ".living" / "log" / "LOG_REGISTRY.md").read_text(encoding="utf-8")
     assert reg_text.count("| complete |") == 1 and "| active |" not in reg_text
+    assert f"| {session_log_id} |" in reg_text, reg_text
 
-    # 7. Post-flush strict claim_ledger verify passes, and upstream qc_clean.csv tamper triggers contradiction!
+    # 7. Post-flush strict claim_ledger verify passes, review clears C1, and gate-crystallize passes!
     post_verify = subprocess.run(
         [
             sys.executable,
@@ -384,8 +455,6 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     assert post_verify.returncode == 0, post_verify.stdout + post_verify.stderr
     _assert_strict_verify_r_c1(post_verify.stdout)
 
-    # Now that Stop has flushed the isolated Snakemake manifest and strict provenance is verified,
-    # ingest-review clears C1 and gate-crystallize C1 passes with standing state!
     ingest_proc = subprocess.run(
         [
             sys.executable,
@@ -429,7 +498,80 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     assert gate_doc["eligible"] is True, gate_doc
     assert gate_doc["allowed"][0]["effective_state"] == "standing", gate_doc
 
-    # Tamper upstream qc_clean.csv (an input of canary_r_fit) -> re-export -> strict verify MUST FAIL!
+    # 8. Unconfounded Snakemake upstream drift check: tamper qc_summary.json (an input of canary_r_fit
+    #    NOT referenced by access.json). Under real Snakemake 9 metadata (workflow_file: null) with an
+    #    observed Snakefile manifest, strict verify MUST immediately downgrade fit_summary.json to
+    #    `ambiguous_workflow_step_drifted` referencing qc_summary.json BOTH before and after re-exporting,
+    #    with ZERO access_bindings contradictions!
+    qc_summary = repo / "analysis" / "canary_r" / "outputs" / "qc_summary.json"
+    orig_qc_stat = qc_summary.stat()
+    orig_qc_summary = qc_summary.read_text(encoding="utf-8")
+    qc_summary.write_text(orig_qc_summary + "\n", encoding="utf-8")
+
+    for phase in ("pre-reexport", "post-reexport"):
+        if phase == "post-reexport":
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(repo / ".mycelium" / "helper.py"),
+                    "export_declared_steps",
+                    "--root",
+                    ".",
+                    "snakemake",
+                ],
+                cwd=str(repo),
+                env=driver.env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            fit_decl = json.loads(
+                (repo / ".living" / "log" / "declared-steps" / "snakemake" / "canary_r_fit.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            qc_sum_in = next(
+                i
+                for i in fit_decl["steps"][0]["inputs"]
+                if i["path"] == "analysis/canary_r/outputs/qc_summary.json"
+            )
+            assert qc_sum_in["hash_status"] == "changed-since-run", qc_sum_in
+
+        drift_verify = subprocess.run(
+            [
+                sys.executable,
+                str(repo / ".mycelium" / "helper.py"),
+                "claim_ledger",
+                "verify",
+                "--provenance-mode",
+                "strict",
+                "--check-mode",
+                "required",
+                "--json",
+            ],
+            cwd=str(repo),
+            env=driver.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert drift_verify.returncode != 0, (phase, drift_verify.stdout + drift_verify.stderr)
+        drift_doc = json.loads(drift_verify.stdout)
+        assert drift_doc["passed"] is False, (phase, drift_doc)
+        drift_c1 = drift_doc["provenance"]["claims"]["C1"]
+        assert all(b.get("status") == "verified" for b in drift_c1["access_bindings"]), (
+            phase,
+            drift_c1["access_bindings"],
+        )
+        drift_fit = _fit_table_entry(drift_doc)
+        assert drift_fit["status"] == "unverified", (phase, drift_fit)
+        assert drift_fit["code"] == "ambiguous_workflow_step_drifted", (phase, drift_fit)
+        assert "qc_summary.json" in str(drift_fit.get("message", "")), (phase, drift_fit)
+
+    # 9. Restore qc_summary.json and tamper qc_clean.csv -> triggers BOTH access_source_stale
+    #    contradictions on access.json AND ambiguous_workflow_step_drifted referencing qc_clean.csv.
+    qc_summary.write_text(orig_qc_summary, encoding="utf-8")
+    os.utime(qc_summary, ns=(orig_qc_stat.st_atime_ns, orig_qc_stat.st_mtime_ns))
     qc_csv = repo / "analysis" / "canary_r" / "outputs" / "qc_clean.csv"
     qc_csv.write_text(qc_csv.read_text(encoding="utf-8") + "# tampered\n", encoding="utf-8")
     subprocess.run(
@@ -461,3 +603,17 @@ def test_full_stack_snakemake_r_e2e_claude_and_codex(tmp_path: Path, host: str) 
     assert tampered_verify.returncode != 0, tampered_verify.stdout + tampered_verify.stderr
     tampered_doc = json.loads(tampered_verify.stdout)
     assert tampered_doc["passed"] is False, tampered_doc
+    tampered_c1 = tampered_doc["provenance"]["claims"]["C1"]
+    assert any(
+        b.get("status") == "contradiction"
+        and any(
+            iss.get("verdict") == "contradiction" and iss.get("code") == "access_source_stale"
+            for iss in (b.get("issues") or [])
+        )
+        for b in tampered_c1["access_bindings"]
+    ), tampered_c1["access_bindings"]
+    tampered_fit = _fit_table_entry(tampered_doc)
+    assert tampered_fit["status"] == "unverified" and tampered_fit["code"] == "ambiguous_workflow_step_drifted", (
+        tampered_fit
+    )
+    assert "qc_clean.csv" in str(tampered_fit.get("message", "")), tampered_fit

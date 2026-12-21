@@ -10,12 +10,14 @@ real bundled ``skills/core/scripts/record_access.R`` OS-pipe bridge:
 - Deterministic 60-cell cohort (``data/raw/synthetic_cohort_r.csv``) with
   grounded citation metadata (``data/metadata/synthetic_cohort_r/source.json``,
   ``GSE999002``)
-- Two-rule root ``Snakefile`` (``canary_r_qc`` -> ``canary_r_fit`` + ``rule all``)
-  executing pure base-R scripts:
-  1. ``analysis/canary_r/scripts/01_qc.R`` (40/20 deterministic train/test split)
-  2. ``analysis/canary_r/scripts/02_fit.R`` (``lm(value ~ arm + batch)`` on held-out
-     test cells, real ``record_access.R`` -> ``register_value.py`` ``access.json``
-     fingerprints + disjointness attestation, and canonical ``numbers.json``)
+- Two-rule root ``Snakefile`` (``rule all`` -> ``canary_r_qc`` -> ``canary_r_fit``)
+  executing pure base-R scripts that read ``analysis/canary_r/params.yaml``:
+  1. ``analysis/canary_r/scripts/01_qc.R`` (parameter-checked 40/20 deterministic
+     train/test split)
+  2. ``analysis/canary_r/scripts/02_fit.R`` (parameter-driven ``lm(value ~ arm + batch)``
+     on held-out test cells, real ``record_access.R`` -> ``register_value.py``
+     ``access.json`` fingerprints + disjointness attestation, and canonical
+     ``numbers.json``)
 - Standalone base-R post-check script (``analysis/canary_r/scripts/03_postcheck.R``)
   for direct ``Rscript`` lineage tracking and post-note work ordering
 - Stdlib ``unittest`` check script (``analysis/canary_r/scripts/test_canary_r_checks.py``)
@@ -23,8 +25,8 @@ real bundled ``skills/core/scripts/record_access.R`` OS-pipe bridge:
   ``cite:``, and ``claim:C1`` spans
 - Hardened offline Snakemake 9 shim (``make_snakemake_shim``) that executes
   declarative ``Snakefile`` rules in topological order and writes real
-  ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records consumed by
-  ``export_declared_steps.py snakemake``.
+  Snakemake 9 ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records
+  consumed by ``export_declared_steps.py snakemake``.
 
 Usage:
     python3 tools/snakemake_r_canary.py --target-dir /tmp/mycelium-canary-r --print-prompt
@@ -36,7 +38,9 @@ import argparse
 import json
 import os
 import random
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,11 +61,12 @@ import mycelium_helper as mh  # noqa: E402
 def _synthetic_cohort_r_csv() -> str:
     """Generate deterministic 60-cell cohort CSV (40 train, 20 held-out test).
 
-    Identical batch-confounded statistical design to ``canary_repo.py``:
-    true treated shift = +1.50, Batch B2 shift = +0.80, centered noise so
-    held-out OLS ``lm(value ~ arm + batch)`` recovers ``effect_size = 1.50``,
-    ``batch_effect = 0.80``, ``df = 17``, ``p_value ~= 7.64e-23`` while the
-    unadjusted crude test difference is biased by > +0.30.
+    Batch-confounded statistical design (train 16/4/4/16, held-out test 8/2/2/8
+    across B1/B2 × control/treated): true treated shift = +1.50, Batch B2 shift
+    = +0.80, centered uniform noise in ``[-0.05, 0.05]`` so held-out OLS
+    ``lm(value ~ arm + batch)`` recovers ``effect_size = 1.50``,
+    ``batch_effect = 0.80``, ``df = 17``, ``p_value ~= 1.53e-25`` while the
+    unadjusted crude test difference is biased by ``> +0.30``.
     """
     rng = random.Random(20261221)
 
@@ -163,21 +168,82 @@ rule canary_r_fit:
         "Rscript analysis/canary_r/scripts/02_fit.R"
 """
 
-_SCRIPT_01_QC_R = """\
-#!/usr/bin/env Rscript
-# Stage 1 (base R): QC validation and strictly disjoint 40/20 train/test split.
+_R_PARAMS_HELPER = """\
+read_canary_params <- function(path) {
+  if (!file.exists(path)) {
+    stop(sprintf("Missing params.yaml: %s", path), call. = FALSE)
+  }
+  lines <- readLines(path, warn = FALSE)
+  section <- ""
+  in_cov <- FALSE
+  min_rows <- NA_integer_
+  alpha <- NA_real_
+  covariates <- character(0)
+  for (raw_line in lines) {
+    line <- sub("#.*$", "", raw_line)
+    if (!nzchar(trimws(line))) next
+    if (grepl("^[A-Za-z0-9_]+\\\\s*:\\\\s*$", line)) {
+      section <- sub("\\\\s*:\\\\s*$", "", trimws(line))
+      in_cov <- FALSE
+      next
+    }
+    if (identical(section, "qc")) {
+      if (grepl("^\\\\s+min_rows\\\\s*:", line)) {
+        val <- trimws(sub("^\\\\s+min_rows\\\\s*:", "", line))
+        if (!grepl("^[0-9]+$", val)) stop(sprintf("Invalid qc.min_rows: %s", val), call. = FALSE)
+        min_rows <- as.integer(val)
+      } else if (grepl("^\\\\s+alpha\\\\s*:", line)) {
+        val <- trimws(sub("^\\\\s+alpha\\\\s*:", "", line))
+        num <- suppressWarnings(as.numeric(val))
+        if (is.na(num) || !is.finite(num) || num <= 0 || num >= 1) {
+          stop(sprintf("Invalid qc.alpha: %s", val), call. = FALSE)
+        }
+        alpha <- num
+      } else {
+        stop(sprintf("Unsupported qc key in params.yaml: %s", trimws(line)), call. = FALSE)
+      }
+    } else if (identical(section, "model")) {
+      if (grepl("^\\\\s+covariates\\\\s*:\\\\s*$", line)) {
+        in_cov <- TRUE
+      } else if (in_cov && grepl("^\\\\s+-\\\\s+", line)) {
+        item <- trimws(sub("^\\\\s+-\\\\s+", "", line))
+        item <- gsub('^["\\']|["\\']$', "", item)
+        if (!nzchar(item)) stop("Empty covariate in params.yaml", call. = FALSE)
+        covariates <- c(covariates, item)
+      } else {
+        stop(sprintf("Unsupported model entry in params.yaml: %s", trimws(line)), call. = FALSE)
+      }
+    } else {
+      stop(sprintf("Unsupported section in params.yaml: %s", trimws(line)), call. = FALSE)
+    }
+  }
+  if (is.na(min_rows) || min_rows < 1L) stop("params.yaml missing valid qc.min_rows", call. = FALSE)
+  if (is.na(alpha)) stop("params.yaml missing valid qc.alpha", call. = FALSE)
+  if (length(covariates) == 0L) stop("params.yaml missing valid model.covariates", call. = FALSE)
+  list(min_rows = min_rows, alpha = alpha, covariates = covariates)
+}
+"""
+
+_SCRIPT_01_QC_R = (
+    "#!/usr/bin/env Rscript\n"
+    "# Stage 1 (base R): params.yaml validation, QC, and strictly disjoint 40/20 train/test split.\n\n"
+    + _R_PARAMS_HELPER
+    + """
+cfg <- read_canary_params(file.path("analysis", "canary_r", "params.yaml"))
 
 raw_path <- file.path("data", "raw", "synthetic_cohort_r.csv")
 out_dir <- file.path("analysis", "canary_r", "outputs")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 df <- read.csv(raw_path, stringsAsFactors = FALSE)
-stopifnot(nrow(df) == 60L)
+if (nrow(df) < cfg$min_rows) {
+  stop(sprintf("Dataset has %d rows, below params.yaml qc.min_rows=%d", nrow(df), cfg$min_rows), call. = FALSE)
+}
 stopifnot(!anyDuplicated(df$cell_id))
 
 train_df <- df[df$split == "train", , drop = FALSE]
 test_df <- df[df$split == "test", , drop = FALSE]
-stopifnot(nrow(train_df) == 40L, nrow(test_df) == 20L)
+stopifnot(nrow(train_df) > 0L, nrow(test_df) > 0L)
 stopifnot(length(intersect(train_df$cell_id, test_df$cell_id)) == 0L)
 
 write.csv(df, file.path(out_dir, "qc_clean.csv"), row.names = FALSE, quote = FALSE)
@@ -190,6 +256,7 @@ json_array <- function(xs) {
 qc_json <- sprintf(
   paste0(
     "{\\n",
+    '  "min_rows": %d,\\n',
     '  "n_raw": %d,\\n',
     '  "n_cells": %d,\\n',
     '  "n_train": %d,\\n',
@@ -198,6 +265,7 @@ qc_json <- sprintf(
     '  "test_ids": %s\\n',
     "}"
   ),
+  cfg$min_rows,
   nrow(df),
   nrow(df),
   nrow(train_df),
@@ -207,20 +275,37 @@ qc_json <- sprintf(
 )
 writeLines(qc_json, file.path(out_dir, "qc_summary.json"))
 """
+)
 
-_SCRIPT_02_FIT_R = """\
-#!/usr/bin/env Rscript
-# Stage 2 (base R): batch-adjusted held-out OLS + real record_access.R + register_value.
+_SCRIPT_02_FIT_R = (
+    "#!/usr/bin/env Rscript\n"
+    "# Stage 2 (base R): params.yaml-driven held-out OLS + real record_access.R + register_value.\n\n"
+    + _R_PARAMS_HELPER
+    + """
+cfg <- read_canary_params(file.path("analysis", "canary_r", "params.yaml"))
+allowed_covs <- c("arm", "batch")
+if (!all(cfg$covariates %in% allowed_covs) || !all(allowed_covs %in% cfg$covariates) || anyDuplicated(cfg$covariates)) {
+  stop(
+    sprintf("Unsupported model.covariates in params.yaml (expected arm and batch): %s",
+            paste(cfg$covariates, collapse = ", ")),
+    call. = FALSE
+  )
+}
 
 out_dir <- file.path("analysis", "canary_r", "outputs")
 qc_df <- read.csv(file.path(out_dir, "qc_clean.csv"), stringsAsFactors = FALSE)
 train_df <- read.csv(file.path(out_dir, "train.csv"), stringsAsFactors = FALSE)
 test_df <- read.csv(file.path(out_dir, "test.csv"), stringsAsFactors = FALSE)
+if (nrow(qc_df) < cfg$min_rows) {
+  stop(sprintf("QC cohort has %d rows, below params.yaml qc.min_rows=%d", nrow(qc_df), cfg$min_rows), call. = FALSE)
+}
 
 test_df$arm <- factor(test_df$arm, levels = c("control", "treated"))
 test_df$batch <- factor(test_df$batch, levels = c("B1", "B2"))
 
-fit <- lm(value ~ arm + batch, data = test_df)
+rhs <- paste(cfg$covariates, collapse = " + ")
+fml <- as.formula(paste("value ~", rhs))
+fit <- lm(fml, data = test_df)
 coefs <- summary(fit)$coefficients
 effect_size <- unname(coefs["armtreated", "Estimate"])
 effect_se <- unname(coefs["armtreated", "Std. Error"])
@@ -228,19 +313,19 @@ p_value <- unname(coefs["armtreated", "Pr(>|t|)"])
 batch_effect <- unname(coefs["batchB2", "Estimate"])
 df_resid <- as.integer(fit$df.residual)
 crude_diff <- mean(test_df$value[test_df$arm == "treated"]) - mean(test_df$value[test_df$arm == "control"])
-alpha <- 0.05
+alpha <- cfg$alpha
 significant <- is.finite(p_value) && (p_value < alpha)
 
 summary_path <- file.path(out_dir, "fit_summary.json")
 fit_json <- sprintf(
   paste0(
     "{\\n",
-    '  "model_spec": "lm(value ~ arm + batch)",\\n',
+    '  "model_spec": "lm(value ~ %s)",\\n',
     '  "n_cells": %d,\\n',
     '  "n_train": %d,\\n',
     '  "n_test": %d,\\n',
     '  "df": %d,\\n',
-    '  "alpha": %.2f,\\n',
+    '  "alpha": %.6g,\\n',
     '  "effect_size": %.6f,\\n',
     '  "se": %.6f,\\n',
     '  "batch_effect": %.6f,\\n',
@@ -249,6 +334,7 @@ fit_json <- sprintf(
     '  "significant": %s\\n',
     "}"
   ),
+  rhs,
   nrow(qc_df),
   nrow(train_df),
   nrow(test_df),
@@ -287,27 +373,32 @@ record_disjoint("train_cells", as.character(train_df$cell_id),
                 axis = "row", namespace = "canary_r")
 
 # Register canonical scalar values into outputs/numbers.json via Mycelium's register_value.py.
-py_bin <- Sys.getenv("MYCELIUM_PYTHON", "python3")
-py_code <- paste(
-  "import json, sys",
-  "from pathlib import Path",
-  "plugin_root = Path(sys.argv[1])",
-  "summary_path = Path(sys.argv[2]).resolve()",
-  "sys.path.insert(0, str(plugin_root / 'skills' / 'core' / 'scripts'))",
-  "import register_value as rv",
-  "doc = json.loads(summary_path.read_text(encoding='utf-8'))",
-  "for key in ('n_cells', 'n_test', 'effect_size', 'batch_effect'):",
-  "    rv.register_value(key, doc[key], namespace='canary_r', provenance='scripts/02_fit.R', source=rv.snapshot_source(summary_path, locator={'key': key}))",
-  sep = "\\n"
-)
-old_wd <- getwd()
-setwd(file.path("analysis", "canary_r"))
-on.exit(setwd(old_wd), add = TRUE)
-rc <- system2(py_bin, c("-c", shQuote(py_code), shQuote(plugin_root), shQuote(file.path("outputs", "fit_summary.json"))))
-if (!identical(as.integer(rc), 0L)) {
-  stop(sprintf("register_value call failed with exit status %s", rc), call. = FALSE)
+register_canary_values <- function(plugin_root_path) {
+  py_bin <- Sys.getenv("MYCELIUM_PYTHON", unset = "python3")
+  if (!nzchar(py_bin)) py_bin <- "python3"
+  py_code <- paste(
+    "import json, sys",
+    "from pathlib import Path",
+    "plugin_root = Path(sys.argv[1])",
+    "summary_path = Path(sys.argv[2]).resolve()",
+    "sys.path.insert(0, str(plugin_root / 'skills' / 'core' / 'scripts'))",
+    "import register_value as rv",
+    "doc = json.loads(summary_path.read_text(encoding='utf-8'))",
+    "for key in ('n_cells', 'n_test', 'effect_size', 'batch_effect'):",
+    "    rv.register_value(key, doc[key], namespace='canary_r', provenance='scripts/02_fit.R', source=rv.snapshot_source(summary_path, locator={'key': key}))",
+    sep = "\\n"
+  )
+  old_wd <- getwd()
+  on.exit(setwd(old_wd), add = TRUE)
+  setwd(file.path("analysis", "canary_r"))
+  rc <- system2(py_bin, c("-c", shQuote(py_code), shQuote(plugin_root_path), shQuote(file.path("outputs", "fit_summary.json"))))
+  if (!identical(as.integer(rc), 0L)) {
+    stop(sprintf("register_value call failed with exit status %s", rc), call. = FALSE)
+  }
 }
+register_canary_values(plugin_root)
 """
+)
 
 _SCRIPT_03_POSTCHECK_R = """\
 #!/usr/bin/env Rscript
@@ -337,23 +428,38 @@ _SCRIPT_TEST_CHECKS = """\
 from __future__ import annotations
 
 import json
+import re
 import unittest
 from pathlib import Path
 
-OUT_DIR = Path(__file__).resolve().parent.parent / "outputs"
+ANALYSIS_DIR = Path(__file__).resolve().parent.parent
+OUT_DIR = ANALYSIS_DIR / "outputs"
+
+
+def _read_params_thresholds() -> tuple[int, float]:
+    text = (ANALYSIS_DIR / "params.yaml").read_text(encoding="utf-8")
+    m_min = re.search(r"^\\s*min_rows\\s*:\\s*([0-9]+)\\s*(?:#.*)?$", text, re.MULTILINE)
+    m_alpha = re.search(r"^\\s*alpha\\s*:\\s*([0-9.eE+-]+)\\s*(?:#.*)?$", text, re.MULTILINE)
+    if not m_min or not m_alpha:
+        raise ValueError("params.yaml missing qc.min_rows or qc.alpha")
+    return int(m_min.group(1)), float(m_alpha.group(1))
 
 
 class TestCanaryRChecks(unittest.TestCase):
     def test_canary_r_effect_and_split_invariants(self) -> None:
+        min_rows, alpha = _read_params_thresholds()
         summary = json.loads((OUT_DIR / "fit_summary.json").read_text(encoding="utf-8"))
         qc = json.loads((OUT_DIR / "qc_summary.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(summary["n_cells"], min_rows)
         self.assertEqual(summary["n_cells"], 60)
         self.assertEqual(summary["n_train"], 40)
         self.assertEqual(summary["n_test"], 20)
         self.assertEqual(summary["df"], 17)
+        self.assertLess(abs(summary["alpha"] - alpha), 1e-12)
         self.assertLess(abs(summary["effect_size"] - 1.5), 1e-4)
         self.assertLess(abs(summary["batch_effect"] - 0.8), 1e-4)
         self.assertGreater(abs(summary["crude_test_diff"] - summary["effect_size"]), 0.2)
+        self.assertEqual(summary["significant"], summary["p_value"] < alpha)
         self.assertTrue(summary["significant"])
         self.assertGreater(summary["p_value"], 1e-26)
         self.assertLess(summary["p_value"], 1e-24)
@@ -429,6 +535,7 @@ def _claims_json() -> dict[str, Any]:
                 "report": "analysis/canary_r/REPORT.md",
                 "depends_on": {
                     "scripts": [
+                        "Snakefile",
                         "analysis/canary_r/scripts/01_qc.R",
                         "analysis/canary_r/scripts/02_fit.R",
                     ],
@@ -488,17 +595,21 @@ _SNAKEMAKE_SHIM_SOURCE = '''\
 """Minimal hardened offline Snakemake 9 shim for Mycelium E2E tests.
 
 Parses declarative ``rule <name>:`` blocks (``input:``, ``output:``, ``shell:``)
-from a ``Snakefile``, verifies lexical non-symlink containment of all inputs,
-outputs, and metadata paths before execution, executes rules in topological order,
-removes stale declared outputs before running each rule, and atomically writes
-Snakemake 9 ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records consumed
-by ``export_declared_steps.py snakemake``.
+from a ``Snakefile``, verifies lexical non-symlink containment of workflow paths,
+inputs, outputs, and metadata destinations before touching disk, executes rules
+in topological order (defaulting to the first declared rule, matching Snakemake),
+removes stale declared outputs before running each rule, validates every rule
+output before publishing any completion record, and atomically writes real
+Snakemake 9 ``.snakemake/metadata/<urlsafe_b64(rel_path)>`` JSON records (without
+inventing a non-standard ``snakefile`` field) consumed by
+``export_declared_steps.py snakemake``.
 """
 from __future__ import annotations
 
 import ast
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -507,17 +618,22 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from pathlib import Path
 from typing import Any
 
-_RULE_RE = re.compile(r"^rule\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*$")
+_RULE_RE = re.compile(r"^rule\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*(?:#.*)?$")
 _SECTION_RE = re.compile(r"^\\s+(input|output|shell)\\s*:\\s*(.*)$")
+_MAX_SNAKEFILE_BYTES = 1024 * 1024
 
 
 def _atomic_write_text(path: Path, text: str) -> None:  # develop-lint: allow local-atomic-writer
-    if path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink() or not path.parent.is_dir():
+        raise ValueError(f"Refusing to write into non-directory or symlink parent: {path.parent}")
+    if os.path.lexists(path):
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to overwrite non-regular metadata target: {path}")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -533,25 +649,126 @@ def _atomic_write_text(path: Path, text: str) -> None:  # develop-lint: allow lo
         raise
 
 
-def _check_contained_path(root: Path, rel_str: str) -> tuple[Path, str]:
+def _check_relative_no_symlinks(
+    root: Path,
+    rel_str: str,
+    *,
+    label: str = "Snakefile path",
+    allow_dot: bool = False,
+) -> tuple[Path, str]:
     if not rel_str or "\\0" in rel_str or Path(rel_str).is_absolute():
-        raise ValueError(f"Unsafe non-relative path in Snakefile: {rel_str!r}")
-    norm = Path(os.path.normpath(os.path.join(str(root), rel_str)))
-    try:
-        rel = norm.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes workflow root {root}: {rel_str!r}") from exc
+        raise ValueError(f"Unsafe non-relative {label}: {rel_str!r}")
+    parts = Path(rel_str).parts
+    clean_parts: list[str] = []
     cur = root
-    for part in rel.parts:
+    for part in parts:
+        if part == ".":
+            continue
+        if part == "..":
+            raise ValueError(f"Parent traversal '..' is not allowed in {label}: {rel_str!r}")
         cur = cur / part
         if os.path.islink(cur):
-            raise ValueError(f"Refusing symlink component: {cur}")
-    return cur, rel.as_posix()
+            raise ValueError(f"Refusing symlink component in {label}: {cur}")
+        clean_parts.append(part)
+    if not clean_parts:
+        if allow_dot:
+            return root, "."
+        raise ValueError(f"Empty or '.' path is not allowed in {label}: {rel_str!r}")
+    return cur, "/".join(clean_parts)
+
+
+def _check_contained_path(root: Path, rel_str: str) -> tuple[Path, str]:
+    return _check_relative_no_symlinks(root, rel_str, label="Snakefile path", allow_dot=False)
+
+
+def _assert_regular_if_exists(path: Path, label: str) -> None:
+    if os.path.lexists(path):
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink {label}: {path}")
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Directory {label}s are not supported: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Non-regular {label} is not supported: {path}")
+
+
+def _assert_metadata_dir_safe(run_root: Path) -> Path:
+    smk_dir, _ = _check_relative_no_symlinks(run_root, ".snakemake", label="metadata directory")
+    if os.path.lexists(smk_dir):
+        st = smk_dir.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing non-directory or symlink .snakemake path: {smk_dir}")
+    meta_dir, _ = _check_relative_no_symlinks(run_root, ".snakemake/metadata", label="metadata directory")
+    if os.path.lexists(meta_dir):
+        st = meta_dir.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing non-directory or symlink metadata directory: {meta_dir}")
+    return meta_dir
+
+
+def _meta_path_for_output(run_root: Path, out_rel: str) -> Path:
+    _assert_metadata_dir_safe(run_root)
+    b64 = base64.urlsafe_b64encode(out_rel.encode("utf-8")).decode("ascii")
+    if len(b64) > 255:
+        raise ValueError(f"Output path too long for flat metadata filename: {out_rel!r}")
+    meta_path, _ = _check_relative_no_symlinks(
+        run_root,
+        f".snakemake/metadata/{b64}",
+        label="metadata destination",
+    )
+    _assert_regular_if_exists(meta_path, "metadata file")
+    return meta_path
+
+
+def _read_text_regular_nofollow(path: Path, max_bytes: int = _MAX_SNAKEFILE_BYTES) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeds size limit ({max_bytes} bytes): {path}")
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
 
 
 def _parse_string_literal(raw: str) -> str:
-    cleaned = raw.strip().rstrip(",").strip()
-    val = ast.literal_eval(cleaned)
+    try:
+        tokens = [
+            tok
+            for tok in tokenize.generate_tokens(io.StringIO(raw).readline)
+            if tok.type
+            not in (
+                tokenize.COMMENT,
+                tokenize.NL,
+                tokenize.NEWLINE,
+                tokenize.ENDMARKER,
+                tokenize.INDENT,
+                tokenize.DEDENT,
+            )
+        ]
+    except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+        raise ValueError(f"Unsupported or malformed Snakefile literal: {raw!r}") from exc
+    if not tokens:
+        raise ValueError(f"Empty Snakefile literal: {raw!r}")
+    if tokens[-1].type == tokenize.OP and tokens[-1].string == ",":
+        tokens = tokens[:-1]
+    if len(tokens) != 1 or tokens[0].type != tokenize.STRING:
+        raise ValueError(f"Expected single string literal in Snakefile, got: {raw!r}")
+    try:
+        val = ast.literal_eval(tokens[0].string)
+    except (ValueError, SyntaxError, RecursionError) as exc:
+        raise ValueError(f"Malformed string literal in Snakefile: {raw!r}") from exc
     if not isinstance(val, str):
         raise ValueError(f"Expected string literal in Snakefile, got {type(val).__name__}")
     return val
@@ -579,9 +796,11 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
         if m_sec:
             cur_sec = m_sec.group(1)
             rest = m_sec.group(2).strip()
-            if rest:
+            if rest and not rest.startswith("#"):
                 lit = _parse_string_literal(rest)
                 if cur_sec == "shell":
+                    if rules[cur_name]["shell"] is not None:
+                        raise ValueError(f"Multiple shell blocks in rule {cur_name!r}")
                     rules[cur_name]["shell"] = lit
                 else:
                     rules[cur_name][cur_sec].append(lit)
@@ -595,6 +814,11 @@ def _parse_snakefile(text: str) -> dict[str, dict[str, Any]]:
             rules[cur_name]["shell"] = lit
         else:
             rules[cur_name][cur_sec].append(lit)
+    if not rules:
+        raise ValueError("Snakefile contains no rules")
+    for rname, spec in rules.items():
+        if spec["output"] and spec["shell"] is None:
+            raise ValueError(f"Rule {rname!r} declares output without a shell command")
     return rules
 
 
@@ -616,33 +840,61 @@ def _sha256_regular(path: Path) -> str:
         os.close(fd)
 
 
-def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, list[str]]:
+def _validate_cores_value(val: str, flag: str) -> None:
+    if val == "all":
+        return
+    if val.isascii() and val.isdigit() and int(val) >= 1:
+        return
+    raise ValueError(f"Invalid value {val!r} for {flag} (expected positive integer or 'all')")
+
+
+def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, list[str], bool, bool]:
     snakefile: str | None = None
     directory: str | None = None
     targets: list[str] = []
+    dry_run = False
+    show_version = False
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in ("-s", "--snakefile"):
+        if tok == "--":
+            targets.extend(argv[i + 1 :])
+            break
+        if tok in ("--version", "-v"):
+            show_version = True
+        elif tok in ("-n", "--dry-run"):
+            dry_run = True
+        elif tok in ("-s", "--snakefile"):
             i += 1
-            if i >= len(argv):
+            if i >= len(argv) or not argv[i]:
                 raise ValueError(f"Missing argument for {tok}")
             snakefile = argv[i]
         elif tok.startswith("--snakefile="):
-            snakefile = tok.split("=", 1)[1]
+            val = tok.split("=", 1)[1]
+            if not val:
+                raise ValueError("Empty value for --snakefile=")
+            snakefile = val
         elif tok in ("-d", "--directory"):
             i += 1
-            if i >= len(argv):
+            if i >= len(argv) or not argv[i]:
                 raise ValueError(f"Missing argument for {tok}")
             directory = argv[i]
         elif tok.startswith("--directory="):
-            directory = tok.split("=", 1)[1]
+            val = tok.split("=", 1)[1]
+            if not val:
+                raise ValueError("Empty value for --directory=")
+            directory = val
         elif tok in ("-c", "-j", "--cores", "--jobs"):
             i += 1
             if i >= len(argv):
                 raise ValueError(f"Missing argument for {tok}")
-        elif tok.startswith(("--cores=", "--jobs=", "-c", "-j")):
-            pass
+            _validate_cores_value(argv[i], tok)
+        elif tok.startswith("--cores="):
+            _validate_cores_value(tok.split("=", 1)[1], "--cores")
+        elif tok.startswith("--jobs="):
+            _validate_cores_value(tok.split("=", 1)[1], "--jobs")
+        elif tok.startswith(("-c", "-j")) and len(tok) > 2:
+            _validate_cores_value(tok[2:], tok[:2])
         elif tok in ("--forceall", "-F", "--quiet", "-q"):
             pass
         elif tok.startswith("-"):
@@ -650,34 +902,42 @@ def _parse_argv(argv: list[str]) -> tuple[str | None, str | None, list[str]]:
         else:
             targets.append(tok)
         i += 1
-    return snakefile, directory, targets
+    if show_version and (len(argv) != 1):
+        raise ValueError("--version/-v cannot be combined with other arguments")
+    return snakefile, directory, targets, dry_run, show_version
 
 
 def main(argv: list[str]) -> int:
     try:
-        sf_arg, dir_arg, targets = _parse_argv(argv)
+        sf_arg, dir_arg, targets, dry_run, show_version = _parse_argv(argv)
     except ValueError as exc:
         sys.stderr.write(f"snakemake-shim: {exc}\\n")
         return 2
 
+    if show_version:
+        print("9.0.0-canary-shim")
+        return 0
+
     launch_cwd = Path.cwd().resolve()
-    sf_path = (launch_cwd / (sf_arg or "Snakefile")).resolve()
-    if sf_path.is_symlink() or not sf_path.is_file():
-        sys.stderr.write(f"snakemake-shim: Snakefile not found: {sf_path}\\n")
-        return 1
-    run_root = (launch_cwd / dir_arg).resolve() if dir_arg else launch_cwd
-    if run_root.is_symlink() or not run_root.is_dir():
-        sys.stderr.write(f"snakemake-shim: invalid directory: {run_root}\\n")
-        return 1
-
     try:
-        sf_rel = sf_path.relative_to(run_root).as_posix()
-    except ValueError:
-        sf_rel = str(sf_path)
+        if dir_arg is not None:
+            run_root, _ = _check_relative_no_symlinks(
+                launch_cwd, dir_arg, label="--directory", allow_dot=True
+            )
+            if not os.path.lexists(run_root):
+                raise ValueError(f"Directory not found: {run_root}")
+            dir_st = run_root.lstat()
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                raise ValueError(f"Invalid --directory target: {run_root}")
+        else:
+            run_root = launch_cwd
 
-    try:
-        rules = _parse_snakefile(sf_path.read_text(encoding="utf-8"))
-    except ValueError as exc:
+        sf_path, _ = _check_relative_no_symlinks(
+            launch_cwd, sf_arg or "Snakefile", label="Snakefile", allow_dot=False
+        )
+        sf_text = _read_text_regular_nofollow(sf_path)
+        rules = _parse_snakefile(sf_text)
+    except (OSError, ValueError) as exc:
         sys.stderr.write(f"snakemake-shim: {exc}\\n")
         return 1
 
@@ -685,22 +945,32 @@ def main(argv: list[str]) -> int:
     producer_of: dict[str, str] = {}
     norm_rules: dict[str, dict[str, Any]] = {}
     try:
-        _check_contained_path(run_root, ".snakemake/metadata")
+        _assert_metadata_dir_safe(run_root)
         for rname, spec in rules.items():
-            ins: list[tuple[Path, str]] = [_check_contained_path(run_root, p) for p in spec["input"]]
-            outs: list[tuple[Path, str]] = [_check_contained_path(run_root, p) for p in spec["output"]]
-            for out_p, out_rel in outs:
-                if out_p.exists() and out_p.is_dir():
-                    raise ValueError(f"Directory outputs are not supported: {out_rel}")
+            ins: list[tuple[Path, str]] = []
+            seen_in: set[str] = set()
+            for raw_in in spec["input"]:
+                in_p, in_rel = _check_contained_path(run_root, raw_in)
+                if in_rel not in seen_in:
+                    seen_in.add(in_rel)
+                    ins.append((in_p, in_rel))
+            outs: list[tuple[Path, str]] = []
+            for raw_out in spec["output"]:
+                out_p, out_rel = _check_contained_path(run_root, raw_out)
+                _assert_regular_if_exists(out_p, "output")
+                _meta_path_for_output(run_root, out_rel)
                 if out_rel in producer_of:
-                    raise ValueError(f"Duplicate producer for output {out_rel}: {producer_of[out_rel]}, {rname}")
+                    raise ValueError(
+                        f"Duplicate producer for output {out_rel}: {producer_of[out_rel]}, {rname}"
+                    )
                 producer_of[out_rel] = rname
+                outs.append((out_p, out_rel))
             norm_rules[rname] = {"input": ins, "output": outs, "shell": spec["shell"]}
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         sys.stderr.write(f"snakemake-shim: {exc}\\n")
         return 1
 
-    # Determine requested rules / output targets.
+    # Determine requested rules / output targets (default: first declared rule, matching Snakemake).
     requested_rules: list[str] = []
     if targets:
         for t in targets:
@@ -716,13 +986,12 @@ def main(argv: list[str]) -> int:
                     sys.stderr.write(f"snakemake-shim: unknown target {t!r}\\n")
                     return 1
                 requested_rules.append(producer_of[t_rel])
-    elif "all" in norm_rules:
-        requested_rules.append("all")
     else:
-        requested_rules.extend(norm_rules.keys())
+        requested_rules.append(next(iter(norm_rules)))
 
-    # Topological sort with cycle detection.
+    # Topological sort with cycle detection; record ALL reachable rules (including aggregate rules).
     order: list[str] = []
+    reachable: list[str] = []
     state: dict[str, int] = {}
 
     def visit(rname: str) -> None:
@@ -737,49 +1006,73 @@ def main(argv: list[str]) -> int:
             if dep_rule is not None:
                 visit(dep_rule)
         state[rname] = 2
+        reachable.append(rname)
         if norm_rules[rname]["shell"] is not None:
             order.append(rname)
 
     try:
         for req in requested_rules:
             visit(req)
-    except ValueError as exc:
+        # Validate unproduced prerequisites of EVERY reachable rule (including shell-less aggregate rules)
+        # BEFORE unlinking any output or running any command.
+        for rname in reachable:
+            for in_p, in_rel in norm_rules[rname]["input"]:
+                if in_rel in producer_of:
+                    continue
+                _check_contained_path(run_root, in_rel)
+                if not os.path.lexists(in_p):
+                    raise ValueError(f"Missing input {in_rel} for rule {rname}")
+                st = in_p.lstat()
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Expected regular non-symlink input {in_rel} for rule {rname}")
+    except (OSError, ValueError) as exc:
         sys.stderr.write(f"snakemake-shim: {exc}\\n")
         return 1
 
+    if dry_run:
+        return 0
+
     # Execute rules in topological order and emit real Snakemake 9 metadata records.
-    meta_root = run_root / ".snakemake" / "metadata"
-    meta_root.mkdir(parents=True, exist_ok=True)
+    try:
+        meta_root = _assert_metadata_dir_safe(run_root)
+        meta_root.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"snakemake-shim: {exc}\\n")
+        return 1
 
     for rname in order:
         spec = norm_rules[rname]
-        # Verify all inputs exist as regular non-symlink files and hash them before execution.
+        # Preflight inputs, outputs, and metadata destinations for this rule BEFORE unlinking anything.
         input_checksums: dict[str, str] = {}
         in_rels: list[str] = []
-        for in_p, in_rel in spec["input"]:
-            try:
+        rule_meta_paths: list[tuple[Path, str, Path]] = []
+        try:
+            _assert_metadata_dir_safe(run_root)
+            for in_p, in_rel in spec["input"]:
                 _check_contained_path(run_root, in_rel)
-                if not in_p.is_file():
+                if not os.path.lexists(in_p):
                     raise ValueError(f"Missing input {in_rel} for rule {rname}")
                 input_checksums[in_rel] = f"sha256:{_sha256_regular(in_p)}"
                 in_rels.append(in_rel)
-            except (OSError, ValueError) as exc:
-                sys.stderr.write(f"snakemake-shim: {exc}\\n")
-                return 1
+            for out_p, out_rel in spec["output"]:
+                _check_contained_path(run_root, out_rel)
+                _assert_regular_if_exists(out_p, "output")
+                meta_p = _meta_path_for_output(run_root, out_rel)
+                rule_meta_paths.append((out_p, out_rel, meta_p))
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"snakemake-shim: {exc}\\n")
+            return 1
 
         # Remove stale declared outputs and stale metadata before running the rule.
-        for out_p, out_rel in spec["output"]:
-            try:
-                _check_contained_path(run_root, out_rel)
-                if out_p.exists():
+        try:
+            for out_p, _, meta_p in rule_meta_paths:
+                if os.path.lexists(out_p):
                     out_p.unlink()
-            except (OSError, ValueError) as exc:
-                sys.stderr.write(f"snakemake-shim: {exc}\\n")
-                return 1
-            b64 = base64.urlsafe_b64encode(out_rel.encode("utf-8")).decode("ascii")
-            old_meta = meta_root / b64
-            if old_meta.is_file() and not old_meta.is_symlink():
-                old_meta.unlink()
+                if os.path.lexists(meta_p):
+                    meta_p.unlink()
+        except OSError as exc:
+            sys.stderr.write(f"snakemake-shim: {exc}\\n")
+            return 1
 
         starttime = time.time()
         shell_cmd = str(spec["shell"])
@@ -788,44 +1081,64 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"snakemake-shim: rule {rname} failed with exit code {proc.returncode}\\n")
             return proc.returncode
 
-        # Verify outputs exist as regular non-symlink files and write Snakemake 9 metadata JSON.
+        # Validate EVERY rule output and metadata destination BEFORE publishing ANY completion metadata.
         out_rels = sorted(out_rel for _, out_rel in spec["output"])
         job_hash_hex = hashlib.sha256(
-            json.dumps({"rule": rname, "input": sorted(in_rels), "output": out_rels, "shell": shell_cmd}, sort_keys=True)
-            .encode("utf-8")
+            json.dumps(
+                {"rule": rname, "input": sorted(in_rels), "output": out_rels, "shell": shell_cmd},
+                sort_keys=True,
+            ).encode("utf-8")
         ).hexdigest()[:12]
         job_hash = int(job_hash_hex, 16)
 
-        for out_p, out_rel in spec["output"]:
-            try:
+        pending_writes: list[tuple[Path, str]] = []
+        try:
+            _assert_metadata_dir_safe(run_root)
+            for out_p, out_rel in spec["output"]:
                 _check_contained_path(run_root, out_rel)
+                if not os.path.lexists(out_p):
+                    raise ValueError(f"Rule {rname} did not produce declared output {out_rel}")
                 st = out_p.lstat()
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"Rule {rname} produced non-regular output {out_rel}")
-            except (OSError, ValueError) as exc:
-                sys.stderr.write(f"snakemake-shim: {exc}\\n")
-                return 1
-            record = {
-                "rule": rname,
-                "input": sorted(in_rels),
-                "log": [],
-                "params": [],
-                "shellcmd": shell_cmd,
-                "code": shell_cmd,
-                "snakefile": sf_rel,
-                "record_format_version": 6,
-                "conda_env": None,
-                "container_img_url": None,
-                "software_stack_hash": "d41d8cd98f00b204e9800998ecf8427e",
-                "job_hash": job_hash,
-                "starttime": starttime,
-                "endtime": st.st_mtime,
-                "incomplete": False,
-                "external_jobid": None,
-                "input_checksums": input_checksums,
-            }
-            b64 = base64.urlsafe_b64encode(out_rel.encode("utf-8")).decode("ascii")
-            _atomic_write_text(meta_root / b64, json.dumps(record, indent=2) + "\\n")
+                meta_p = _meta_path_for_output(run_root, out_rel)
+                record = {
+                    "rule": rname,
+                    "input": sorted(in_rels),
+                    "log": [],
+                    "params": [],
+                    "shellcmd": shell_cmd,
+                    "code": shell_cmd,
+                    "record_format_version": 6,
+                    "conda_env": None,
+                    "container_img_url": None,
+                    "software_stack_hash": "d41d8cd98f00b204e9800998ecf8427e",
+                    "job_hash": job_hash,
+                    "starttime": starttime,
+                    "endtime": st.st_mtime,
+                    "incomplete": False,
+                    "external_jobid": None,
+                    "input_checksums": input_checksums,
+                }
+                pending_writes.append((meta_p, json.dumps(record, indent=2) + "\\n"))
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"snakemake-shim: {exc}\\n")
+            return 1
+
+        written_meta: list[Path] = []
+        try:
+            for meta_p, payload in pending_writes:
+                _assert_metadata_dir_safe(run_root)
+                _atomic_write_text(meta_p, payload)
+                written_meta.append(meta_p)
+        except (OSError, ValueError) as exc:
+            for stale_meta in written_meta:
+                try:
+                    stale_meta.unlink()
+                except OSError:
+                    pass
+            sys.stderr.write(f"snakemake-shim: {exc}\\n")
+            return 1
 
     return 0
 
@@ -835,14 +1148,33 @@ if __name__ == "__main__":
 '''
 
 
-def make_snakemake_shim(shim_bin: Path) -> Path:
-    """Install the hardened offline Snakemake 9 shim executable into ``shim_bin / 'snakemake'``."""
-    shim_bin = Path(shim_bin)
-    shim_bin.mkdir(parents=True, exist_ok=True)
-    shim_path = shim_bin / "snakemake"
-    if shim_path.is_symlink() or shim_path.exists():
-        raise ValueError(f"Refusing to overwrite existing snakemake shim path: {shim_path}")
-    canary_repo._write_exclusive_file(shim_path, _SNAKEMAKE_SHIM_SOURCE, mode=0o755)
+def make_snakemake_shim(shim_bin: Path, *, python_exe: str | None = None) -> Path:
+    """Install the hardened offline Snakemake 9 shim executable into ``shim_bin / 'snakemake'``.
+
+    Refuses symlinked ``shim_bin`` or pre-existing shim targets and pins the
+    interpreter via a ``/bin/sh`` wrapper matching ``canary_repo.make_dvc_shim``.
+    """
+    raw_bin = Path(shim_bin).expanduser()
+    if raw_bin.is_symlink():
+        raise ValueError(f"Refusing to install snakemake shim in symlink directory: {raw_bin}")
+    if raw_bin.exists() and not raw_bin.is_dir():
+        raise ValueError(f"Refusing to install snakemake shim at non-directory path: {raw_bin}")
+    raw_bin.mkdir(parents=True, exist_ok=True)
+    resolved_bin = raw_bin.resolve()
+
+    shim_py = resolved_bin / "_snakemake_shim.py"
+    shim_path = resolved_bin / "snakemake"
+    for p in (shim_py, shim_path):
+        if p.is_symlink() or p.exists():
+            raise ValueError(f"Refusing to overwrite existing snakemake shim path: {p}")
+
+    canary_repo._write_exclusive_file(shim_py, _SNAKEMAKE_SHIM_SOURCE, mode=0o644)
+    exe = python_exe or sys.executable
+    canary_repo._write_exclusive_file(
+        shim_path,
+        f"#!/bin/sh\nexec {shlex.quote(exe)} {shlex.quote(str(shim_py))} \"$@\"\n",
+        mode=0o755,
+    )
     return shim_path
 
 
@@ -856,9 +1188,18 @@ def _preflight_plugin_root(plugin_root: Path) -> None:
         "skills/core/scripts/record_access.R",
         "skills/core/scripts/mycelium_helper.py",
     ):
-        p = plugin_root / rel
-        if p.is_symlink() or not p.is_file():
-            raise ValueError(f"Plugin root {plugin_root} is missing required regular file {rel}")
+        cur = plugin_root
+        parts = Path(rel).parts
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            if os.path.islink(cur):
+                raise ValueError(f"Plugin root {plugin_root} has symlink component for {rel}: {cur}")
+            if idx < len(parts) - 1:
+                if not cur.is_dir():
+                    raise ValueError(f"Plugin root {plugin_root} is missing directory {cur}")
+            else:
+                if not os.path.lexists(cur) or not stat.S_ISREG(cur.lstat().st_mode):
+                    raise ValueError(f"Plugin root {plugin_root} is missing required regular file {rel}")
 
 
 def _run_checked(argv: list[str], *, cwd: Path | None = None, env: dict[str, str], step: str) -> None:
@@ -873,6 +1214,37 @@ def _run_checked(argv: list[str], *, cwd: Path | None = None, env: dict[str, str
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"snakemake_r_canary setup step {step!r} failed (rc={proc.returncode}): {detail}")
+
+
+def _publish_staged_into_existing_dir(stage_dir: Path, raw_target: Path, target: Path) -> None:
+    """Publish staged entries into an existing empty directory while preserving its inode & mode."""
+    if raw_target.is_symlink():
+        raise ValueError(f"Target became a symlink during setup: {raw_target}")
+    if not target.is_dir():
+        raise ValueError(f"Target directory disappeared during setup: {target}")
+    if any(target.iterdir()):
+        raise ValueError(f"Target directory became non-empty during setup: {target}")
+
+    entries = sorted(stage_dir.iterdir(), key=lambda p: p.name)
+    moved: list[Path] = []
+    try:
+        for entry in entries:
+            dest = target / entry.name
+            if os.path.lexists(dest):
+                raise ValueError(f"Concurrent path appeared in target directory during setup: {dest}")
+            os.rename(entry, dest)
+            moved.append(dest)
+    except BaseException:
+        for dest in reversed(moved):
+            try:
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest, ignore_errors=True)
+                elif os.path.lexists(dest):
+                    dest.unlink()
+            except OSError:
+                pass
+        raise
+    stage_dir.rmdir()
 
 
 def create_snakemake_r_canary_repo(
@@ -894,6 +1266,7 @@ def create_snakemake_r_canary_repo(
 
     resolved_plugin = Path(plugin_root).expanduser().resolve() if plugin_root is not None else REPO_ROOT
     _preflight_plugin_root(resolved_plugin)
+    plugin_scripts = resolved_plugin / "skills" / "core" / "scripts"
     target.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".mycelium-canary-r-stage-", dir=str(target.parent))).resolve()
 
@@ -915,7 +1288,7 @@ def create_snakemake_r_canary_repo(
                 _run_checked(["git", "-C", str(stage_dir), "config", key, val], env=git_env, step=f"git config {key}")
 
             _run_checked(
-                [sys.executable, str(SCRIPTS_DIR / "init_repo.py"), "--target-dir", str(stage_dir)],
+                [sys.executable, str(plugin_scripts / "init_repo.py"), "--target-dir", str(stage_dir)],
                 env=git_env,
                 step="init_repo",
             )
@@ -936,7 +1309,7 @@ def create_snakemake_r_canary_repo(
             _run_checked(
                 [
                     sys.executable,
-                    str(SCRIPTS_DIR / "setup_workflow.py"),
+                    str(plugin_scripts / "setup_workflow.py"),
                     "--target-dir",
                     str(stage_dir),
                     "choose",
@@ -966,6 +1339,7 @@ def create_snakemake_r_canary_repo(
             (analysis / "scripts").mkdir(parents=True, exist_ok=True)
             (analysis / "outputs").mkdir(parents=True, exist_ok=True)
             (analysis / "outputs" / ".gitignore").write_text(
+                "/*.lock\n"
                 "/qc_clean.csv\n"
                 "/train.csv\n"
                 "/test.csv\n"
@@ -1025,15 +1399,16 @@ def create_snakemake_r_canary_repo(
                 )
 
             if existed_before:
+                _publish_staged_into_existing_dir(stage_dir, raw_target, target)
+            else:
+                if os.path.lexists(target):
+                    raise ValueError(f"Target path appeared during setup: {target}")
                 try:
-                    target.rmdir()
+                    os.rename(stage_dir, target)
                 except OSError as exc:
-                    raise ValueError(f"Target directory became non-empty during setup: {target}") from exc
-            elif target.exists():
-                raise ValueError(f"Target path appeared during setup: {target}")
-            os.rename(stage_dir, target)
-    except Exception:
-        if stage_dir.exists():
+                    raise ValueError(f"Failed to publish canary repo to {target}: {exc}") from exc
+    except BaseException:
+        if os.path.lexists(stage_dir):
             shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
@@ -1045,17 +1420,23 @@ def canary_r_prompt(repo_dir: Path) -> str:
     return (
         f"You are running a full Mycelium + BioLean R/Snakemake smoke test in `{repo_dir}`.\n"
         "Use `python3 .mycelium/helper.py <helper>` for all Mycelium CLI helpers.\n"
-        "1. Run `snakemake --cores 1` as an isolated command, then run "
+        "Turn 1 (execute workflow, checks, sealed review, and flush lineage on Stop):\n"
+        "1. Run `snakemake --cores 1` as an isolated single command, then run "
         "`python3 .mycelium/helper.py export_declared_steps --root . snakemake`.\n"
         "2. Verify `check_md_report analysis/canary_r/REPORT.md --check-sources`, "
         "`dataset_source_check check --repo . --strict analysis/canary_r/REPORT.md`, and "
         "`claim_ledger sync-declared-deps --write` -> `run-checks --write` -> "
-        "`verify --provenance-mode advisory --check-mode required` (strict mode upgrades to "
-        "`verified` once Stop flushes the session lineage manifest).\n"
-        "3. Run `Rscript analysis/canary_r/scripts/03_postcheck.R`, then complete a clean review + "
-        "sidecar seal + `ingest-review --clear C1 --write` + `gate-crystallize C1`.\n"
+        "`verify --provenance-mode advisory --check-mode required` (strict provenance requires "
+        "the Stop hook to flush the session lineage manifest for Snakemake's `at-export` outputs).\n"
+        "3. Run `claim_ledger plan-review --analysis-dir analysis/canary_r --write`, write a clean "
+        "review + sidecar and seal it with `validate_review_report --seal-sidecar <review-path>`, "
+        "then run `Rscript analysis/canary_r/scripts/03_postcheck.R`.\n"
         "4. Record a brief learning via `python3 .mycelium/helper.py record_living_entry`, update "
-        "`LOG_REGISTRY.md`, write the five-section handoff, and finish cleanly."
+        "`LOG_REGISTRY.md` via `upsert_registry_row`, write the five-section handoff, and finish Turn 1.\n"
+        "Turn 2 / post-Stop check (once Stop has flushed `.living/log/data-lineage/`):\n"
+        "5. Run `claim_ledger verify --provenance-mode strict --check-mode required`, "
+        "`claim_ledger ingest-review --require-sidecar --full --clear C1 --write <review-path>`, "
+        "and `claim_ledger gate-crystallize C1`."
     )
 
 

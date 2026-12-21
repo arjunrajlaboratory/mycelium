@@ -104,6 +104,7 @@ record_ids <- function(name, ids, axis, role, source = NULL, namespace = NULL,
   }
   if (isTRUE(ordered)) args <- c(args, "--ordered")
   python <- Sys.getenv("MYCELIUM_PYTHON", "python3")
+  if (!nzchar(python)) python <- "python3"
   .mycelium_run_python_pipe(python, args, payload_lines, "record_ids", "\"id_set_sha256\"",
                             "wrote no record")
 }
@@ -137,6 +138,7 @@ record_disjoint <- function(left_name, left_ids, right_name, right_ids, axis,
             "--computed-at", shQuote(.mycelium_computed_at(state, project)),
             "--run-pid", Sys.getpid(), "--run-started-at", shQuote(state$started_at))
   python <- Sys.getenv("MYCELIUM_PYTHON", "python3")
+  if (!nzchar(python)) python <- "python3"
   .mycelium_run_python_pipe(python, args, payload_lines, "record_disjoint",
                             "\"overlap_count\"", "wrote no attestation")
 }

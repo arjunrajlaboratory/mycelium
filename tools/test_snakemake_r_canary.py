@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +26,20 @@ import canary_repo  # noqa: E402
 import snakemake_r_canary  # noqa: E402
 
 _HAS_RSCRIPT = shutil.which("Rscript") is not None
+_REQUIRE_R = os.environ.get("MYCELIUM_REQUIRE_R") == "1"
+
+_R_ENV_STRIP_KEYS = (
+    "MYCELIUM_REGISTER_VALUE",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    "R_ENVIRON",
+    "R_ENVIRON_USER",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_LIBS_SITE",
+    "SNAKEMAKE_PROFILE",
+    "XDG_CONFIG_HOME",
+)
 
 
 def _clean_env_with_snakemake_shim(shim_bin: Path, home_dir: Path) -> dict[str, str]:
@@ -35,17 +51,29 @@ def _clean_env_with_snakemake_shim(shim_bin: Path, home_dir: Path) -> dict[str, 
             mode=0o755,
         )
     env = canary_repo._isolated_git_env(home_dir)
+    for key in _R_ENV_STRIP_KEYS:
+        env.pop(key, None)
     base_path = env.get("PATH", "")
     env["PATH"] = os.pathsep.join([str(shim_bin), *([base_path] if base_path else [])])
     env["MYCELIUM_PYTHON"] = sys.executable
     return env
 
 
-@pytest.mark.skipif(not _HAS_RSCRIPT, reason="R is not installed")
+def _fit_table_entry(verify_doc: dict) -> dict:
+    tables = verify_doc["provenance"]["claims"]["C1"]["tables"]
+    matches = [t for t in tables if t.get("table") == "analysis/canary_r/outputs/fit_summary.json"]
+    assert len(matches) == 1, tables
+    return matches[0]
+
+
+@pytest.mark.skipif(not _HAS_RSCRIPT and not _REQUIRE_R, reason="R is not installed")
 def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_path: Path) -> None:
-    """Real Rscript + offline Snakemake shim must run 01_qc.R & 02_fit.R (calling real
-    record_access.R), export schema-valid Snakemake declared steps, pass BioLean checks,
-    and surface upstream QC tampering cleanly."""
+    """Real Rscript + offline Snakemake shim must run params-driven 01_qc.R & 02_fit.R
+    (calling real record_access.R), export real Snakemake 9 schema-valid declared steps,
+    pass BioLean checks, and detect unconfounded upstream input drift in claim_ledger verify."""
+    if not _HAS_RSCRIPT:
+        pytest.fail("Rscript is required when MYCELIUM_REQUIRE_R=1")
+
     repo = snakemake_r_canary.create_snakemake_r_canary_repo(tmp_path / "canary-r", plugin_root=REPO_ROOT)
     shim_bin = tmp_path / "shim"
     snakemake_r_canary.make_snakemake_shim(shim_bin)
@@ -69,25 +97,6 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
     for cmd in (
         ["snakemake", "--cores", "1"],
         [sys.executable, str(repo / ".mycelium" / "helper.py"), "export_declared_steps", "--root", ".", "snakemake"],
-        [
-            sys.executable,
-            str(repo / ".mycelium" / "helper.py"),
-            "check_md_report",
-            "analysis/canary_r/REPORT.md",
-            "--check-sources",
-            "--json",
-        ],
-        [
-            sys.executable,
-            str(repo / ".mycelium" / "helper.py"),
-            "dataset_source_check",
-            "check",
-            "--repo",
-            ".",
-            "--strict",
-            "--json",
-            "analysis/canary_r/REPORT.md",
-        ],
         [sys.executable, str(repo / ".mycelium" / "helper.py"), "claim_ledger", "sync-declared-deps", "--write"],
         [
             sys.executable,
@@ -102,7 +111,62 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
         proc = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, check=False)
         assert proc.returncode == 0, (cmd, proc.stdout, proc.stderr)
 
-    # Validate exported Snakemake declared-steps records against provenance-schema.json.
+    # Registration lock files (*.lock) must be gitignored and never pollute git status.
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ".lock" not in status.stdout, status.stdout
+
+    # Parse and assert check_md_report and dataset_source_check JSON outputs explicitly.
+    md_proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo / ".mycelium" / "helper.py"),
+            "check_md_report",
+            "analysis/canary_r/REPORT.md",
+            "--check-sources",
+            "--json",
+        ],
+        cwd=str(repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert md_proc.returncode == 0, md_proc.stdout + md_proc.stderr
+    md_json = json.loads(md_proc.stdout)
+    assert md_json["summary"]["checked_spans"] == 6, md_json
+    assert md_json["findings"] == [], md_json
+
+    src_proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo / ".mycelium" / "helper.py"),
+            "dataset_source_check",
+            "check",
+            "--repo",
+            ".",
+            "--strict",
+            "--json",
+            "analysis/canary_r/REPORT.md",
+        ],
+        cwd=str(repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert src_proc.returncode == 0, src_proc.stdout + src_proc.stderr
+    src_json = json.loads(src_proc.stdout)
+    assert src_json["passed"] is True, src_json
+    assert src_json["source_files"] == ["data/metadata/synthetic_cohort_r/source.json"], src_json
+
+    # Validate exported Snakemake declared-steps records against provenance-schema.json (real Snakemake 9 shape:
+    # workflow_file is null because real Snakemake 9 metadata does not emit a "snakefile" field).
     decl_dir = repo / ".living" / "log" / "declared-steps" / "snakemake"
     decl_files = sorted(decl_dir.glob("*.json"))
     assert {p.stem for p in decl_files} == {"canary_r_qc", "canary_r_fit"}, decl_files
@@ -123,7 +187,7 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
         assert doc["tool"] == "snakemake"
         assert len(doc["steps"]) == 1
         step = doc["steps"][0]
-        assert step["workflow_file"] == "Snakefile"
+        assert step["workflow_file"] is None, step
         assert all(inp["hash_status"] == "matches-run" for inp in step["inputs"]), step["inputs"]
 
     # Confirm real record_access.R wrote canonical access.json with disjoint train/test attestation.
@@ -133,6 +197,100 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
     assert rec_names["train_cells"]["distinct"] == 40
     assert rec_names["test_cells"]["distinct"] == 20
     assert acc["disjoint"][0]["overlap_count"] == 0
+
+    # Clean claim_ledger verify (without session manifest): declared_at_export (no contradictions),
+    # and all value/markdown/access/metadata bindings verified.
+    clean_verify = subprocess.run(
+        [
+            sys.executable,
+            str(repo / ".mycelium" / "helper.py"),
+            "claim_ledger",
+            "verify",
+            "--provenance-mode",
+            "strict",
+            "--check-mode",
+            "required",
+            "--json",
+        ],
+        cwd=str(repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_verify.returncode == 1, clean_verify.stdout + clean_verify.stderr
+    clean_doc = json.loads(clean_verify.stdout)
+    clean_c1 = clean_doc["provenance"]["claims"]["C1"]
+    assert clean_c1["contradictions"] == [], clean_c1
+    fit_entry = _fit_table_entry(clean_doc)
+    assert fit_entry["status"] == "unverified" and fit_entry["code"] == "declared_at_export", fit_entry
+    for bucket in ("value_bindings", "markdown_bindings", "access_bindings", "metadata_bindings"):
+        assert clean_c1[bucket] and all(b.get("status") == "verified" for b in clean_c1[bucket]), (
+            bucket,
+            clean_c1[bucket],
+        )
+
+    # Verify 02_fit.R handles an explicitly empty MYCELIUM_PYTHON="" cleanly via PATH python3.
+    empty_py_env = dict(env)
+    empty_py_env["MYCELIUM_PYTHON"] = ""
+    empty_py_proc = subprocess.run(
+        ["Rscript", "analysis/canary_r/scripts/02_fit.R"],
+        cwd=str(repo),
+        env=empty_py_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert empty_py_proc.returncode == 0, empty_py_proc.stdout + empty_py_proc.stderr
+
+    # Verify params.yaml genuinely drives 01_qc.R and 02_fit.R (cannot silently certify drifted config).
+    params_path = repo / "analysis" / "canary_r" / "params.yaml"
+    orig_params = params_path.read_text(encoding="utf-8")
+    try:
+        # 1) Raising min_rows above 60 must fail 01_qc.R.
+        params_path.write_text(orig_params.replace("min_rows: 30", "min_rows: 100"), encoding="utf-8")
+        p_min = subprocess.run(["snakemake", "--cores", "1"], cwd=str(repo), env=env, capture_output=True, text=True)
+        assert p_min.returncode != 0 and "min_rows=100" in p_min.stderr, p_min.stderr
+
+        # 2) Unsupported covariate must fail 02_fit.R.
+        params_path.write_text(orig_params.replace("- batch", "- bogus_cov"), encoding="utf-8")
+        p_cov = subprocess.run(["snakemake", "--cores", "1"], cwd=str(repo), env=env, capture_output=True, text=True)
+        assert p_cov.returncode != 0 and "Unsupported model.covariates" in p_cov.stderr, p_cov.stderr
+
+        # 3) Changing alpha to 0.01 must propagate into fit_summary.json and pass test_canary_r_checks.py.
+        params_path.write_text(orig_params.replace("alpha: 0.05", "alpha: 0.01"), encoding="utf-8")
+        p_alpha = subprocess.run(["snakemake", "--cores", "1"], cwd=str(repo), env=env, capture_output=True, text=True)
+        assert p_alpha.returncode == 0, p_alpha.stdout + p_alpha.stderr
+        fit_alpha = json.loads((repo / "analysis" / "canary_r" / "outputs" / "fit_summary.json").read_text(encoding="utf-8"))
+        assert abs(fit_alpha["alpha"] - 0.01) < 1e-12, fit_alpha
+        chk = subprocess.run(
+            [sys.executable, "analysis/canary_r/scripts/test_canary_r_checks.py"],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk.returncode == 0, chk.stdout + chk.stderr
+    finally:
+        params_path.write_text(orig_params, encoding="utf-8")
+
+    # Restore clean run and re-export declared steps + run-checks.
+    for cmd in (
+        ["snakemake", "--cores", "1"],
+        [sys.executable, str(repo / ".mycelium" / "helper.py"), "export_declared_steps", "--root", ".", "snakemake"],
+        [
+            sys.executable,
+            str(repo / ".mycelium" / "helper.py"),
+            "claim_ledger",
+            "run-checks",
+            "--python",
+            sys.executable,
+            "--write",
+        ],
+    ):
+        proc = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (cmd, proc.stdout, proc.stderr)
 
     # Verify standalone 03_postcheck.R runs cleanly under real Rscript.
     pc = subprocess.run(
@@ -147,9 +305,38 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
     pc_text = (repo / "analysis" / "canary_r" / "outputs" / "postcheck.csv").read_text(encoding="utf-8")
     assert "TRUE,20,1.5,TRUE" in pc_text, pc_text
 
-    # Tampering upstream qc_clean.csv after the Snakemake run MUST trigger contradiction in claim_ledger verify!
-    qc_csv = repo / "analysis" / "canary_r" / "outputs" / "qc_clean.csv"
-    qc_csv.write_text(qc_csv.read_text(encoding="utf-8") + "# tampered\n", encoding="utf-8")
+    # Tampering upstream qc_summary.json (an input of canary_r_fit NOT in access.json) MUST trigger
+    # declared_input_drifted contradiction on fit_summary.json BOTH before and after re-exporting!
+    qc_summary = repo / "analysis" / "canary_r" / "outputs" / "qc_summary.json"
+    qc_summary.write_text(qc_summary.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+    pre_reexport_verify = subprocess.run(
+        [
+            sys.executable,
+            str(repo / ".mycelium" / "helper.py"),
+            "claim_ledger",
+            "verify",
+            "--provenance-mode",
+            "strict",
+            "--check-mode",
+            "required",
+            "--json",
+        ],
+        cwd=str(repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pre_reexport_verify.returncode != 0, pre_reexport_verify.stdout + pre_reexport_verify.stderr
+    pre_doc = json.loads(pre_reexport_verify.stdout)
+    pre_c1 = pre_doc["provenance"]["claims"]["C1"]
+    assert all(b.get("status") == "verified" for b in pre_c1["access_bindings"]), pre_c1["access_bindings"]
+    pre_fit = _fit_table_entry(pre_doc)
+    assert pre_fit["status"] == "contradiction", pre_fit
+    assert pre_fit["code"] == "declared_input_drifted", pre_fit
+    assert "qc_summary.json" in str(pre_fit.get("message", "")), pre_fit
+
     subprocess.run(
         [sys.executable, str(repo / ".mycelium" / "helper.py"), "export_declared_steps", "--root", ".", "snakemake"],
         cwd=str(repo),
@@ -159,8 +346,32 @@ def test_snakemake_r_canary_runs_real_r_exports_steps_and_detects_tamper(tmp_pat
         text=True,
     )
     fit_decl = json.loads((decl_dir / "canary_r_fit.json").read_text(encoding="utf-8"))
-    qc_in = next(i for i in fit_decl["steps"][0]["inputs"] if i["path"] == "analysis/canary_r/outputs/qc_clean.csv")
+    qc_in = next(
+        i for i in fit_decl["steps"][0]["inputs"] if i["path"] == "analysis/canary_r/outputs/qc_summary.json"
+    )
     assert qc_in["hash_status"] == "changed-since-run", qc_in
+
+    post_reexport_verify = subprocess.run(
+        [
+            sys.executable,
+            str(repo / ".mycelium" / "helper.py"),
+            "claim_ledger",
+            "verify",
+            "--provenance-mode",
+            "strict",
+            "--check-mode",
+            "required",
+            "--json",
+        ],
+        cwd=str(repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert post_reexport_verify.returncode != 0
+    post_fit = _fit_table_entry(json.loads(post_reexport_verify.stdout))
+    assert post_fit["status"] == "contradiction" and post_fit["code"] == "declared_input_drifted", post_fit
 
 
 def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
@@ -169,33 +380,109 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
     """Pure-Python security and failure-boundary tests for the Snakemake shim and repo generator."""
     shim_bin = tmp_path / "shim"
     shim = snakemake_r_canary.make_snakemake_shim(shim_bin)
+    assert (shim_bin / "_snakemake_shim.py").is_file()
+    assert shlex.quote(sys.executable) in shim.read_text(encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
     env = _clean_env_with_snakemake_shim(shim_bin, home)
 
-    # Refuses overwriting existing shim path.
+    # Refuses overwriting existing shim path and refuses symlinked or non-directory shim_bin.
     with pytest.raises(ValueError, match="existing snakemake shim"):
         snakemake_r_canary.make_snakemake_shim(shim_bin)
+    real_dir = tmp_path / "real-bin"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link-bin"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink directory"):
+        snakemake_r_canary.make_snakemake_shim(link_dir)
+    assert list(real_dir.iterdir()) == []
+    file_bin = tmp_path / "file-bin"
+    file_bin.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-directory"):
+        snakemake_r_canary.make_snakemake_shim(file_bin)
 
-    # 1. Dependency order + stale output removal on rule failure.
+    # 1. --version and --dry-run, plus malformed flag refusal BEFORE touching disk.
+    ver = subprocess.run([str(shim), "--version"], cwd=str(tmp_path), env=env, capture_output=True, text=True)
+    assert ver.returncode == 0 and "9.0.0-canary-shim" in ver.stdout
+    ver_bad = subprocess.run([str(shim), "--version", "all"], cwd=str(tmp_path), env=env, capture_output=True, text=True)
+    assert ver_bad.returncode == 2
+
     work = tmp_path / "work"
     work.mkdir()
     (work / "in.txt").write_text("hello\n", encoding="utf-8")
     (work / "b.txt").write_text("stale\n", encoding="utf-8")
     (work / "Snakefile").write_text(
-        'rule all:\n    input:\n        "b.txt",\n\n'
+        'rule all: # aggregate\n    input:\n        "b.txt", # output\n\n'
         'rule second:\n    input:\n        "a.txt",\n    output:\n        "b.txt",\n'
         '    shell:\n        "exit 1"\n\n'
         'rule first:\n    input:\n        "in.txt",\n    output:\n        "a.txt",\n'
         '    shell:\n        "cp in.txt a.txt"\n',
         encoding="utf-8",
     )
+    for bad_args in (
+        ["--cores", "--dry-run"],
+        ["-configfile"],
+        ["-c0"],
+        ["--cores=abc"],
+        ["--snakefile="],
+        ["--directory="],
+    ):
+        p_bad = subprocess.run([str(shim), *bad_args], cwd=str(work), env=env, capture_output=True, text=True)
+        assert p_bad.returncode == 2, (bad_args, p_bad.returncode, p_bad.stderr)
+        assert (work / "b.txt").read_text(encoding="utf-8") == "stale\n"
+        assert not (work / "a.txt").exists()
+
+    p_dry = subprocess.run([str(shim), "-n", "--cores", "1"], cwd=str(work), env=env, capture_output=True, text=True)
+    assert p_dry.returncode == 0, p_dry.stderr
+    assert (work / "b.txt").read_text(encoding="utf-8") == "stale\n"
+    assert not (work / "a.txt").exists()
+
+    # Real run executes first then fails in second, unlinking stale b.txt.
     proc = subprocess.run([str(shim), "--cores", "1"], cwd=str(work), env=env, capture_output=True, text=True)
     assert proc.returncode == 1
     assert (work / "a.txt").read_text(encoding="utf-8") == "hello\n"
     assert not (work / "b.txt").exists(), "Stale output must be unlinked before failed rule"
 
-    # 2. Cycle detection fails cleanly before executing any rule.
+    # 2. Default target matches Snakemake (first declared rule only, NOT later rules or later `rule all`).
+    dflt = tmp_path / "dflt"
+    dflt.mkdir()
+    (dflt / "Snakefile").write_text(
+        'rule first:\n    output:\n        "first.txt",\n    shell:\n        "echo 1 > first.txt"\n\n'
+        'rule all:\n    input:\n        "other.txt",\n\n'
+        'rule other:\n    output:\n        "other.txt",\n    shell:\n        "echo 2 > other.txt"\n',
+        encoding="utf-8",
+    )
+    p_dflt = subprocess.run([str(shim), "--cores", "1"], cwd=str(dflt), env=env, capture_output=True, text=True)
+    assert p_dflt.returncode == 0, p_dflt.stderr
+    assert (dflt / "first.txt").is_file()
+    assert not (dflt / "other.txt").exists()
+
+    # 3. Missing unproduced input on shell-less aggregate rule (`rule all`) fails before execution.
+    agg = tmp_path / "agg"
+    agg.mkdir()
+    (agg / "Snakefile").write_text(
+        'rule all:\n    input:\n        "produced.txt",\n        "missing_file.txt",\n\n'
+        'rule prod:\n    output:\n        "produced.txt",\n    shell:\n        "echo ok > produced.txt"\n',
+        encoding="utf-8",
+    )
+    p_agg = subprocess.run([str(shim), "--cores", "1"], cwd=str(agg), env=env, capture_output=True, text=True)
+    assert p_agg.returncode != 0 and "missing_file.txt" in p_agg.stderr
+    assert not (agg / "produced.txt").exists()
+
+    # 4. Partial multi-output rule publishes ZERO completion metadata (cannot be exported as completed step).
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "Snakefile").write_text(
+        'rule two_out:\n    output:\n        "o1.txt",\n        "o2.txt",\n'
+        '    shell:\n        "echo one > o1.txt"\n',
+        encoding="utf-8",
+    )
+    p_part = subprocess.run([str(shim), "--cores", "1"], cwd=str(partial), env=env, capture_output=True, text=True)
+    assert p_part.returncode != 0 and "o2.txt" in p_part.stderr
+    meta_dir = partial / ".snakemake" / "metadata"
+    assert not meta_dir.exists() or list(meta_dir.iterdir()) == []
+
+    # 5. Cycle detection fails cleanly before executing any rule.
     cyc = tmp_path / "cyc"
     cyc.mkdir()
     (cyc / "Snakefile").write_text(
@@ -206,17 +493,32 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
     p_cyc = subprocess.run([str(shim), "r1"], cwd=str(cyc), env=env, capture_output=True, text=True)
     assert p_cyc.returncode != 0 and "cycle" in p_cyc.stderr.lower()
 
-    # 3. Escaping output path, symlinked output, and directory output are all refused before unlinking.
-    esc = tmp_path / "esc"
-    esc.mkdir()
+    # 6. Path security: escaping output, link/../a traversal, symlinked output, directory output, FIFO output,
+    #    symlinked --directory, symlinked --snakefile, symlinked metadata file, and mid-run metadata dir symlink.
     outside = tmp_path / "outside.txt"
     outside.write_text("keep\n", encoding="utf-8")
+
+    esc = tmp_path / "esc"
+    esc.mkdir()
     (esc / "Snakefile").write_text(
         'rule bad:\n    output:\n        "../outside.txt",\n    shell:\n        "echo x > ../outside.txt"\n',
         encoding="utf-8",
     )
     p_esc = subprocess.run([str(shim), "bad"], cwd=str(esc), env=env, capture_output=True, text=True)
     assert p_esc.returncode != 0 and outside.read_text(encoding="utf-8") == "keep\n"
+
+    trav = tmp_path / "trav"
+    trav.mkdir()
+    other_dir = tmp_path / "other-dir"
+    other_dir.mkdir()
+    (trav / "a.txt").write_text("local-keep\n", encoding="utf-8")
+    (trav / "link").symlink_to(other_dir)
+    (trav / "Snakefile").write_text(
+        'rule bad:\n    output:\n        "link/../a.txt",\n    shell:\n        "echo x > a.txt"\n',
+        encoding="utf-8",
+    )
+    p_trav = subprocess.run([str(shim), "bad"], cwd=str(trav), env=env, capture_output=True, text=True)
+    assert p_trav.returncode != 0 and (trav / "a.txt").read_text(encoding="utf-8") == "local-keep\n"
 
     sym = tmp_path / "sym"
     sym.mkdir()
@@ -235,15 +537,131 @@ def test_snakemake_shim_containment_stale_outputs_cycles_and_staging_safety(
         encoding="utf-8",
     )
     p_dir = subprocess.run([str(shim), "bad"], cwd=str(dir_out), env=env, capture_output=True, text=True)
-    assert p_dir.returncode != 0 and "Directory outputs" in p_dir.stderr
+    assert p_dir.returncode != 0 and "Directory output" in p_dir.stderr
 
-    # 4. Generator preflight & staging-directory failure boundary: never touch unrelated concurrent files!
+    fifo_dir = tmp_path / "fifodir"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "pipe.out")
+    (fifo_dir / "Snakefile").write_text(
+        'rule bad:\n    output:\n        "pipe.out",\n    shell:\n        "true"\n',
+        encoding="utf-8",
+    )
+    p_fifo = subprocess.run([str(shim), "bad"], cwd=str(fifo_dir), env=env, capture_output=True, text=True)
+    assert p_fifo.returncode != 0 and "Non-regular output" in p_fifo.stderr
+    assert stat.S_ISFIFO((fifo_dir / "pipe.out").lstat().st_mode)
+
+    # Linked --directory and linked --snakefile refused before touching anything.
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "out.txt").write_text("victim-keep\n", encoding="utf-8")
+    (victim / "evil.smk").write_text(
+        'rule bad:\n    output:\n        "out.txt",\n    shell:\n        "echo hacked > out.txt"\n',
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    (caller / "run").symlink_to(victim)
+    (caller / "Snakefile").symlink_to(victim / "evil.smk")
+    p_lsf = subprocess.run([str(shim), "--cores", "1"], cwd=str(caller), env=env, capture_output=True, text=True)
+    assert p_lsf.returncode != 0 and "symlink" in p_lsf.stderr.lower()
+    (caller / "Snakefile").unlink()
+    (caller / "Snakefile").write_text(
+        'rule bad:\n    output:\n        "out.txt",\n    shell:\n        "echo hacked > out.txt"\n',
+        encoding="utf-8",
+    )
+    p_ldir = subprocess.run(
+        [str(shim), "-d", "run", "--cores", "1"], cwd=str(caller), env=env, capture_output=True, text=True
+    )
+    assert p_ldir.returncode != 0 and "symlink" in p_ldir.stderr.lower()
+    assert (victim / "out.txt").read_text(encoding="utf-8") == "victim-keep\n"
+
+    # Symlink at metadata destination rejected in preflight BEFORE unlinking stale output.
+    meta_link_dir = tmp_path / "metalink"
+    (meta_link_dir / ".snakemake" / "metadata").mkdir(parents=True)
+    (meta_link_dir / "out.txt").write_text("stale-keep\n", encoding="utf-8")
+    b64_out = base64.urlsafe_b64encode(b"out.txt").decode("ascii")
+    (meta_link_dir / ".snakemake" / "metadata" / b64_out).symlink_to(outside)
+    (meta_link_dir / "Snakefile").write_text(
+        'rule r:\n    output:\n        "out.txt",\n    shell:\n        "echo new > out.txt"\n',
+        encoding="utf-8",
+    )
+    p_ml = subprocess.run([str(shim), "--cores", "1"], cwd=str(meta_link_dir), env=env, capture_output=True, text=True)
+    assert p_ml.returncode != 0 and "symlink" in p_ml.stderr.lower()
+    assert (meta_link_dir / "out.txt").read_text(encoding="utf-8") == "stale-keep\n"
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+    # Stage 1 replacing .snakemake/metadata with a symlink dir is caught before publishing outside.
+    mid_link = tmp_path / "midlink"
+    mid_link.mkdir()
+    outside_meta = tmp_path / "outside-meta"
+    outside_meta.mkdir()
+    (mid_link / "Snakefile").write_text(
+        'rule r1:\n    output:\n        "a.txt",\n'
+        f'    shell:\n        "echo a > a.txt && rm -rf .snakemake/metadata && ln -s {outside_meta} .snakemake/metadata"\n',
+        encoding="utf-8",
+    )
+    p_mid = subprocess.run([str(shim), "--cores", "1"], cwd=str(mid_link), env=env, capture_output=True, text=True)
+    assert p_mid.returncode != 0 and "symlink" in p_mid.stderr.lower()
+    assert list(outside_meta.iterdir()) == []
+
+    # Snakefile syntax errors / unsupported directives / duplicate shell / output-without-shell fail cleanly (no traceback).
+    for label, sf_body in (
+        ("named_input", 'rule r:\n    input:\n        a="x.txt",\n    shell:\n        "true"\n'),
+        ("dup_shell", 'rule r:\n    shell:\n        "true"\n        "true"\n'),
+        ("out_no_shell", 'rule r:\n    output:\n        "x.txt",\n'),
+        ("bad_syntax", 'rule r:\n    shell:\n        "unterminated\n'),
+    ):
+        bad_sf = tmp_path / f"sf-{label}"
+        bad_sf.mkdir()
+        (bad_sf / "Snakefile").write_text(sf_body, encoding="utf-8")
+        p_sf = subprocess.run([str(shim), "--cores", "1"], cwd=str(bad_sf), env=env, capture_output=True, text=True)
+        assert p_sf.returncode != 0 and "Traceback" not in p_sf.stderr, (label, p_sf.stderr)
+
+    # 7. Generator preflight, `--target-dir .` preservation, and staging-directory failure boundary.
     empty_dir = tmp_path / "existing-empty"
-    empty_dir.mkdir()
+    empty_dir.mkdir(mode=0o755)
+    orig_mode = stat.S_IMODE(empty_dir.stat().st_mode)
+    orig_ino = empty_dir.stat().st_ino
     with pytest.raises(ValueError, match="Invalid Mycelium plugin root"):
         snakemake_r_canary.create_snakemake_r_canary_repo(empty_dir, plugin_root=tmp_path / "missing-plugin")
     assert list(empty_dir.iterdir()) == []
 
+    # `--target-dir .` inside an existing empty directory MUST preserve inode, permissions, and caller cwd!
+    dot_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import os, sys; sys.path.insert(0, {str(TOOLS_DIR)!r}); "
+                "import snakemake_r_canary as m; "
+                "m.create_snakemake_r_canary_repo(os.curdir); "
+                "assert os.getcwd(); "
+                "assert os.path.isfile('Snakefile')"
+            ),
+        ],
+        cwd=str(empty_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dot_proc.returncode == 0, dot_proc.stdout + dot_proc.stderr
+    assert empty_dir.stat().st_ino == orig_ino
+    assert stat.S_IMODE(empty_dir.stat().st_mode) == orig_mode
+    assert (empty_dir / "Snakefile").is_file()
+
+    # Refuses non-empty, symlink, and file targets.
+    with pytest.raises(ValueError, match="non-empty"):
+        snakemake_r_canary.create_snakemake_r_canary_repo(empty_dir, plugin_root=REPO_ROOT)
+    sym_target = tmp_path / "sym-target"
+    sym_target.symlink_to(tmp_path / "sym-dest")
+    with pytest.raises(ValueError, match="symlink target"):
+        snakemake_r_canary.create_snakemake_r_canary_repo(sym_target, plugin_root=REPO_ROOT)
+    file_target = tmp_path / "file-target"
+    file_target.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-directory target"):
+        snakemake_r_canary.create_snakemake_r_canary_repo(file_target, plugin_root=REPO_ROOT)
+
+    # Staging failure boundary: concurrent files in existing empty dir remain completely untouched!
     race_dir = tmp_path / "race-dir"
     race_dir.mkdir()
     sentinel = race_dir / "keep-me.txt"
@@ -279,5 +697,9 @@ def test_snakemake_r_canary_cli_print_prompt(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Created Mycelium R + Snakemake canary repository:" in proc.stdout
     assert "export_declared_steps --root . snakemake" in proc.stdout
+    assert "plan-review" in proc.stdout
+    assert "validate_review_report --seal-sidecar" in proc.stdout
+    assert "Turn 2 / post-Stop check" in proc.stdout
+    assert proc.stdout.index("finish Turn 1") < proc.stdout.index("ingest-review --require-sidecar")
     assert (target / "Snakefile").is_file()
     assert (target / "analysis" / "canary_r" / "scripts" / "02_fit.R").is_file()
