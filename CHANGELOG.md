@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-21
+
 ### Added
 
 - **Base-R + Snakemake canary builder, offline Snakemake 9 shim, real-R Ubuntu CI
@@ -93,6 +95,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     synthetic scientific repository for fast live-host BioLean smoke runs and
     `/mycelium:lifecycle-audit` sessions.
 
+- **Evidence-first lineage step 1: verified `.mycelium/helper.py` launcher,
+  per-call Bash note sidecars, and empirical audit (`mycelium_helper.py`,
+  `session_file_changes.py`, `io_observer.py`, `mycelium-health.sh`,
+  `mycelium-post-action.sh`, `mycelium_hook_state.py`, `init_repo.py`,
+  `migrate_existing_repos.py`, `docs/plans/evidence-first-lineage.md`,
+  `docs/plans/evidence-first-audit-2026-12-19.md`, #297).**
+  - Introduces the SHA-256-verified repository-local `.mycelium/helper.py`
+    launcher and allowlisted dispatcher (auto-seeded on `init_repo.py`,
+    `migrate_existing_repos.py`, and `SessionStart`) so Mycelium's own CLI
+    helper invocations are recognized cleanly by construction without brittle
+    shell-emulation heuristics.
+  - Preserves `.living/` notes written during non-overlapping Bash calls via
+    per-call sidecar records under `.mycelium/io/notes/` (fixing Stop
+    note-ordering false blocks and eliminating inline `note_hashes` bloat in
+    `calls.ndjson`), tracks session file baselines via `session_file_changes.py`,
+    and records the empirical lineage-warning audit and architectural plan.
+
 ### Changed
 
 - **Clarify Snakemake and R strict-provenance guidance (`skills/core/references/workflow-guide.md`).**
@@ -126,6 +145,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upgrades both legacy bare and previous `$(cat .mycelium/plugin-root)` managed
   recall callouts to `python3 .mycelium/helper.py recall_lessons`.
 
+- **Skill and template guidance updated for `python3 .mycelium/helper.py`
+  (`skills/*/SKILL.md`, `skills/core/references/*.md`,
+  `skills/core/templates/MYCELIUM.md.template`, `mycelium_helper.py`, #298).**
+  Teaches `python3 .mycelium/helper.py <helper>` across Mycelium skill and
+  reference snippets (with clean fallback when the shim is absent or
+  user-owned) and expands the verified helper allowlist to cover all bundled
+  CLI helpers.
+
 ### Fixed
 
 - **Exclude redacted `<v>` / `<redacted>` placeholders from lineage manifest
@@ -134,6 +161,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remain redacted on per-action records but are no longer aggregated as bogus
   `{"path": "<v>", "sha256": null}` entries under `summary.unique_inputs`,
   `summary.unique_outputs`, or `lineage_index` read/candidate frames.
+
+- **Eliminate CI wall-clock, 2x scaling-ratio, and hook-teardown test flakes
+  (`skills/core/scripts/test_*.py`, `skills/core/hooks/test_hooks_stress.sh`,
+  `skills/core/tests/test_integration_stress.sh`, #296).** Converts sub-second
+  wall-clock checks to CPU time (`time.process_time()`) with interleaved
+  best-of-3 sampling, widens linear scaling probes from 2x to 4x, replaces
+  contended-lock wall-clock timing with a batched lock-attempt spy, and adds
+  retry-safe teardown in stress scripts so detached `SessionStart` workers
+  cannot fail green runs.
 
 ## [0.13.0] - 2026-12-19
 
