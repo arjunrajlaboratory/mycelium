@@ -879,8 +879,10 @@ untracked shell calls follow distinct lifecycles:
 - **Detached shell launches** (`nohup`, `setsid`, `disown`, `sbatch`, `qsub`,
   `bsub`, `screen -d`, `tmux new -d` / `tmux new-session -d`, or unwaited
   top-level `&` — detected via `io_observer.read_shell()` with quoted strings,
-  comments, heredocs, and `&` collected by unconditional top-level `wait` or
-  `VAR=$!` + `wait $VAR` excluded) are marked `detached` and `background` at
+  comments, heredocs, and `&` collected by a flat standalone top-level `wait`
+  or `VAR=$!` + `wait $VAR` statement excluded; chained wait expressions such
+  as `a & wait && echo done` or `a & pid=$!; wait "$pid" || rc=$?` stay
+  classified as background) are marked `detached` and `background` at
   Pre. Without a host `task_id`, they close their own journal interval at Post
   so they do not globally poison later calls as `overlap` for 24 hours, while
   still recording `background-job` gaps in the index and preserving an
@@ -965,7 +967,7 @@ cache. Exit codes: 0 answered, 1 nothing recorded, 2 bad input.
 - Seeds: `np.random.seed(N)`, `random.seed(N)`, `torch.manual_seed(N)`, `np.random.default_rng(N)`, and R `set.seed(N)`; a call inside a string literal or comment is not a seed
 - Filters are no longer scanned (see *Step settings*)
 
-**Not statically resolved (recorded as warnings)**:
+**Not statically resolved** (an unresolved-I/O warning is recorded only when **zero** inputs and outputs are detected for the script; if another call in the same script matches statically — e.g., `x <- read.csv(path_var); write.csv(x, "out.csv")` — the event stays `io_detection: "static"` with partial I/O lists and no warning, so a warning-free event does not prove every read or write was captured):
 - Generic `open(path)` reads and unlisted third-party Python/R I/O wrappers — false-positive risk too high
 - Dynamic paths (`pd.read_csv(some_var)`, `read.csv(path_var)`) — only literal paths (plus statically composed Python paths via the conservative AST repository fallback) are captured
 
@@ -973,7 +975,7 @@ cache. Exit codes: 0 answered, 1 nothing recorded, 2 bad input.
 
 - Script source larger than 100 KB is referenced by SHA but not embedded
 - Files larger than 100 MB get path + size only, no SHA
-- Per-session NDJSON observation stores (`.mycelium/io/obs/<host>/<session>.ndjson`) are always streamed line-by-line during Stop-time consolidation and skip reconciliation with a 32 MiB per-line cap and a 512 MiB total store cap (failing closed as unsafe above either bound); consolidated JSON manifests remain capped at 32 MiB
+- Per-session NDJSON observation stores (`.mycelium/io/obs/<host>/<session>.ndjson`) are always streamed line-by-line during Stop-time consolidation and skip reconciliation with a 32 MiB per-line cap and a 512 MiB total store cap (failing closed as unsafe above either bound); bounded consumers that read consolidated JSON manifests (such as `_load_observations_for_skips()` and `declared_note.note_lines()`) apply a 32 MiB read limit, though `write_manifest_atomic()` itself does not truncate serialized manifests
 - `bash_exit` is populated when the host exposes it; otherwise conditional
   branches without independent execution evidence are omitted conservatively
 - `bash_wall_s` remains `null` until a host exposes reliable wall time

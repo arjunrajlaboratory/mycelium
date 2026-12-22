@@ -165,7 +165,9 @@ and evaluates deterministically to one of five effective states:
   over ambient hook noise and verifiable same-session before `Stop`, with live
   MD5/SHA-256, intact `.dir` membership, `matches-run` inputs, and lock-bound
   `params-match` parameters — or a **Tier-2** sole isolated single-stage observed
-  write verified pre-redaction via `call_isolation: "single-stage"` by a declared
+  write — verified pre-redaction via `call_isolation: "single-stage"` when
+  command arguments are redacted, or directly parseable as a single-script
+  command when unredacted — by a declared
   transitive script whose pre-run-proven `script_sha256` matches disk, including
   Snakemake `at-export` runs after `Stop` flushes the lineage manifest; see
   `workflow-guide.md` for Snakemake 9's `workflow_file: null` and `Rscript --vanilla`
