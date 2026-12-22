@@ -161,13 +161,17 @@ and evaluates deterministically to one of five effective states:
   (`depends_on.value_files` or auto-discovered value files, matched across
   filesystem case aliases and pinned into review snapshots under opt-in
   enforcement) via `check_report_values.py`, strictly separating three verdicts:
-  `verified` (sole isolated single-stage observed write — verified pre-redaction
-  via `call_isolation: "single-stage"` when command arguments are redacted — by
-  a declared transitive script whose pre-run-proven `script_sha256`
-  (`script_sha256_origin: "pre-run-proven"`) matches disk, or tool-verified
-  Snakemake/DVC `matches-run` output whose `matches-run` inputs and lock-bound
-  `params-match` parameters still match live on disk, plus fresh linked report
-  values), `unverified` (incomplete/lossy records such as missing observation
+  `verified` (either **Tier-1** tool-verified DVC `matches-run` output — authoritative
+  over ambient hook noise and verifiable same-session before `Stop`, with live
+  MD5/SHA-256, intact `.dir` membership, `matches-run` inputs, and lock-bound
+  `params-match` parameters — or a **Tier-2** sole isolated single-stage observed
+  write — verified pre-redaction via `call_isolation: "single-stage"` when
+  command arguments are redacted, or directly parseable as a single-script
+  command when unredacted — by a declared
+  transitive script whose pre-run-proven `script_sha256` matches disk, including
+  Snakemake `at-export` runs after `Stop` flushes the lineage manifest; see
+  `workflow-guide.md` for Snakemake 9's `workflow_file: null` and `Rscript --vanilla`
+  requirements, plus fresh linked report values), `unverified` (incomplete/lossy records such as missing observation
   stores, compound/truncated/redacted-unproven shell calls, `hook-post` or
   `stop-backfill` or legacy script digests not proven pre-run,
   overlapping/background runs, or `at-export`/`declared-at-export` — never

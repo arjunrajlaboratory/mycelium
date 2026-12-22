@@ -1,9 +1,15 @@
 # Reduce shell interpretation in lineage and Stop checks
 
-**Status** Proposed for implementation. Start from the tip of `codex/evidence-first-lineage`.
-Commit `4185662` contains the immediate fixes and regression tests. This document
-specifies the next change. The first deliverable is a replay comparison with
-production behavior unchanged. Review the comparison before enabling any shortcut.
+**Status** The immediate pre-architecture package ("Step 1") shipped on `main`
+in PRs #297–#299 (`0.13.1`): the empirical audit
+([`evidence-first-audit-2026-12-19.md`](evidence-first-audit-2026-12-19.md)),
+the disposable `.mycelium/io/notes/` per-call note-hash sidecar (rejecting all
+overlaps, including same-session), and the SHA-256-verified `.mycelium/helper.py`
+launcher (`mycelium_helper.py`) are live. All four delivery steps below (1:
+baseline and shadow comparison, 2: shared reconciliation, 3: one bounded bypass,
+and 4: retiring redundant rules individually) remain proposed pending
+post-Step-1 live session measurements. *(Historical starting point for the
+original proposal: `codex/evidence-first-lineage`, commit `4185662`.)*
 
 ## Why this work matters
 
