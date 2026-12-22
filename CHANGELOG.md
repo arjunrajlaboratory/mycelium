@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Documentation sync for `0.13.0`–`0.13.1` DAG, provenance, and lineage
+  underpinnings (`docs/claim-verification.md`,
+  `skills/core/references/claim-ledger.md`,
+  `skills/core/references/data-lineage.md`,
+  `docs/plans/evidence-first-lineage.md`).**
+  - Documents Tier-1 DVC `matches-run` vs. Tier-2 Snakemake `at-export`
+    provenance precedence (including Snakemake 9 `workflow_file: null`), the
+    SHA-256-verified `.mycelium/helper.py` launcher and PostToolUse
+    `.mycelium/io/notes/` sidecar, `shell_ast.py`, Stop-time `script-unreadable`
+    skip reconciliation, Codex yielded-call rollout closing (`host-completed`),
+    detached shell-launch handling without 24h global overlap poison,
+    line-by-line NDJSON observation streaming (32 MiB per-line / 512 MiB total
+    caps), actual `R_INPUT_REGEXES`/`R_OUTPUT_REGEXES` static R I/O coverage,
+    and the `0.13.1` base-R + offline Snakemake 9 shim and seeded-trap canary
+    suites.
+  - Clarifies in `docs/plans/evidence-first-lineage.md` that the immediate
+    pre-architecture Step 1 package shipped in PRs #297–#299 while delivery
+    steps 1–4 remain proposed.
+
 ## [0.13.1] - 2026-12-21
 
 ### Added

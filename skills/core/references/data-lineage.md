@@ -69,17 +69,21 @@ leaves a minimal `data_command` record instead (see
 | File | Role |
 |------|------|
 | `skills/core/hooks/mycelium-data-tracker.sh` | PostToolUse:Bash. Per-Bash-call event capture. |
+| `skills/core/hooks/mycelium-io-observer.sh` | PreToolUse (Bash + edit tools) and PostToolUse/PostToolUseFailure (edit tools only; Bash Post runs from `mycelium-data-tracker.sh`). Invokes `io_observer.py` for stat snapshots, journal sequencing, and per-call note-hash sidecars. |
 | `skills/core/hooks/mycelium-data-lineage-stop.sh` | Internal Stop phase. Consolidates cumulative events into a manifest before lifecycle enforcement. |
 | `skills/core/hooks/mycelium-stop-check.sh` | Registered Stop command. Runs lineage consolidation synchronously, retains state when blocked, and rotates it after Stop is accepted. |
 | `skills/core/scripts/extract_data_lineage_event.py` | Per-event extractor (called by tracker hook). |
-| `skills/core/scripts/extract_data_lineage.py` | Manifest assembler (called by stop hook). |
+| `skills/core/scripts/extract_data_lineage.py` | Manifest assembler and Stop-time gap reconciler (called by stop hook). |
+| `skills/core/scripts/io_observer.py` | Bounded filesystem stat observer, monotonic call journal (`calls.ndjson`), observation store (`io/obs/`), Codex rollout completion closer, and disposable `.mycelium/io/notes/` sidecar manager. |
+| `skills/core/scripts/shell_ast.py` | Canonical zero-dependency shell tokenizer, redirection classifier, and quote-aware stage splitter (plus optional fail-closed `shfmt -tojson` AST adapter when `shfmt` is on `PATH`). |
+| `skills/core/scripts/mycelium_helper.py` | Allowlisted bundled-helper dispatcher invoked by the repository's SHA-256-verified `.mycelium/helper.py` launcher. |
 | `skills/core/scripts/export_declared_steps.py` | Translates Snakemake's or DVC's own record into declared-step records (run by the workflow, never by a hook; see the workflow guide). |
 
-Both hooks resolve their Python sibling via
+These hooks resolve their Python siblings via
 `$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/<file>.py`, so they
 work from any install location without hardcoded paths. Env-var overrides
-(`MYCELIUM_DATA_HELPER`, `MYCELIUM_DATA_EXTRACTOR`) are provided as escape
-hatches for testing.
+(`MYCELIUM_DATA_HELPER`, `MYCELIUM_DATA_EXTRACTOR`, `MYCELIUM_IO_OBSERVER`) are
+provided as escape hatches for testing.
 
 ## On-disk layout
 
@@ -88,8 +92,16 @@ UUID fallback if mycelium hasn't recorded an active session):
 
 ```
 .mycelium/
+  helper.py                                 # seeded verified launcher (`# mycelium-helper-shim:v1`) for bundled CLI helpers
   mycelium-data-events.tmp                  # NDJSON, one event per detected script
   mycelium-data-events-prev/<sid>.tmp       # archived on accepted Stop, allowlisted (20-file cap)
+  io/
+    calls.ndjson                            # monotonic Pre/Post/expire call journal
+    obs/<host>/<session>.ndjson             # per-session allowlisted filesystem observations
+    notes/<host>/<session>/<call>.json      # disposable per-call Pre reflection-hash sidecars (64 KiB cap; retired to .json.done on Post and pruned at turn end)
+    open/<host>/<session>/<call>            # lock-free open-call markers
+    pre/<host>/<session>/                   # transient Pre snapshots and published .unresolved stand-ins
+    pending-owner-dead/                     # deferred retry markers for owner-dead expired edit intervals
 .living/
   log/
     data-lineage/<sid>.json                 # consolidated manifest
@@ -97,6 +109,10 @@ UUID fallback if mycelium hasn't recorded an active session):
     declared-steps/snakemake/<rule>.json    #   one per workflow file or rule
     .data-lineage-status-<sid>.json         # status sentinel (20-file cap)
 ```
+
+**Verified helper launcher (`.mycelium/helper.py`).** `init_repo.py`, `migrate_existing_repos.py`, and `SessionStart` seed `.mycelium/helper.py`, which forwards allowlisted bundled helper names to `skills/core/scripts/mycelium_helper.py` via `.mycelium/plugin-root`. `extract_data_lineage_event.py` recognizes `python3 .mycelium/helper.py <helper> [args...]` by exact SHA-256 of `.mycelium/helper.py`, a verified `.mycelium/plugin-root`, non-symlinked launcher and target paths, modeled `cwd`, and a literal allowlisted `<helper>` name (or `--list`, `--help`, `-h`). Because the invocation uses a literal path with no shell-variable indirection, preambles that preserve a modeled `cwd` (such as `export PATH=...` or `set -eu`) cannot void it into a `script-unreadable` skip; any unmodeled `cwd` (such as `cd "$VAR"`), tampered, symlinked, dynamic, or unlisted invocation fails closed.
+
+**Per-call note-hash sidecars (`.mycelium/io/notes/`).** For main-agent foreground Bash calls, PreToolUse stores bounded reflection-file hashes (64 KiB cap) in a disposable sidecar under `.mycelium/io/notes/` rather than inline in `calls.ndjson`. When a non-overlapping call both performs work and updates `.living/`, PostToolUse (`session_file_changes.py notes-during-bash`) compares before/after hashes so the work-cycle baseline does not advance past the note; Stop then evaluates `.living/` against that preserved baseline and prunes retired `.json.done` sidecars at turn end. Overlapping calls (including same-session overlaps) and calls within `OPEN_INTERVAL_MAX_SECONDS` of an unconfirmed detached/background writer never earn automatic credit.
 
 The events tmp file is appended to under `fcntl.flock(LOCK_EX)` from inside the
 Python helper. Shell `>>` is only atomic up to `PIPE_BUF` (~4 KB on macOS),
@@ -159,7 +175,15 @@ instead of nothing, so a missing event is never read as "nothing ran":
 
 In the session raw stream, skips are consolidated into the manifest's
 `skipped` list, and Stop's message carries a `LINEAGE GAP:` line naming the
-count and reasons. Unowned records carry `host` and `host_session_id`. That
+count and reasons. When `format_lineage_gap_from_stream()` has access to the
+session's observations and declared steps, `script-unreadable` skips remain in
+the committed manifest's `skipped` list for auditability, but are reconciled
+out of the Stop `LINEAGE GAP:` warning when either a clean `no-known-overlap`
+observation recorded zero writes, or a clean `no-known-overlap`/`overlap`
+observation wrote only bookkeeping files plus `matches-run` declared outputs
+(requiring at least one affirmatively changed `matches-run` non-bookkeeping
+output under `overlap`). All other skip reasons and any uncovered, incomplete,
+or errored observation always stay reported. Unowned records carry `host` and `host_session_id`. That
 session's next Stop moves them into its raw stream only when it holds a valid
 transaction it owns; on every other path (no transaction, an invalid marker,
 another owner) it reports them directly in its message. The shared file is
@@ -835,18 +859,42 @@ listed under `open_calls` instead. Some calls never vouch for a write:
 A file rewritten to the same bytes has a new ctime and is not certified this
 way.
 
-**Background jobs.** A background job is accounted for only up to the moment
-the host shows it ended. For Claude, that is when a later Stop's
-`background_tasks` snapshot omits the job's `backgroundTaskId` or lists it as
-finished. An unknown status, a job with no task id, or a Codex job stays open.
-Absence from the snapshot ends only the main agent's own jobs; a background
-subagent's job needs a finished status. A command that may leave a process
-running after its shell (`&`, `nohup`, `setsid`, `disown`) is marked detached
-at Pre, and no host task status ends it. The end is also written to the
-session's store, so it outlives journal compaction. While any background job
-may still be running (one not ended and not yet past the journal's age bound),
-identity continuity is not used. A process that still holds a file open, for
-example through a shared memory mapping, can change it without moving its
+**Background jobs & Codex yielded calls.** Host-managed background tasks and
+untracked shell calls follow distinct lifecycles:
+
+- **Claude Code host-managed background tasks** (`run_in_background` with a
+  `backgroundTaskId`) stay open (`post_seq: null`) until a later Stop's
+  `background_tasks` snapshot omits the job or lists it as finished. Absence
+  from the snapshot ends only the main agent's own jobs; a background
+  subagent's job needs an explicit finished status. The end is written to the
+  session's store so it outlives journal compaction.
+- **Untracked Codex yielded calls** (`task: null`, where Codex returns early
+  without firing `PostToolUse`) are closed from their own rollout transcript
+  under `$CODEX_HOME/sessions` (`expire` with `reason: "host-completed"`,
+  writing a `.unresolved` stand-in and publishing `unavailable: call-unresolved`
+  to the observation store). Mid-turn reconciliation closes completed
+  prior-turn and aged same-turn Codex calls; Stop closes completed main-agent
+  calls and idle subagent calls (`close_codex_completed`,
+  `close_codex_subagents_completed`).
+- **Detached shell launches** (`nohup`, `setsid`, `disown`, `sbatch`, `qsub`,
+  `bsub`, `screen -d`, `tmux new -d` / `tmux new-session -d`, or unwaited
+  top-level `&` — detected via `io_observer.read_shell()` with quoted strings,
+  comments, heredocs, and `&` collected by unconditional top-level `wait` or
+  `VAR=$!` + `wait $VAR` excluded) are marked `detached` and `background` at
+  Pre. Without a host `task_id`, they close their own journal interval at Post
+  so they do not globally poison later calls as `overlap` for 24 hours, while
+  still recording `background-job` gaps in the index and preserving an
+  `unconfirmed_bg_wall_ns` compaction watermark on `calls.ndjson`'s `floor`
+  record (used by `notes-during-bash` to withhold note-hash credit within
+  `OPEN_INTERVAL_MAX_SECONDS`). When launched inside a host-managed background
+  task (`task_id` present), the interval stays open until `end_finished_background()`
+  confirms the host task ended.
+
+While any background call remains open (`background: true`, `post_seq: null`,
+and not expired past the 24-hour `OPEN_INTERVAL_MAX_SECONDS` bound — including
+host-managed background tasks and any in-flight or unposted background call),
+identity continuity is not used: a process that still holds a file open (for
+example through a shared memory mapping) can change it without moving its
 timestamps.
 
 **Out of reach.** The index sees what happens inside a tool call. Two cases are
@@ -909,21 +957,23 @@ cache. Exit codes: 0 answered, 1 nothing recorded, 2 bad input.
 - `time`, `exec`, `nice`, and `timeout` before or nested around any supported
   interpreter invocation
 
-**Data I/O patterns scanned in the script body** (case-sensitive Python idioms):
-- Reads: `pd.read_{parquet,csv,tsv,feather,hdf,h5,json,excel,stata,sas,orc,pickle,table}`, `ad.read_h5ad`, `ad.read_csv`, `np.load`, `xr.open_{dataset,dataarray,zarr,mfdataset}`, `sc.read{,_h5ad,_csv,_mtx,_10x_h5,_10x_mtx}`
-- Writes: `.to_{parquet,csv,tsv,feather,hdf,h5,json,excel,stata,sas,orc,pickle,table}`, `.write_{csv,parquet,json,h5ad}`, `np.save{,_compressed,z}`, `(plt|fig|ax).savefig`, `.to_netcdf`
+**Data I/O patterns scanned in the script body** (case-sensitive literal path idioms):
+- Python reads (`INPUT_REGEXES`): `pd.read_{parquet,csv,tsv,feather,hdf,h5,json,excel,stata,sas,orc,pickle,table}`, `ad.read_h5ad`, `ad.read_csv`, `np.load`, `xr.open_{dataset,dataarray,zarr,mfdataset}`, `sc.read{,_h5ad,_csv,_mtx,_10x_h5,_10x_mtx}`
+- Python writes (`OUTPUT_REGEXES`): `.to_{parquet,csv,tsv,feather,hdf,h5,json,excel,stata,sas,orc,pickle,table}`, `.write_{csv,parquet,json,h5ad}`, `np.save{,_compressed,z}`, `(plt|fig|ax).savefig`, `.to_netcdf`
+- R reads (`R_INPUT_REGEXES`): `read.{csv,csv2,table,delim,delim2,fwf,dcf}`, `read_{csv,csv2,tsv,delim,table,fwf,lines,rds,file,excel,xls,xlsx,parquet,feather}`, `fread`, `readRDS`, `load`, `readMM`, `h5read`, `vroom`, `Read10X`, `Read10X_h5`
+- R writes (`R_OUTPUT_REGEXES`): `write.{csv,csv2,table}`, `write_{csv,csv2,tsv,delim,rds,lines,excel_csv,parquet,feather}`, `fwrite`, `saveRDS`, `h5write`, `save(..., file=...)`, `ggsave`, graphics devices (`pdf`, `png`, `jpeg`, `tiff`, `bmp`, `svg`, `cairo_pdf`)
 - Seeds: `np.random.seed(N)`, `random.seed(N)`, `torch.manual_seed(N)`, `np.random.default_rng(N)`, and R `set.seed(N)`; a call inside a string literal or comment is not a seed
 - Filters are no longer scanned (see *Step settings*)
 
 **Not statically resolved (recorded as warnings)**:
-- R-side I/O (only R *invocation* is detected, not its inputs/outputs)
-- Generic `open(path)` reads — false-positive risk too high
-- Dynamic paths (`pd.read_csv(some_var)`) — only string literals are captured
+- Generic `open(path)` reads and unlisted third-party Python/R I/O wrappers — false-positive risk too high
+- Dynamic paths (`pd.read_csv(some_var)`, `read.csv(path_var)`) — only literal paths (plus statically composed Python paths via the conservative AST repository fallback) are captured
 
 ## Limits
 
 - Script source larger than 100 KB is referenced by SHA but not embedded
 - Files larger than 100 MB get path + size only, no SHA
+- Per-session NDJSON observation stores (`.mycelium/io/obs/<host>/<session>.ndjson`) are always streamed line-by-line during Stop-time consolidation and skip reconciliation with a 32 MiB per-line cap and a 512 MiB total store cap (failing closed as unsafe above either bound); consolidated JSON manifests remain capped at 32 MiB
 - `bash_exit` is populated when the host exposes it; otherwise conditional
   branches without independent execution evidence are omitted conservatively
 - `bash_wall_s` remains `null` until a host exposes reliable wall time

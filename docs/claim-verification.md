@@ -86,7 +86,8 @@ flowchart LR
 
 - **Claim DAG & staleness (`claim_ledger.py`, `claim_model.py`, `claim_dag_eval.py`, `claim_prose_anchors.py`):** Content-hashes anchored prose sections, embedded tables, declared scripts, output tables, value manifests, executable check files, dataset metadata, and upstream claim states. Any byte-level change to those tracked inputs automatically flips affected claims back to `open` (`! hash_changed_since_review`) and propagates `! upstream_open` downstream.
 - **Advisory defaults vs. opt-in enforcement:** Both `verification.provenance` and `verification.check_receipts` default to `advisory` so existing repositories can adopt the ledger incrementally without sudden breaks. Under `advisory`, provenance contradictions (such as a modified parameter file behind a `<!-- param: -->` span) and missing check receipts are reported as warnings rather than blocking clearance. Setting `verification.provenance` to `no-contradictions` (blocks active contradictions) or `strict` (also blocks `unverified` provenance) and `verification.check_receipts` to `required` (globally or per claim) enforces fail-closed blocking on clearance and `gate-crystallize`.
-- **Declared-tool workflow provenance (`claim_provenance_verifier.py`, `claim_declared_dag.py`, `lineage_index.py`):** Matches claim tables against DVC or Snakemake declared-step runs exported to `.living/log/declared-steps/` (authoritative over ambient hook observations, with observed write lineage as fallback) at exact disk SHA-256, checking multi-hop transitive staleness, blast radius, hand-edits, and unregistered producers.
+- **Declared-tool workflow provenance (`claim_provenance_verifier.py`, `claim_declared_dag.py`, `lineage_index.py`):** Matches claim tables against DVC or Snakemake declared-step runs exported to `.living/log/declared-steps/` at exact disk SHA-256, checking multi-hop transitive staleness, blast radius, hand-edits, and unregistered producers. Verification uses a two-tier precedence rule: **Tier-1** tool-verified outputs (DVC `matches-run` outputs with verified live MD5/SHA-256, intact `.dir` manifests, `matches-run` inputs, and lock-bound `params-match` parameters) verify authoritatively on their own — including same-session before `Stop` and across ambient hook overlaps — whereas **Tier-2** `at-export` outputs (such as Snakemake, which does not record output hashes) pair with an isolated single-stage observed write after `Stop` flushes the session manifest (with `Snakefile` listed in `depends_on.scripts` under Snakemake 9, whose `.snakemake/metadata/` omits the Snakefile path so `export_declared_steps.py` records `workflow_file: null`).
+- **Verified helper dispatch & bounded hook underpinnings (`mycelium_helper.py`, `io_observer.py`, `shell_ast.py`):** `init_repo.py`, `migrate_existing_repos.py`, and `SessionStart` seed a repository launcher (`.mycelium/helper.py`) verified by exact SHA-256 and a literal helper allowlist so bundled CLI invocations avoid shell-preamble `script-unreadable` gaps by construction, while main-agent foreground Bash hooks store disposable reflection-hash snapshots in `.mycelium/io/notes/` (outside `calls.ndjson`) so PostToolUse can preserve `.living/` notes written inside non-overlapping work wrappers without weakening work-cycle enforcement.
 - **Structured value, Markdown, and citation binding (`check_report_values.py`, `check_md_report.py`, `dataset_source_check.py`):**
   - Evaluates structured dict locators directly against `.csv`, `.tsv`, `.tab`, and `.json` files (catching missing, ambiguous, or mismatched cell values even when file hashes match).
   - Verifies inline Markdown `<!-- val: -->`, `<!-- spec: -->`, and `<!-- param: -->` spans against `outputs/numbers.json` and parameter files (complementing `scitexlintr` for LaTeX and HTML reports).
@@ -191,7 +192,7 @@ When a tracked script behind `C2` changes (or an open epistemic blocker or unmap
 
 ## Real-World Field Performance
 
-Across **four active research repositories** spanning distinct domains — **bioinformatic analysis**, **theory development**, **multi-organ benchmark analysis**, and **genetics and proteomics analysis**, run across both Antigravity and Codex — the system has governed:
+Across **four active research repositories** spanning distinct domains — **bioinformatic analysis**, **theory development**, **multi-organ benchmark analysis**, and **genetics and proteomics analysis**, run across both Antigravity and Codex (December 2026 field snapshot) — the system has governed:
 
 | Metric | Observed Across 4 Live Repositories |
 | --- | ---: |
@@ -214,7 +215,7 @@ Rather than acting as passive logging, the combined harness repeatedly caught su
 ### Honest boundaries & current frontier
 
 - **Division of credit:** The independent adversarial review oracle discovered the deep domain confounders; the mechanical kernel proved its value as the enforcement, boundary-scoping, provenance, invalidation, and crystallization harness that made those flaws impossible to silently bypass, drift past, or publish prematurely.
-- **Stack coverage:** Live multi-phase field mileage so far is concentrated on Python + DVC; expanding real-world field testing on R + Snakemake workflows and rolling strict cohort-identity and citation-grounding checks across additional repositories remain active priorities.
+- **Stack coverage:** Automated verification now covers both Python + DVC (including the deterministic full-stack E2E suite, sanitized session-trace replay, and seeded-trap canary/grader in `tools/canary_repo.py` / `tools/grade_canary.py`) and base-R paired with an offline Snakemake 9 metadata shim (`tools/snakemake_r_canary.py` and `skills/core/scripts/test_e2e_snakemake_r.py`, executed with real `Rscript` in Ubuntu CI). Live multi-phase *field* mileage is still concentrated on Python + DVC; expanding multi-session real-world field runs on R + Snakemake workflows and rolling strict cohort-identity and citation-grounding checks across additional repositories remain active priorities.
 
 ---
 
@@ -222,6 +223,8 @@ Rather than acting as passive logging, the combined harness repeatedly caught su
 
 - **Complete ledger specification & CLI reference:** [`skills/core/references/claim-ledger.md`](../skills/core/references/claim-ledger.md)
 - **Declared workflow setup (DVC & Snakemake):** [`skills/core/references/workflow-guide.md`](../skills/core/references/workflow-guide.md)
+- **Data lineage, observer journal, and provenance index:** [`skills/core/references/data-lineage.md`](../skills/core/references/data-lineage.md)
+- **Empirical lineage audit & evidence-first roadmap:** [`docs/plans/evidence-first-audit-2026-12-19.md`](plans/evidence-first-audit-2026-12-19.md) and [`docs/plans/evidence-first-lineage.md`](plans/evidence-first-lineage.md)
 - **Registered values, locators, and `access.json`:** [`skills/core/references/report-values-guide.md`](../skills/core/references/report-values-guide.md)
 - **Independent multi-specialist review protocol:** [`skills/review/SKILL.md`](../skills/review/SKILL.md)
 - **Promoting learnings into structural tests:** [`skills/harden/SKILL.md`](../skills/harden/SKILL.md)
