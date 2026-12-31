@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Review copies of HTML reports (`skills/core/scripts/review_copy.py`,
+  `network/conventions/report-generator/references/reviewable-html.md`).**
+  - An optional second file, `[name]-report-spotcheck.html`, lets a reader press
+    E for an explanation the author prepared and F to flag a passage. The
+    report itself is not changed.
+  - A guide can define a single `term`, which the copy underlines. This needs
+    SpotCheck 1.6.0.
+  - `key_points` mark the few passages where a particular reader's judgment
+    could change what happens next, for the reader to step through. They need
+    SpotCheck 1.7.0.
+  - Guides live in `.reading-guides.json`, cite the manifest, and are stamped
+    against the passage and evidence. A changed value, caption, or paragraph
+    makes the guide stale and stops the build.
+  - `review_copy.py notes` finds the passage behind each comment a reviewer
+    sends back, or says that it cannot, and warns when the report has changed
+    since its latest review copy. It matches whole words and numbers, stops when
+    it cannot tell where a note begins, and lists text outside the comments.
+  - The reviewer is the private SpotCheck package, which is not distributed
+    with Mycelium. Set `MYCELIUM_SPOTCHECK` to a local copy. Without it (or
+    without Node), reports are produced exactly as before.
+  - The `report-generator` pack is now version 0.6.0. Existing projects keep
+    their installed copy until refreshed with `python
+    skills/core/scripts/install_convention.py --name report-generator`, which
+    replaces local edits to the pack.
+
 ### Changed
 
 - **Documentation sync for `0.13.0`–`0.13.1` DAG, provenance, and lineage

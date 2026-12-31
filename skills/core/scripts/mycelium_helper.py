@@ -66,6 +66,7 @@ ALLOWED_HELPERS: dict[str, str] = {
     "record_living_entry": "record_living_entry.py",
     "register_value": "register_value.py",
     "render_report_values_tex": "render_report_values_tex.py",
+    "review_copy": "review_copy.py",
     "setup_claude_science": "setup_claude_science.py",
     "setup_linters": "setup_linters.py",
     "setup_workflow": "setup_workflow.py",

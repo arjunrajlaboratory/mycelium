@@ -176,6 +176,31 @@ something new and durable, add it here in the same PR.
   path with `git update-index -z --index-info` and commit it after
   SessionStart. Run Stop in a UTF-8 locale. The commit supplies the path
   even when the worktree cannot materialize it.
+- If pytest reaches 100% and then dies in `pytest_sessionfinish` with a
+  `RecursionError` from `shutil.rmtree`, it was deleting an earlier run's
+  directory that a deep-nesting test left behind. No summary is printed and the
+  exit status is 1, so the run proves nothing. Rerun with
+  `--basetemp <new folder>`, which skips that cleanup.
+- `test_review_copy.py` runs in CI against a small stand-in, because the SpotCheck
+  package it wraps is private. Before changing `review_copy.py`, its reference
+  document, or the HTML template's runtime, also run it with the real package:
+  `MYCELIUM_SPOTCHECK=<packed .tgz, installed package, or built checkout>`
+  (1.7.0 or later, because the example has key points) and
+  Playwright's Chromium; without them the `test_real_*` tests are skipped. A
+  fresh SpotCheck source checkout has no `dist/`, so build it or use the `.tgz`.
+  Then open a review copy yourself. Every automated check passed on guides that
+  opened "They do not.", and only reading one in the browser showed that the
+  reviewer displays the answer without its question.
+  After a change to how returned notes are placed, flag every passage of a real
+  report in the browser, double-click some words too, and compare the old and new
+  results for the saved notes. SpotCheck does not extend a dragged selection to
+  whole words, and a word is often in a heading and in the text below it; the unit
+  tests had neither case.
+- The HTML report's runtime changes the page after loading: it numbers figures
+  ("Figure 2" where the source says "Figure"), adds "▶ present" to headings, and
+  returns from the slides asynchronously. Match quotes copied from a live page
+  loosely, and in browser tests wait for `location.hash` before reading a scroll
+  position; reading it at once gives the old position and can pass by luck.
 
 ## 2. Live-testing a candidate on each host
 
