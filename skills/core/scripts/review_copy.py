@@ -3,15 +3,14 @@
 The finished report is never edited. This script checks short prepared
 explanations ("reading guides") against the report and its manifest, puts them
 in a *copy* as plain-text attributes, and has the external SpotCheck package
-embed its reviewer in that copy. Later it reads the notes a reviewer exports
-and finds the passage each one refers to.
+embed its reviewer in that copy. The notes a reviewer sends back are read by the
+agent itself, as ``references/reviewable-html.md`` in the pack describes.
 
 Subcommands::
 
     review_copy.py check REPORT --manifest M --guides G
     review_copy.py stamp REPORT --manifest M --guides G [--only TARGET ...]
     review_copy.py build REPORT --manifest M --guides G [--output OUT]
-    review_copy.py notes REPORT --notes NOTES.md [--log LOG]
 
 ``check`` validates the guides and writes nothing. ``stamp`` records that a
 guide was read against the current passage and evidence; it prints both, and
@@ -19,7 +18,6 @@ re-stamps an out-of-date guide only when ``--only`` names it. ``build`` refuses
 unstamped or out-of-date guides (``--omit-stale`` leaves them out, with a
 warning), runs the report gates on the original and on the copy, and writes
 ``<report>-spotcheck.html`` plus its log, ``.<report>-spotcheck.log.json``.
-``notes`` locates exported comments; it never edits anything.
 
 SpotCheck is private and is not bundled. Name a local copy with
 ``--spotcheck PATH`` or ``MYCELIUM_SPOTCHECK``: the packed ``.tgz``, the
@@ -37,8 +35,6 @@ Design contract
   refused rather than guessed at.
   A guide passes only with positive proof: a stamp that matches the current
   passage, evidence, and answer. Missing, partial, or changed stamps fail.
-  A returned note is placed by its words. The export does not say which build it
-  came from, so a location in it is reported but never settles a doubt.
 
 Exit status: 0 done, 1 a check failed, 2 bad usage or input, 3 SpotCheck or
 Node is unavailable (the report itself is unaffected).
@@ -52,7 +48,6 @@ import functools
 import hashlib
 import html
 import itertools
-import io
 import json
 import os
 import re
@@ -94,7 +89,6 @@ EMBED_TIMEOUT_S = 60
 
 MAX_UNITS = 2400  # SpotCheck cuts a guide here, in UTF-16 code units
 LONG_WORDS = 110
-SECTION_UNITS, QUOTE_UNITS = 115, 480  # SpotCheck shortens a note's section and quote to these
 
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 TEXT_TARGETS = frozenset({"p", "li", "blockquote", "dt", "dd", *HEADINGS})
@@ -107,12 +101,16 @@ _INLINE = frozenset({"span", "dfn", "abbr", "em", "strong", "i", "b", "u", "s", 
 _HOLDS_WORDS = _INLINE | {"p", "li", "blockquote", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "div", "figure",
                           "figcaption", "caption", "td", "th"}
 _HOLDS_BLOCKS = frozenset({"table", "thead", "tbody", "tfoot", "tr", "ul", "ol", "dl"})
+# A browser ends an open <p> where one of these starts, so what follows is outside it. Python's parser does not.
+_ENDS_P = _BLOCKS - {"li", "dt", "dd"} | {
+    "address", "article", "aside", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "footer", "form",
+    "header", "hgroup", "hr", "main", "menu", "nav", "ol", "search", "section", "summary", "ul"}
 _SYNCED = {"data-sci-val", "data-sci-text"}
 _DRAWN = WHOLE_TARGETS | {"svg", "img", "canvas", "video", "math"}
 
 _PLACEHOLDER = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 # A typed number, without its unit ("25" in 25mg). Digits in a name that starts
-# with a letter (CD8, BTC-7, miR-21-5p) are not quantities.
+# with a letter (CD8, MCF-7, miR-21-5p) are not quantities.
 _NAME = re.compile(r"(?<!\w)[^\W\d_]\w*(?:[-‐–]\w+)*")
 _NUMBER = re.compile(r"(?<![\w.])[-−+]?(?:\d+(?:,\d{3}(?!\d))*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?%?")
 _NOT_PLAIN = (
@@ -200,10 +198,6 @@ class Report:
         scan.close()
         return {scan.opened[id(n)]: scan.closed[id(n)] for n in scan.root.iter() if id(n) in scan.closed and id(n) in scan.opened}
 
-    @functools.cached_property
-    def opened(self) -> _Opened:
-        return _Opened(self)
-
 
 def parse_report(source: str, path: Path) -> Report:
     builder = structure._parse(source)
@@ -273,6 +267,9 @@ def target_problem(node: Node, report: Report) -> str | None:
         if inner is not None:
             return (f"contains its own <{inner.tag}> (line {inner.line}); put the guide on the inner block "
                     "(or close the tag, if it was left open)")
+        inner = next((n for n in node.iter() if node.tag == "p" and n is not node and n.tag in _ENDS_P), None)
+        if inner is not None:
+            return f"contains a <{inner.tag}> (line {inner.line}), where a browser ends the paragraph; use <span>, or a <div> around <p>s"
     else:
         inner = next((n for n in node.iter() if n is not node and n.tag in WHOLE_TARGETS), None)
         if inner is not None:
@@ -313,10 +310,9 @@ def passage_sha(node: Node) -> str:
             drawn.append([n.tag, at, sorted((k, v) for k, v in n.attrs.items() if k != ATTRIBUTE), *style])
         if n.tag in ("script", "style", "template"):
             return  # not text
-        if not inside:
-            drawn.extend([mark, at, _squash(n.text())] for mark in marks(n))
-            if n.tag == "a":
-                drawn.append([n.tag, at, n.attrs.get("href", "")])
+        drawn.extend([mark, at, _squash(n.text())] for mark in marks(n))
+        if n.tag == "a" and not inside:
+            drawn.append([n.tag, at, n.attrs.get("href", "")])
         for child in n.children:
             if isinstance(child, Node):
                 walk(child, inside)
@@ -325,6 +321,8 @@ def passage_sha(node: Node) -> str:
 
     walk(node, any(a.tag in _DRAWN for a in _ancestors(node)))
     struck = any(_is_struck(a) for a in _ancestors(node))
+    if any(_hidden(a) for a in _ancestors(node)):
+        drawn.append("hidden")
     return _sha(_canonical([node.tag, _section(node), passage_text(node), struck, drawn]))
 
 
@@ -337,7 +335,7 @@ def spelled_out(node: Node) -> str:
         if n.tag == "img" and n.attrs.get("alt", "").strip():
             text = f"[image: {n.attrs['alt']}]"
         if not text.strip():
-            pass
+            text = "[empty]" if n.tag in ("td", "th") else text
         elif n.tag in ("sup", "sub"):
             text = "^_"[n.tag == "sub"] + (text if re.fullmatch(r"[-−]?\w+", text) else f"({text})")
         elif n.tag in ("ins", "math"):
@@ -348,7 +346,9 @@ def spelled_out(node: Node) -> str:
         return text if n.tag in _INLINE and n.tag != "br" or n.tag in ("del", "ins", "strike", "img", "math") else f" {text} "
 
     text = _squash(walk(node))
-    return f"[struck out: {text}]" if any(_is_struck(a) for a in _ancestors(node)) else text
+    for is_so, how in ((_is_struck, "struck out"), (_hidden, "hidden")):
+        text = f"[{how}: {text}]" if any(map(is_so, _ancestors(node))) else text
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +444,8 @@ def _plain(node: Node, number: str) -> str:
     text = "".join(parts)
     if node.tag == "math":
         raise ReviewCopyError(f"number {number!r} is a formula, which plain text cannot show")
+    if node.parent is not None and (node.tag not in _INLINE - {"br"} or _is_struck(node) or _hidden(node)):
+        raise ReviewCopyError(f"number {number!r} has a <{node.tag}> that plain text cannot show")
     table = {"sup": _RAISED, "sub": _LOWERED}.get(node.tag)
     if table is None:
         return text
@@ -456,7 +458,10 @@ def display_value(entry: dict) -> str:
     """The number as the HTML report shows it, with its unit and precision."""
     if entry.get("unit") is None:
         if isinstance(entry.get("display_html"), str):
-            return _squash(_plain(structure._parse(entry["display_html"]).root, entry["id"]))
+            shown = _squash(_plain(structure._parse(entry["display_html"]).root, entry["id"]))
+            if not shown:
+                raise ReviewCopyError(f"number {entry['id']!r} has an empty display_html")
+            return shown
         if re.search(r"[\\${}^~%]|--|``|''", str(entry.get("display") or "")):
             raise ReviewCopyError(f"number {entry['id']!r} has a TeX display but no display_html")
     try:
@@ -601,6 +606,7 @@ class _Scan(structure._Builder):
         self.convert_charrefs = False
         self.opened: dict[int, int] = {}
         self.closed: dict[int, int] = {}
+        self.stray: list[int] = []  # closing tags with nothing left to close: a browser reopened the element
 
     def _run(self, text: str, reference: int = 0) -> None:
         run = _Run(text)
@@ -635,6 +641,8 @@ class _Scan(structure._Builder):
         node = next((n for n in reversed(self.stack[1:]) if n.tag == tag), None)
         if node is not None:
             self.closed[id(node)] = self.source.find(">", self._offset()) + 1
+        else:
+            self.stray.append(self._offset())
         super().handle_endtag(tag)
 
 
@@ -753,6 +761,8 @@ def _range(first: int, last: int, visible: list[tuple], block: Node, scan: _Scan
             return None
     if any(n.tag == "a" and id(n) not in scan.closed for n in block.iter()):
         return None  # an open link runs on in a browser, past where this parser ends it
+    if any(start <= at < end for at in scan.stray):
+        return None
     for node in holder.iter():
         if node is not holder and start <= scan.opened[id(node)] < end and (
                 node.tag not in _INLINE or _OURS & set(node.attrs) or skip(node)
@@ -1211,16 +1221,7 @@ def default_output(report: Path) -> Path:
 
 
 def log_path(output: Path) -> Path:
-    return output.with_name(f".{output.stem}.log.json")
-
-
-def read_log(path: Path) -> dict:
-    """``{"file", "sha256"}`` of the report a build log is about."""
-    try:
-        about = load_json_strict_keys(path.read_text(encoding="utf-8"))["report"]
-        return {"file": str(about["file"]), "sha256": str(about["sha256"])}
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise ReviewCopyError(f"{path}: not a review copy log: {exc}") from exc
+    return output.with_name(f".{output.stem if output.suffix == '.html' else output.name}.log.json")
 
 
 def check_log(log: Path, inputs: list[Path]) -> None:
@@ -1228,7 +1229,10 @@ def check_log(log: Path, inputs: list[Path]) -> None:
         return
     if log.is_symlink() or not log.is_file() or any(same_file(log, p) is not False for p in inputs):
         raise ReviewCopyError(f"{log}: the build log goes here; refusing to write over this path")
-    read_log(log)
+    try:
+        load_json_strict_keys(log.read_text(encoding="utf-8"))["report"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ReviewCopyError(f"{log}: not a review copy log: {exc}") from exc
 
 
 def check_output(output: Path, report: Path, replace: bool) -> None:
@@ -1242,7 +1246,11 @@ def check_output(output: Path, report: Path, replace: bool) -> None:
         raise ReviewCopyError(f"{output}: refusing to write over this path")
     if not replace:
         raise ReviewCopyError(f"{output} exists; pass --replace to rebuild it, or choose another --output")
-    if f"<script {EMBED_MARKER}=" not in output.read_text(encoding="utf-8", errors="replace"):
+    try:
+        ours = f"<script {EMBED_MARKER}=" in output.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        ours = False
+    if not ours:
         raise ReviewCopyError(f"{output} is not a SpotCheck review copy; refusing to replace it")
 
 
@@ -1426,368 +1434,17 @@ def stamp(args) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Returned notes
-# ---------------------------------------------------------------------------
-
-_NOTE = re.compile(r"## (\d{1,6})\. (.*)")
-_COMMENT = re.compile(r"My comment:(?: |$)")
-_STEP = re.compile(r"(?:#(?P<id>(?:[\w-]|\\.)+)|(?P<tag>[a-z][a-z0-9-]*):nth-of-type\((?P<n>\d+)\))")
-
-
-def parse_notes(text: str) -> tuple[list[dict], list[dict], int | None]:
-    """The numbered notes of a SpotCheck Markdown export, any lines SpotCheck did not write outside the
-    comments, and the line where the page's own text begins.
-
-    Quoted lines are page content and are only ever read as data. A heading
-    counts when the lines SpotCheck writes follow it. A reviewer can paste such
-    a heading into a comment, and nothing in the file tells the two apart, so
-    anything but notes 1, 2, 3 ... with a comment each is refused.
-    """
-    lines = text.replace("\r\n", "\n").split("\n")
-    # The page's source text may follow the last note, every line of it quoted. SpotCheck puts a blank line on each side.
-    tail = max((i for i, line in enumerate(lines) if line == "## Source text"), default=None)
-    if tail is not None and not "".join(lines[tail - 1:tail] + lines[tail + 1:tail + 2]).strip() and (
-            any(lines[tail + 1:]) and all(not x.strip() or x.startswith(">") for x in lines[tail + 1:])):
-        lines = lines[:tail]
-    else:
-        tail = None
-    starts = []
-    for i, line in enumerate(lines):
-        if _NOTE.fullmatch(line):
-            rest = next((lines[j] for j in range(i + 1, len(lines)) if lines[j].strip()), "")
-            if rest.startswith(("Location: ", "Selection: ", "> ")):
-                starts.append(i)
-    whole = [any(map(_COMMENT.match, lines[i:end])) for i, end in zip(starts, [*starts[1:], None])]
-    numbers = [int(_NOTE.fullmatch(lines[i])[1]) for i in starts]
-    if numbers != list(range(1, len(starts) + 1)) or not all(whole):
-        doubled = [i for i, n in zip(starts, numbers) if numbers.count(n) > 1] or starts
-        raise ReviewCopyError(
-            "cannot tell where each note begins. These lines could start one: "
-            + "; ".join(f"line {i + 1} ({lines[i][:60]!r})" for i in doubled[:10])
-            + ". The notes must be numbered 1, 2, 3 and each must have a \"My comment:\" line. If the reviewer pasted one of "
-            "these headings into a comment, put a space in front of it and run this again; otherwise ask for a new export")
-    notes, outside = [], []
-
-    def stray(i: int) -> None:
-        if lines[i].strip():
-            outside.append({"line": i + 1, "text": lines[i].strip()})
-
-    for i in range(starts[0] if starts else 0):
-        if not lines[i].startswith(("# Review of ", "Apply my comments ")) and not (i and lines[i - 1].startswith("# Review of ")):
-            stray(i)
-    for k, i in enumerate(starts):
-        body = lines[i + 1: starts[k + 1] if k + 1 < len(starts) else len(lines)]
-        head = _PRESENT_CUT.sub("", _PRESENT.sub("", _NOTE.fullmatch(lines[i]).group(2)))
-        # "Paragraph 3 · Sentence 1 · <section heading>"
-        parts = head.split(" · ")
-        chosen = any(x.startswith("Selection: ") for x in itertools.takewhile(str.strip, body))
-        cut = 2 if chosen and len(parts) > 1 and re.fullmatch(r"Sentence \d+|Selection", parts[1]) else 1
-        note = {"n": k + 1, "label": " · ".join(parts[:cut]), "section": " · ".join(parts[cut:]),
-                "path": "", "quote": "", "context": "", "reaction": "", "comment": ""}
-        into = "quote"
-        for j, line in enumerate(body):
-            if _COMMENT.match(line):
-                note["comment"] = "\n".join([line[len("My comment:"):], *body[j + 1:]]).strip()
-                break
-            if line.startswith("Location: "):
-                note["path"] = line[len("Location: "):]
-            elif line.startswith("Reaction: "):
-                note["reaction"] = line[len("Reaction: "):]
-            elif line == "Paragraph context":
-                into = "context"
-            elif line.startswith(">"):
-                note[into] = (note[into] + " " + line[1:].strip()).strip()
-            elif not line.startswith("Selection: ") and not (
-                    j and body[j - 1] in ("Reaction: Feels off", "Reaction: Disagree")):  # these two carry an instruction
-                stray(i + 1 + j)
-        if not note["quote"]:
-            raise ReviewCopyError(f"note {k + 1} has no quoted passage")
-        notes.append(note)
-    if not notes:
-        raise ReviewCopyError("no SpotCheck notes found; expected the Markdown from Copy review or Save notes")
-    return notes, outside, None if tail is None else tail + 1
-
-
-# What the report's runtime changes when the page opens: it numbers figures and tables, puts
-# "Figure 2." before a caption, and adds a slides link to headings.
-_PRESENT = re.compile(r"\s*▶\s*present\b", re.I)
-_PRESENT_CUT = re.compile(r"\s*▶\s*p?r?e?s?e?n?…$", re.I)
-_LABEL = re.compile(r"\b(Figure|Table)\s+(S?\d+)(\.(?=\s))?|▶\s*present\b", re.I)
-
-
-def _compact(text: str) -> str:
-    """Text for matching: browsers and stylesheets change its spacing and case."""
-    return re.sub(r"\s+", "", unicodedata.normalize("NFC", text)).casefold()
-
-
-def _fill_links(report: Report) -> None:
-    """Give each cross-reference the words the page writes into it when it opens; numbers stay open."""
-    def one(name: str) -> str | None:
-        node = (report.ids.get(name) or [None])[0]
-        if node is None:
-            return None
-        if node.tag == "figure" and "sci-figure" in node.classes():
-            return "Figure"
-        if any(n.tag == "table" and "sci-table" in n.classes() for n in (node.iter() if "table-wrap" in node.classes() else [node])):
-            return "Table"
-        return ""
-
-    for link in report.nodes:
-        if link.tag == "a" and "xref" in link.classes():
-            name = link.attrs.get("href", "")[1:]
-            kind = one(name)
-            if kind:
-                link.children = [kind]
-            elif kind == "" and not link.text().strip():
-                link.children = [next((n.text() for n in report.ids[name][0].iter() if n.tag in ("h2", "h3", "h4")), "")]
-
-
-def _runs(node: Node, above: frozenset = frozenset()):
-    """``(text, element)`` for each run of text, in order, with a space wherever the page separates words
-    without one: between blocks and cells, at a line break, and around a citation number or a caveat's label."""
-    for child in node.children:
-        if isinstance(child, str):
-            yield child, node
-        elif child.tag not in ("script", "style", "template"):
-            tags = above | {child.tag}
-            cites = {"sup", "a"} <= tags and not {"sup", "a"} <= above
-            gap = " " * (cites or child.tag == "br" or child.tag not in _INLINE or "caveat-label" in child.classes())
-            yield gap, node
-            yield from _runs(child, tags)
-            yield gap, node
-
-
-def _flow(text: str) -> tuple[str, set[int]]:
-    """``_compact(text)``, and the places in it where a space was."""
-    words = [w.casefold() for w in unicodedata.normalize("NFC", text).split()]
-    return "".join(words), {0, *itertools.accumulate(map(len, words))}
-
-
-def _splits(flow: tuple[str, set[int]], at: int) -> bool:
-    """Whether ``at`` is inside a word or a number, such as 10.5 or 1,000."""
-    text, gaps = flow
-    if at in gaps:
-        return False
-    before, after = text[at - 1 - (at - 1 not in gaps):at], text[at:at + 1 + (at + 1 not in gaps)]
-    return (_joined(before[-1], after[0]) or bool(re.search(r"\d[.,]$", before) and after[0].isdigit())
-            or bool(before[-1].isdigit() and re.match(r"[.,]\d", after)))
-
-
-def _shortened(shown: str, limit: int) -> bool:
-    """Whether SpotCheck cut this text itself; a shorter one that ends in an ellipsis is the author's."""
-    return shown.endswith("…") and len(shown.encode("utf-16-le")) // 2 >= limit - 2
-
-
-def _hits(quote: re.Pattern, shown: str, flow: tuple[str, set[int]]) -> list[tuple[int, bool]]:
-    """Where a quote is in the text, and whether it is there as whole words."""
-    cut = _shortened(shown, QUOTE_UNITS)
-    return [(m.start(), not _splits(flow, m.start()) and (cut or not _splits(flow, m.end())))
-            for m in quote.finditer(flow[0])]
-
-
-def _pattern(shown: str) -> re.Pattern:
-    """Finds, in compacted source text, words copied from the open page."""
-    shown, out, at = shown.strip().strip("…"), [], 0
-    for m in _LABEL.finditer(shown):
-        out.append(re.escape(_compact(shown[at:m.start()])))
-        at = m.end()
-        if not m[1]:
-            out.append("(?:▶present)?")
-            continue
-        kind, number = _compact(m[1]), _compact(m[2])
-        last = r"(?!\d)" * (at == len(shown))  # the source's own number, if it has one, must agree
-        out.append(rf"(?:{kind}(?:{number})?\.?)?" if m[3] else rf"{kind}(?:{number})?{last}")
-    return re.compile("".join(out) + re.escape(_compact(shown[at:])))
-
-
-@dataclass(eq=False)
-class _Passage:
-    node: Node
-    flow: tuple[str, set[int]]
-    section: str
-
-
-class _Opened:
-    """The report's text as the open page has it, prepared once for all the notes."""
-
-    def __init__(self, report: Report):
-        _fill_links(report)
-        self.main = report.main
-        self.passages: list[_Passage] = []
-        self.sections: dict[int, str] = {}
-        heading = ""
-
-        def walk(node: Node, listed: bool) -> None:
-            """``listed``: whether SpotCheck lists blocks here; it skips what is hidden or inside a figure."""
-            nonlocal heading
-            if node.tag in HEADINGS and listed and not _hidden(node):
-                heading = _squash(node.text(skip=_hidden))  # a heading is its own section
-            self.sections[id(node)] = heading
-            if node.tag in _BLOCKS and (node.tag in WHOLE_TARGETS or not any(a.tag in WHOLE_TARGETS for a in _ancestors(node))):
-                self.passages.append(_Passage(node, _flow("".join(text for text, _ in _runs(node))), heading))
-            for child in node.children:
-                if isinstance(child, Node):
-                    walk(child, listed and not _hidden(node) and node.tag not in WHOLE_TARGETS)
-
-        walk(report.main, True)
-
-    @functools.cached_property
-    def whole(self) -> tuple[tuple[str, set[int]], list[Node]]:
-        """The text of all the passages together, and the element each character is in."""
-        runs = list(_runs(self.main))
-        return _flow("".join(text for text, _ in runs)), [node for text, node in runs for _ in _compact(text)]
-
-    def across_blocks(self, quote: re.Pattern, shown: str) -> tuple[Node, bool] | None:
-        """The block where a quote that spans several of them starts, if it occurs once, and whether it is whole words."""
-        flow, owners = self.whole
-        hits = _hits(quote, shown, flow)
-        if len(hits) != 1 or len(owners) != len(flow[0]):
-            return None
-        node = owners[hits[0][0]]
-        return next((n for n in [node, *_ancestors(node)] if n.tag in _BLOCKS), node), hits[0][1]
-
-
-def _by_path(path: str, report: Report) -> Node | None:
-    node = report.builder.root
-    for step in path.split(" > "):
-        m = _STEP.fullmatch(step)
-        if not m:
-            return None
-        if m["id"]:
-            hits = report.ids.get(re.sub(r"\\(.)", r"\1", m["id"]), [])
-            node = hits[0] if len(hits) == 1 else None
-        else:
-            same = [c for c in node.children if isinstance(c, Node) and c.tag == m["tag"]]
-            node = same[int(m["n"]) - 1] if 0 < int(m["n"]) <= len(same) else None
-        if node is None:
-            return None
-    return node
-
-
-def locate(note: dict, report: Report) -> dict:
-    """Where a note's quote is in this report: found, ambiguous, or missing."""
-    opened = report.opened
-    quote, section = _pattern(note["quote"]), _pattern(note["section"]) if note["section"] else None
-    context = _pattern(note["context"]) if note["context"] else None
-    named = _by_path(note["path"], report) if note["path"] else None
-    recorded = {"recorded_location": named.line} if named is not None else {}
-    if quote.fullmatch(""):
-        return {"status": "missing", **recorded}
-
-    def in_context(p: _Passage) -> bool:
-        return bool(context.search(p.flow[0]))
-
-    def is_whole(p: _Passage) -> bool:
-        return bool(quote.fullmatch(p.flow[0]))
-
-    def is_in(heading: str) -> bool:
-        if _shortened(note["section"], SECTION_UNITS):
-            return bool(section.match(_compact(heading)))
-        return bool(section.fullmatch(_compact(heading).strip("…"))) and heading.endswith("…") == note["section"].endswith("…")
-
-    def in_section(p: _Passage) -> bool:
-        return is_in(p.section)
-
-    def has_whole_words(p: _Passage) -> bool:
-        return any(whole for _, whole in _hits(quote, note["quote"], p.flow))
-
-    # What else the note says about its passage. A sentence comes with its paragraph unless it is the
-    # whole of it; selected words come with nothing, so matching a whole block means nothing there.
-    clues = [in_context] if context else [] if "Selection" in note["label"] else [is_whole]
-    clues += [in_section] if section else []
-
-    hits = [p for p in opened.passages if quote.search(p.flow[0])]
-    # Innermost only: a list item's paragraph, not the item as well.
-    outer = {id(a) for p in hits for a in _ancestors(p.node)}
-    hits = [p for p in hits if id(p.node) not in outer]
-    if len(hits) > 1:  # a word is often in a heading and in the text below it
-        hits = [p for p in hits if (p.node.tag in HEADINGS) == note["label"].startswith("Heading ")] or hits
-    if len(hits) > 1:  # "dose" is in "doses" too, but where the reviewer selected it, that would be a change
-        exact = [p for p in hits if has_whole_words(p)]
-        if exact and not any(p.node is named and not has_whole_words(p) for p in hits):
-            hits = exact
-    for agrees in clues:
-        if len(hits) > 1:
-            hits = [p for p in hits if agrees(p)] or hits
-    if not hits:
-        start, whole = opened.across_blocks(quote, note["quote"]) or (None, False)
-        if start is None:
-            return {"status": "missing", **recorded}
-        if not whole or (section and not is_in(opened.sections[id(start)])):
-            return {"status": "ambiguous", "lines": [start.line], **({} if whole else {"partial": True}), **recorded}
-        return {"status": "found", "how": "spans blocks", "line": start.line,
-                "moved": named is not None and named is not start}
-    # The same words elsewhere may be all that is left of a passage that was rewritten.
-    contradicted = (context or section) and not any(agrees(hits[0]) for agrees in clues)
-    if len(hits) > 1 or contradicted:
-        return {"status": "ambiguous", "lines": [p.node.line for p in hits], **recorded}
-    # So may words inside longer ones: "was 10" is in "was 105".
-    if not has_whole_words(hits[0]):
-        return {"status": "ambiguous", "lines": [hits[0].node.line], "partial": True, **recorded}
-    node = hits[0].node
-    return {"status": "found", "how": "text", "line": node.line, "moved": named is not None and named is not node}
-
-
-def notes(args) -> int:
-    report = load_report(Path(args.report))
-    try:
-        found, outside, source_line = parse_notes(Path(args.notes).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ReviewCopyError(f"{args.notes}: {exc}") from exc
-    latest: bool | None = None
-    log = Path(args.log) if args.log else log_path(default_output(report.path))
-    if args.log or log.is_file():
-        about = read_log(log)
-        if about["file"] == report.path.name:
-            latest = about["sha256"] == report.sha256
-    for note in found:
-        note["match"] = locate(note, report)
-    if args.json:
-        print(json.dumps({"matches_latest_copy": latest, "source_text_line": source_line, "outside_comments": outside,
-                          "notes": found}, indent=2, ensure_ascii=False))
-    else:
-        print({True: "The report has not changed since its latest review copy was built. If these notes came from an "
-                     "older copy, check each match.",
-               False: "WARNING: the report changed after its latest review copy was built; check each match.",
-               None: "WARNING: no build log for this report, so it may have changed since the review; check each "
-                     "match."}[latest])
-        for note in found:
-            m = note["match"]
-            where = {"found": lambda: f"{report.path}:{m['line']}" + (" (moved)" if m["moved"] else ""),
-                     "ambiguous": lambda: "AMBIGUOUS, ask the reviewer: possibly line "
-                                          + ", ".join(map(str, m["lines"]))
-                                          + " (the quote starts or ends inside a longer word or number there: the selection "
-                                            "was not exact, or the text changed)" * ("partial" in m),
-                     "missing": lambda: "NOT FOUND in this revision"}[m["status"]]()
-            if "recorded_location" in m:
-                where += f" (its recorded location is now line {m['recorded_location']}, which may have shifted)"
-            print(f"{note['n']}. [{note['reaction'] or 'Comment'}] {where}\n   Quote: {note['quote'][:200]}\n"
-                  f"   Comment: {note['comment']}")
-        for item in outside:
-            print(f"Outside the comments, line {item['line']}: {item['text']}")
-        if source_line:
-            print(f"The file ends with the page's own text (from line {source_line}), which is left out here.")
-    return 0 if all(n["match"]["status"] == "found" for n in found) else 1
-
-
-# ---------------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="review_copy", description="Prepare and read back a SpotCheck review copy")
+    parser = argparse.ArgumentParser(prog="review_copy", description="Prepare a SpotCheck review copy")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, run, text in (("check", check, "validate the reading guides"),
                             ("stamp", stamp, "record that guides were checked against the report"),
-                            ("build", build, "write the review copy"),
-                            ("notes", notes, "locate a reviewer's exported notes")):
+                            ("build", build, "write the review copy")):
         sub = commands.add_parser(name, help=text)
         sub.set_defaults(run=run)
         sub.add_argument("report", help="the finished report .html (never modified)")
-        if name == "notes":
-            sub.add_argument("--notes", required=True, help="Markdown from Save notes or Copy review")
-            sub.add_argument("--log", default=None, help="the build's log (default: .<report>-spotcheck.log.json beside it)")
-            sub.add_argument("--json", action="store_true")
-            continue
         sub.add_argument("--manifest", required=True, help="the report's .manifest.json")
         sub.add_argument("--guides", required=True, help="the report's .reading-guides.json")
         sub.add_argument("--root", default=None, help="base directory for manifest paths (default: the report's folder)")
@@ -1808,6 +1465,9 @@ def main(argv: list[str] | None = None) -> int:
         return exc.status
     except (LockError, OSError) as exc:
         print(f"review_copy: {exc}", file=sys.stderr)
+        return 2
+    except RecursionError:
+        print("review_copy: the report's markup is nested too deeply to check", file=sys.stderr)
         return 2
 
 

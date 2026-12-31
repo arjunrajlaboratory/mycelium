@@ -278,7 +278,7 @@ The memory cheatsheet (Phase 0.5) is format-independent and shared.
 
 - `skills/core/scripts/sync_html_report.py` — inline and fingerprint figures, data, and registered tables (`--check` for a read-only gate, `--reviewer-copy` for Phases 4–6).
 - `skills/core/scripts/check_html_report.py` — structure, self-containment, and slide rules; main-text word count (`--report-only` before Phase 9). It compares the runtime block with the installed pack's template.
-- `skills/core/scripts/review_copy.py` — check and stamp reading guides, build the optional review copy, and locate returned notes.
+- `skills/core/scripts/review_copy.py` — check and stamp reading guides, and build the optional review copy.
 - `SciReport.checkLayout()` — in the rendered page, lists slides whose content overflows.
 - `scitexlintr` ≥ 0.2 — values, figures, and data against the manifest (`--write` fills values).
 - `assets/report-template.html` — the template; `assets/html-example/` — the worked example and its generator.

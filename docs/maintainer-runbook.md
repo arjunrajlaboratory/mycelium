@@ -191,11 +191,12 @@ something new and durable, add it here in the same PR.
   Then open a review copy yourself. Every automated check passed on guides that
   opened "They do not.", and only reading one in the browser showed that the
   reviewer displays the answer without its question.
-  After a change to how returned notes are placed, flag every passage of a real
-  report in the browser, double-click some words too, and compare the old and new
-  results for the saved notes. SpotCheck does not extend a dragged selection to
-  whole words, and a word is often in a heading and in the text below it; the unit
-  tests had neither case.
+  Returned notes are read by the agent from the written instructions, not by a
+  script: a matcher took a fifth of the code and many of the review findings.
+  After changing those instructions, give a fresh agent only that document, a
+  real export, and a report revised since, with a changed number and a deleted
+  passage whose words remain elsewhere, and compare its answers with what you
+  changed.
 - The HTML report's runtime changes the page after loading: it numbers figures
   ("Figure 2" where the source says "Figure"), adds "▶ present" to headings, and
   returns from the slides asynchronously. Match quotes copied from a live page

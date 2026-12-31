@@ -22,10 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Guides live in `.reading-guides.json`, cite the manifest, and are stamped
     against the passage and evidence. A changed value, caption, or paragraph
     makes the guide stale and stops the build.
-  - `review_copy.py notes` finds the passage behind each comment a reviewer
-    sends back, or says that it cannot, and warns when the report has changed
-    since its latest review copy. It matches whole words and numbers, stops when
-    it cannot tell where a note begins, and lists text outside the comments.
+  - The reference document tells the agent how to read the notes a reviewer
+    sends back: find each passage, ask when the match is unclear, and treat a
+    reaction as a request to investigate rather than permission to edit.
   - The reviewer is the private SpotCheck package, which is not distributed
     with Mycelium. Set `MYCELIUM_SPOTCHECK` to a local copy. Without it (or
     without Node), reports are produced exactly as before.

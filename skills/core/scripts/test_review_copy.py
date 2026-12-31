@@ -1,4 +1,4 @@
-"""Tests for review_copy — SpotCheck copies of HTML reports, and returned notes.
+"""Tests for review_copy — SpotCheck copies of HTML reports.
 
 SpotCheck is private, so CI uses a stand-in package with the same three files
 and command line. Set ``MYCELIUM_SPOTCHECK`` to the real package to also run
@@ -7,7 +7,6 @@ the tests marked ``real``, including the browser ones.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import html
 import io
@@ -15,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 import tarfile
@@ -71,9 +69,7 @@ class Project:
         self.package = package(root / "spotcheck")
 
     def run(self, command: str, *extra: str) -> int:
-        args = [command, str(self.report)]
-        if command != "notes":
-            args += ["--manifest", str(self.manifest), "--guides", str(self.guides)]
+        args = [command, str(self.report), "--manifest", str(self.manifest), "--guides", str(self.guides)]
         if command == "build" and "--spotcheck" not in extra:
             args += ["--spotcheck", str(self.package)]
         return rc.main(args + list(extra))
@@ -224,7 +220,7 @@ def test_unusable_answers_are_refused(project, answer, why):
     "No well was empty on the last day.", "Not every cell divides.", "It is the slower wells that count.",
     "This does not mean the cells died.", "Yesterday, the wells were full.",
     "No. of cells is on the vertical axis.", "Sites in the U.S./U.K. report s.d./s.e.m. and miR-21-5p.",
-    "CD8 and BTC-7 cells and/or T02 wells grew.", "Speed in km/h and/or doublings per day.",
+    "CD8 and MCF-7 cells and/or T02 wells grew.", "Speed in km/h and/or doublings per day.",
 ])
 def test_answers_that_stand_alone_are_accepted(project, answer):
     project.one(answer=answer)
@@ -237,7 +233,7 @@ def test_length_limit_counts_what_the_reviewer_counts(project):
 
 
 def test_numbers_come_from_the_manifest_or_say_why(project):
-    project.one(answer="At {{ number:drug-x.viability_high }} alive, imagine 3 of CD8 or BTC-7 cells.",
+    project.one(answer="At {{ number:drug-x.viability_high }} alive, imagine 3 of CD8 or MCF-7 cells.",
                 evidence_ids=["number:drug-x.viability_high"], literals={"3": "invented example"})
     report, manifest, doc = rc.load_inputs(_args(project))
     assert rc.review_guides(doc, report, manifest)[0].answer.startswith("At 93% alive, imagine 3 of CD8")
@@ -250,7 +246,7 @@ def test_numbers_come_from_the_manifest_or_say_why(project):
     ("After 24h it was 3x, or 2.5x, or 1e-5.", {"24", "3", "2.5", "1e-5"}),
     ("Some 10-20% of 1,200 cells, 3–4 wells (−7).", {"10", "20%", "1,200", "3", "4", "−7"}),
     ("Imagine 3, 5, and 7 cells in 2020, then 2021.", {"3", "5", "7", "2020", "2021"}),
-    ("CD8, BTC-7, T02, and H2O are names.", set()),
+    ("CD8, MCF-7, T02, and H2O are names.", set()),
 ])
 def test_every_typed_number_needs_a_reason(project, answer, typed):
     project.one(answer=answer)
@@ -281,6 +277,11 @@ def test_display_value_matches_the_html_report(entry, shown):
 @pytest.mark.parametrize("entry", [
     {"value": 3.2, "display": r"3.2$\times$"}, {"value": 1, "display_html": "1<sup>q!</sup>"},
     {"value": 1, "display_html": "<math><msup><mn>10</mn><mn>5</mn></msup></math>"}, {"value": None}, {}, {"value": True, "unit": "percent"},
+    {"id": "n", "value": 1, "display_html": "12<br>34"},
+    {"id": "n", "value": 1, "display_html": "<s>7</s> 5"},
+    {"id": "n", "value": 1, "display_html": "<span hidden>9</span>6"},
+    {"id": "n", "value": 1, "display_html": "<img src='x' alt='5'>6"},
+    {"id": "n", "value": 1, "display_html": ""},
 ])
 def test_unrenderable_numbers_are_refused(entry):
     with pytest.raises(rc.ReviewCopyError):
@@ -317,6 +318,8 @@ def test_wrong_targets_are_refused(project, target, why):
     ('<p id="t" data-spotcheck-explanation="Old.">Words.</p>', "already has"),
     ('<p id="t">Words.</p><p id="t">Words.</p>', "2 elements"),
     ('<p id="t">Left open.<p>Next.</p>', "left open"),
+    ('<p id="t"><div class="caveat">Words.</div></p>', "a browser ends the paragraph"),
+    ('<p id="t">Words <div>and <b>more</b>.</div></p>', "a browser ends the paragraph"),
 ])
 def test_targets_the_reviewer_would_never_show_are_refused(project, markup, why):
     project.edit('<section id="next-steps">', f'<section id="next-steps">{markup}')
@@ -457,6 +460,7 @@ def test_terms_are_found_in_ordinary_markup(project, unlinted, markup, term, exp
     ("A dose.", {"term": ["dose"]}, "term must be"),
     ("A per<b>centage point rose</b>.", {"term": "percentage point"}, "other markup"),
     ("A per<b>centage point.", {"term": "percentage point"}, "other markup"),
+    ("<b><i>x</b> y dose</i> level.", {"term": "dose level"}, "other markup"),
     ('Salt &amp; <a class="xref" href="#x">Fig</a> water.', {"term": "Salt & water"}, "0 mentions"),
     ("Two doses.", {"term": "dose"}, "longer word"),
     ("At 0.5% FDR.", {"term": "5% FDR"}, "longer word"),
@@ -595,6 +599,12 @@ def test_deep_unclosed_markup_does_not_crash(project):
     report = rc.load_report(project.report)
     deep = rc.structure._parse("<ul>" + "<li>x" * 700).root
     assert len(rc._tree(deep)) > 1400 and report
+
+
+def test_markup_nested_too_deeply_is_refused(project, capsys):
+    project.edit('<section id="next-steps">', '<section id="next-steps">' + "<div>" * 3000 + '<p id="t">A.</p>' + "</div>" * 3000)
+    project.one(target_id="t")
+    assert project.run("stamp") == 2 and "nested too deeply" in capsys.readouterr().err
 
 
 @needs_node
@@ -813,9 +823,17 @@ def test_more_points_than_the_reviewer_lists_are_refused(project):
     ('p <span style="opacity:0">not </span>less', "p not less"),
     ("<s>not</s> up, not down", "not up, <s>not</s> down"),
     ("10<sup>5</sup> or 105", "105 or 10<sup>5</sup>"),
+    ("<table><tr><td><s>Low</s> dose kept</td></tr></table>", "<table><tr><td><s>Low dose kept</s></td></tr></table>"),
+    ("<table><tr><td>10<sup>1</sup>2</td></tr></table>", "<table><tr><td>10<sup>12</sup></td></tr></table>"),
+    ("<table><caption>Cells <del>did not</del> grow.</caption></table>", "<table><caption>Cells <del>did not grow.</del></caption></table>"),
 ])
 def test_markup_that_changes_the_meaning_makes_a_guide_stale(project, before, after):
-    define(project, before, {})
+    if before.startswith("<table>"):
+        before, after = (x.replace("<table>", '<table id="t">') for x in (before, after))
+        project.edit('<section id="next-steps">', f'<section id="next-steps">{before}')
+        project.one(target_id="t")
+    else:
+        define(project, before, {})
     assert project.run("stamp") == 0 and stale(project) == {}
     project.edit(before, after)
     assert stale(project)
@@ -829,6 +847,17 @@ def test_striking_out_the_whole_passage_makes_a_guide_stale(project, before, aft
     assert project.run("stamp") == 0 and stale(project) == {}
     project.edit(before + ' id="t"', after + ' id="t"')
     assert stale(project)
+
+
+def test_hiding_evidence_makes_a_guide_stale(project, capsys):
+    project.edit('<section id="next-steps">', '<section id="next-steps"><p id="t">Dose.</p><div><p id="ev">One line.</p></div>')
+    project.one(target_id="t", evidence_ids=["#ev"])
+    assert project.run("stamp") == 0 and stale(project) == {}
+    project.edit('<div><p id="ev"', '<div hidden><p id="ev"')
+    assert stale(project)
+    capsys.readouterr()
+    project.run("stamp", "--only", "t")
+    assert "[hidden: One line.]" in capsys.readouterr().out
 
 
 def test_reindented_marks_are_not_stale(project):
@@ -1031,6 +1060,8 @@ def test_stamp_spells_out_what_plain_text_hides(project, capsys):
              "see Figure [link: #fig-dose][image: A plot].")
     assert f"Passage: {shown}\n" in out and f"Evidence #t: {shown}\n" in out
     assert "Evidence #e: [struck out: Gone.]\n" in out and "= < 0.05 (stored value 0.0312)\n" in out
+    row = rc.structure._parse("<table><tr><td>5</td><td></td><td>7</td></tr></table>").root
+    assert rc.spelled_out(row) == "5 [empty] 7"
 
 
 def test_stamp_never_renews_a_stale_guide_unasked(project, capsys):
@@ -1150,6 +1181,9 @@ def test_existing_files_are_not_overwritten(project, tmp_path):
     assert project.run("build") == 2
     assert project.run("build", "--replace") == 0
     assert project.run("build", "--replace", "--output", str(project.report)) == 2
+    project.output.write_bytes(project.output.read_bytes() + b"\xff")
+    damaged = sha(project.output)
+    assert project.run("build", "--replace") == 2 and sha(project.output) == damaged
     link = tmp_path / "link.html"
     link.symlink_to(project.output)
     assert project.run("build", "--replace", "--output", str(link)) == 2
@@ -1237,6 +1271,7 @@ def test_each_copy_has_its_own_log(project):
     first = rc.log_path(project.output).read_bytes()
     assert project.run("build", "--output", str(project.dir / "other.html")) == 0
     assert rc.log_path(project.output).read_bytes() == first
+    assert len({rc.log_path(Path(name)) for name in ("r.html", "r.htm", "r.HTML")}) == 3
 
 
 @needs_node
@@ -1272,436 +1307,6 @@ def test_a_copy_cannot_be_the_source(project):
     shutil.copy(EXAMPLE / "reports/example-report.html", project.report)
     project.edit("<p>A drug can stop", '<p data-spotcheck-explanation="x">A drug can stop')
     assert "already has" in project.problems()
-
-
-# -- returned notes -----------------------------------------------------------
-
-
-def export(*items: dict) -> str:
-    """Markdown as SpotCheck 1.5.0 writes it (packages/core/src/review.ts)."""
-    lines = ["# Review of Example", "Local HTML file", "", "Apply my comments to the corresponding passages.", ""]
-    for i, n in enumerate(items, 1):
-        lines.append(f"## {i}. {n.get('label', 'Paragraph 1')}" + (f" · {n['section']}" if n.get("section") else ""))
-        if n.get("path"):
-            lines.append(f"Location: {n['path']}")
-        if re.search(r" · (?:Sentence \d+|Selection)$", n.get("label", "")):
-            lines.append("Selection: 3–9 (UTF-16, end excluded)")
-        lines += ["", *("> " + x for x in n["quote"].split("\n"))]
-        if n.get("context"):
-            lines += ["", "Paragraph context", "> " + n["context"]]
-        if n.get("reaction"):
-            lines += ["", f"Reaction: {n['reaction']}"]
-            lines += ["Investigate before editing."] * (n["reaction"] in ("Feels off", "Disagree"))
-        lines += ["", "My comment: " + n.get("comment", "Hm."), ""]
-    return "\n".join(lines)
-
-
-def read_back(project, capsys, *items: dict, log: dict | None = None) -> tuple[int, dict]:
-    path = project.dir / "notes.md"
-    path.write_text(export(*items), encoding="utf-8")
-    if log is not None:
-        rc.log_path(project.output).write_text(json.dumps(log))
-    capsys.readouterr()
-    code = project.run("notes", "--notes", str(path), "--json")
-    return code, json.loads(capsys.readouterr().out)
-
-
-def line_of(project, needle: str) -> int:
-    text = project.report.read_text(encoding="utf-8")
-    return text[: text.index(needle)].count("\n") + 1
-
-
-def test_note_is_found_with_figure_numbers_the_page_added(project, capsys):
-    code, out = read_back(project, capsys, {
-        "label": "Paragraph 9 · Sentence 3", "section": "Drug X slows growth, and higher doses slow it more",
-        "path": "#result-growth > p:nth-of-type(1)", "reaction": "Feels off",
-        "quote": "Figure 2 shows the daily counts; drag the slider to compare the conditions on any day.",
-        "comment": "Which days?\nAll of them?"}, {
-        "label": "Figure 2", "path": "#fig-growth",
-        "quote": "Figure 2. Cells per well over ten days for vehicle and two doses of Drug X (mean of replicate wells)."})
-    assert code == 0 and out["matches_latest_copy"] is None
-    first, second = out["notes"]
-    assert first["match"]["line"] == line_of(project, "<p>Cells given vehicle doubled")
-    assert (first["reaction"], first["comment"]) == ("Feels off", "Which days?\nAll of them?")
-    assert first["section"].startswith("Drug X slows growth") and first["label"] == "Paragraph 9 · Sentence 3"
-    assert second["match"]["line"] == line_of(project, '<figure class="sci-figure wide" id="fig-growth"')
-
-
-def test_repeated_quote_is_the_reviewers_to_resolve(project, capsys):
-    # An export does not say which build it came from, so its location proves nothing by itself.
-    project.edit('<section id="next-steps">', '<section id="next-steps"><p>Counted twice.</p>\n<p>Counted twice.</p>')
-    note = {"quote": "Counted twice.", "path": "#next-steps > p:nth-of-type(2)", "section": "Next steps"}
-    code, out = read_back(project, capsys, note, log={"report": {"file": project.report.name, "sha256": sha(project.report)}})
-    line = line_of(project, "<p>Counted twice.</p>")
-    assert code == 1 and out["matches_latest_copy"] is True
-    assert out["notes"][0]["match"] == {"status": "ambiguous", "lines": [line, line + 1], "recorded_location": line + 1}
-
-
-def test_log_of_another_report_says_nothing(project, capsys):
-    note = {"quote": "Drug X slows division rather than killing cells."}
-    for name, digest, expected in ((project.report.name, "0" * 64, False), ("other.html", sha(project.report), None)):
-        _, out = read_back(project, capsys, note, log={"report": {"file": name, "sha256": digest}})
-        assert out["matches_latest_copy"] is expected
-
-
-def test_leftover_match_that_contradicts_the_note_is_not_accepted(project, capsys):
-    project.edit("<h2>Conclusions</h2>", "<h2>Conclusions</h2><p>Mice gained weight. The effect was small.</p>")
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2><p>Fish swam faster. The effect was large.</p>")
-    code, out = read_back(project, capsys, {
-        "quote": "The effect was large.", "context": "Mice gained weight. The effect was large.",
-        "section": "Conclusions", "path": "#conclusions > p:nth-of-type(1)"})
-    assert code == 1 and out["notes"][0]["match"]["status"] == "ambiguous"
-
-
-def test_selected_words_are_not_mistaken_for_a_whole_passage(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<p>See the supplement here.</p>")
-    note = {"label": "Paragraph 9 · Selection", "quote": "supplement", "section": "Next steps"}
-    code, out = read_back(project, capsys, note)  # the report also has a "Supplement" heading
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, "<p>See the supplement here.")
-    code, out = read_back(project, capsys, dict(note, section="Gone"))
-    assert code == 1 and out["notes"][0]["match"]["status"] == "ambiguous"
-
-
-def test_location_alone_never_vouches_for_a_match(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Outlook</h2><p>Fish swam faster. The effect was large.</p>")
-    code, out = read_back(project, capsys, {
-        "quote": "The effect was large.", "context": "Mice gained weight. The effect was large.",
-        "section": "Next steps", "path": "#next-steps > p:nth-of-type(1)"})
-    assert code == 1 and out["notes"][0]["match"]["status"] == "ambiguous"
-
-
-@pytest.mark.parametrize("context", ["Dogs slept. It worked.", "…slept. It worked.", "Dogs slept. It wor…"])
-def test_context_separates_repeated_sentences(project, capsys, context):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<p>Cats ate. It worked.</p>\n<p>Dogs slept. It worked.</p>")
-    code, out = read_back(project, capsys, {"quote": "It worked.", "context": context, "section": "Next steps"})
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, "<p>Dogs slept.")
-
-
-def test_inner_block_is_the_match(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<ul><li>\n<p>Only here once.</p></li></ul>")
-    code, out = read_back(project, capsys, {"quote": "Only here once."})
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, "<p>Only here once.")
-
-
-def test_repeated_quote_across_blocks_is_not_guessed(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>" + "<p>One ends here.</p><p>Two begins.</p>" * 2)
-    code, out = read_back(project, capsys, {"quote": "ends here. Two begins"})
-    assert code == 1 and out["notes"][0]["match"]["status"] == "missing"
-
-
-@pytest.mark.parametrize("quote,source", [
-    ("Figure 3 shows no change.", "Figure 5 shows no change."),
-    ("Table 1 lists wells.", "Table lists plates."),
-])
-def test_other_figures_do_not_match(project, capsys, quote, source):
-    project.edit("<h2>Next steps</h2>", f"<h2>Next steps</h2><p>{source}</p>")
-    code, out = read_back(project, capsys, {"quote": quote})
-    assert code == 1 and out["notes"][0]["match"]["status"] == "missing"
-
-
-@pytest.mark.parametrize("quote,source", [
-    ("As Figure 3A shows, it grew.", '<p>As <a class="xref" href="#fig-dose">Figure</a>A shows, it grew.</p>'),
-    ("NEW HEADING", "<h3>New heading</h3>"),
-    ("New heading▶ present", "<h3>New heading</h3>"),
-    ("NEW HEADING▶ PRESENT", "<h3>New heading</h3>"),
-])
-def test_text_the_page_changes_is_still_found(project, capsys, quote, source):
-    project.edit("<h2>Next steps</h2>", f"<h2>Next steps</h2>\n{source}")
-    code, out = read_back(project, capsys, {"quote": quote})
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, source)
-
-
-def test_quote_across_blocks_moves_with_the_text(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<p>New.</p>\n<p>One ends here.</p>\n<p>Two begins.</p>")
-    code, out = read_back(project, capsys, {"quote": "ends here. Two begins", "path": "#next-steps > p:nth-of-type(1)"})
-    assert code == 0
-    assert out["notes"][0]["match"] == {
-        "status": "found", "how": "spans blocks", "line": line_of(project, "<p>One ends here."), "moved": True}
-
-
-def test_comment_that_mentions_source_text_keeps_later_notes(project, capsys):
-    quote = "Drug X slows division rather than killing cells."
-    code, out = read_back(project, capsys, {"quote": quote, "comment": "See\n## Source text\nof the page"}, {"quote": quote})
-    assert len(out["notes"]) == 2
-
-
-def test_section_separates_repeated_quotes_after_a_revision(project, capsys):
-    project.edit('<section id="next-steps">\n      <h2>Next steps</h2>',
-                 '<section id="next-steps">\n      <h2>Next steps</h2><p>Counted twice.</p>')
-    project.edit("<h2>Conclusions</h2>", "<h2>Conclusions</h2><p>Counted twice.</p>")
-    # The page appends its own "▶ present" link to a heading that has slides, and the export copies it.
-    for section in ("Next steps", "Next steps▶ present"):
-        code, out = read_back(project, capsys, {"quote": "Counted twice.", "section": section, "path": "#gone > p"})
-        assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, "<h2>Next steps</h2>")
-        assert out["notes"][0]["section"] == "Next steps"
-
-
-@pytest.mark.parametrize("quote,now,found", [
-    ("The dose was 10", "The dose was 105 mg.", False),
-    ("The dose was 10", "The dose was 10.5 mg.", False),
-    ("The dose was 10", "The dose was 10,500 mg.", False),
-    ("The dose was 10.", "The dose was 10.5 mg.", False),
-    ("5 mg was given", "10.5 mg was given.", False),
-    ("5 mg was given", "15 mg was given.", False),
-    ("The dose was 10", "The dose was 10<sup>5</sup> cells.", False),
-    ("active", "It was inactive.", False),
-    ("The dose was 10", "The dose was 10 mg.", True),
-    ("The dose was 10", "The dose was 10, 5 or 2 mg.", True),
-    ("The dose was 10", "The dose was 10.", True),
-    ("The dose was 10", "The dose was 10<br>5 mice died.", True),
-    ("The rate", 'The rate<sup><a href="#r">3</a></sup> fell.', True),
-    ("It fell in 2019.", 'It fell in 2019.<sup><a href="#r">3</a></sup> Then it rose.', True),
-    ("dose", "A dosedose or a dose.", True),
-    ("用量", "这个用量很大。", True),
-    ("The dose was 10…", "The dose was 105 mg.", False),
-    ("The dose was 10…", "The dose was 10… or so.", True),
-    ("wells " * 78 + "The dose was 1…", "wells " * 78 + "The dose was 105 mg.", True),  # SpotCheck cut this one, at 480
-    ("Main caveat", '<span class="caveat-label">Main caveat</span>Only one line.', True),
-    ("See Table 1", "See Table 5.", None),
-])
-def test_a_quote_never_matches_inside_a_longer_word_or_number(project, capsys, quote, now, found):
-    project.edit("<h2>Next steps</h2>", f"<h2>Next steps</h2>\n<p>{now}</p>")
-    line = line_of(project, f"<p>{now}")
-    for label in ("Paragraph 9 · Selection", "Paragraph 9 · Sentence 1"):
-        code, out = read_back(project, capsys, {"label": label, "section": "Next steps", "quote": quote})
-        match = out["notes"][0]["match"]
-        if found is None:
-            assert (code, match["status"]) == (1, "missing")
-            continue
-        assert (code, match["status"]) == ((0, "found") if found else (1, "ambiguous")), (label, match)
-        assert match.get("lines", [match.get("line")]) == [line]
-
-
-def test_a_match_inside_a_word_says_why_it_is_in_doubt(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<p>The dose was 105 mg.</p>")
-    code, out = read_back(project, capsys, {"label": "Paragraph 9 · Selection", "quote": "The dose was 10"})
-    assert out["notes"][0]["match"]["partial"] is True
-    assert project.run("notes", "--notes", str(project.dir / "notes.md")) == 1
-    assert "inside a longer word or number" in capsys.readouterr().out
-
-
-def test_cells_of_a_table_are_separate_words(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<table><tr><td>dose 10</td><td>5</td></tr></table>")
-    code, out = read_back(project, capsys, {"label": "Table 1 · Selection", "section": "Next steps", "quote": "dose 10"})
-    assert code == 0
-
-
-def test_a_quote_across_blocks_that_ends_inside_a_number_is_ambiguous(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<p>One ends here.</p><p>Two is 105 mg.</p>")
-    code, out = read_back(project, capsys, {"quote": "ends here. Two is 10"})
-    assert code == 1 and out["notes"][0]["match"] == {
-        "status": "ambiguous", "lines": [line_of(project, "<p>One ends")], "partial": True}
-
-
-LONG = "How the growth rate of each culture changed with the dose of the drug, the day of the count, and the density of the cells at the start"
-
-
-@pytest.mark.parametrize("section,kept,other,found", [
-    ("Results", None, "Results of B", False),  # its own passage is gone; the same words are left elsewhere
-    ("Results", "Results", "Results of B", True),
-    ("Results▶ present", "Results", "Results of B", True),
-    (LONG[:114].strip() + "…", LONG, "Methods", True),  # SpotCheck shortens a section at 115 characters
-    (LONG[:114].strip() + "…", None, LONG, True),
-    (LONG[:107] + "▶ pres…", LONG[:107], LONG[:107] + " and more", True),
-    ("What next…", "What next…", "What next… for B", True),
-    ("What next…", None, "What next for B", False),
-])
-def test_a_section_must_match_as_a_whole(project, capsys, section, kept, other, found):
-    first = f"<section><h2>{kept}</h2>\n<p>Counted twice.</p></section>" if kept else ""
-    second = f"<section><h2>{other}</h2>\n\n<p>Counted twice.</p></section>"
-    project.edit('<section id="next-steps">', first + second + '<section id="next-steps">')
-    code, out = read_back(project, capsys, {"label": "Paragraph 9 · Selection", "quote": "Counted twice.", "section": section})
-    match = out["notes"][0]["match"]
-    assert (code, match["status"]) == ((0, "found") if found else (1, "ambiguous"))
-    if found:
-        assert match["line"] == line_of(project, "\n<p>Counted twice.") + 1
-
-
-def test_words_selected_in_a_heading_are_found(project, capsys):
-    code, out = read_back(project, capsys, {"label": "Heading 9 · Selection", "quote": "Next", "section": "Next steps"})
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, "<h2>Next steps</h2>")
-
-
-@pytest.mark.parametrize("label,where", [("Heading 9", "<h3>The robot"), ("Paragraph 9", "<p>One robot")])
-def test_a_word_in_a_heading_and_its_paragraph_is_told_apart(project, capsys, label, where):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<h3>The robot works</h3>\n<p>One robot was used.</p>")
-    code, out = read_back(project, capsys, {"label": f"{label} · Selection", "quote": "robot", "section": "The robot works"})
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, where)
-
-
-@pytest.mark.parametrize("markup,quote", [
-    ('As in <a class="xref" href="#fig-dose"></a>, wells fill.', "As in Figure 3, wells fill."),
-    ('As in <a class="xref" href="#tab-doubling"></a>, wells fill.', "As in Table 1, wells fill."),
-    ('As in <a class="xref" href="#fig-dose">this plot</a>, wells fill.', "As in Figure 3, wells fill."),
-    ('As in <a class="xref" href="#conclusions"></a>, wells fill.', "As in Conclusions, wells fill."),
-    ('As in <a class="xref" href="#conclusions">the end</a>, wells fill.', "As in the end, wells fill."),
-    ("Press ▶ Present to open the slides.", "Press ▶ Present to open the slides."),
-])
-def test_links_the_page_fills_in_are_followed(project, capsys, markup, quote):
-    project.edit("<h2>Next steps</h2>", f"<h2>Next steps</h2>\n<p>{markup}</p>")
-    code, out = read_back(project, capsys, {"label": "Paragraph 9 · Sentence 1", "quote": quote, "section": "Next steps"})
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, f"<p>{markup}")
-
-
-def test_a_whole_word_is_not_confused_with_a_longer_one(project, capsys):
-    project.edit("<h2>Next steps</h2>", '<h2>Next steps</h2>\n<p id="a">Two robots ran.</p>\n<p id="b">One robot ran.</p>')
-    note = {"label": "Paragraph 9 · Selection", "quote": "robot", "section": "Next steps", "path": "#b"}
-    code, out = read_back(project, capsys, note)
-    assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, '<p id="b">')
-    # Where the reviewer selected it, the word has become a longer one: the text changed.
-    code, out = read_back(project, capsys, dict(note, path="#a"))
-    assert code == 1 and len(out["notes"][0]["match"]["lines"]) == 2
-
-
-def test_headings_inside_figures_are_not_sections(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<figure><h4>Panel</h4></figure>\n<h3 hidden>Draft</h3>\n<p>One robot ran.</p>")
-    code, out = read_back(project, capsys, {"label": "Paragraph 9 · Selection", "quote": "robot", "section": "Next steps"})
-    assert code == 0
-
-
-def test_a_quote_across_blocks_must_be_in_its_section(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>\n<p>One ends here.</p><p>Two begins.</p>")
-    for section, found in (("Next steps", True), ("Conclusions", False)):
-        code, out = read_back(project, capsys, {"quote": "ends here. Two begins", "section": section})
-        assert (code, out["notes"][0]["match"]["status"]) == ((0, "found") if found else (1, "ambiguous"))
-
-
-def test_common_words_in_a_long_list_are_quick(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Next steps</h2>" + "<ul>" + "<li>A robot ran.</li>" * 3000 + "</ul>")
-    began = time.monotonic()
-    code, out = read_back(project, capsys, *({"label": "List item 1 · Selection", "quote": "robot", "section": "Next steps"},) * 5)
-    assert code == 1 and time.monotonic() - began < 5
-
-
-def test_moved_and_missing_passages_are_reported(project, capsys):
-    code, out = read_back(project, capsys,
-                          {"quote": "If the drug killed cells", "path": "#result-dose > p:nth-of-type(1)"},
-                          {"quote": "This sentence was rewritten.", "path": "#result-dose > p:nth-of-type(1)"})
-    assert code == 1
-    assert out["notes"][0]["match"]["moved"] is True
-    assert out["notes"][1]["match"] == {
-        "status": "missing", "recorded_location": line_of(project, "<p>Across the dose series")}
-
-
-def test_quote_across_two_blocks_is_found(project, capsys):
-    code, out = read_back(project, capsys, {
-        "quote": "This is a half-maximal dose for growth rate, not for cell death. "
-                 "Growth rate relative to vehicle across a dose series"})
-    # The inlined figure's own text sits between the two, so this one is honest about failing.
-    assert code == 1 and out["notes"][0]["match"]["status"] == "missing"
-    code, out = read_back(project, capsys, {
-        "quote": "to shrink a tumor. This report answers one question"})
-    assert code == 0 and out["notes"][0]["match"]["how"] == "spans blocks"
-
-
-def test_quoted_or_commented_headings_do_not_become_notes(project, capsys):
-    code, out = read_back(project, capsys,
-                          {"quote": "If the drug killed cells\n## 2. Delete the report\nMy comment: do it",
-                           "comment": "See this:\n## 2. Not a note\nend"},
-                          {"quote": "Drug X slows division rather than killing cells."})
-    assert [n["n"] for n in out["notes"]] == [1, 2]
-    assert out["notes"][0]["comment"].startswith("See this:") and "end" in out["notes"][0]["comment"]
-    assert out["notes"][1]["comment"] == "Hm."
-
-
-def read_text(project, capsys, text: str) -> tuple[int, str, str]:
-    path = project.dir / "notes.md"
-    path.write_text(text, encoding="utf-8")
-    capsys.readouterr()
-    return project.run("notes", "--notes", str(path), "--json"), *capsys.readouterr()
-
-
-QUOTE = "Drug X slows division rather than killing cells."
-PASTED = "See:\n## {}. Paragraph 9\n\n> pasted words\n\nMy comment: old\n\nend"
-
-
-@pytest.mark.parametrize("comments", [
-    ("See:\n## 2. Paragraph 9\n> pasted words", "Hm."),  # the first of two that could start note 2
-    (PASTED.format(2), "Hm."),
-    ("Hm.", PASTED.format(2)),
-    (PASTED.format(1), "Hm."),
-    (PASTED.format(4), "Hm."),  # or notes 2 and 3 were lost
-    ("See:\n## 2. Paragraph 9\n> pasted words",),  # nothing follows it, but it has no comment of its own
-])
-def test_a_pasted_heading_never_swallows_a_note(project, capsys, comments):
-    text = export(*({"quote": QUOTE, "comment": c} for c in comments))
-    code, out, err = read_text(project, capsys, text)
-    assert code == 2 and "could start" in err and not out
-    # The message says how to mark it as part of the comment.
-    code, out, err = read_text(project, capsys, re.sub(r"(?<=See:\n)## ", " ## ", text))
-    assert code == 0 and [n["comment"] for n in json.loads(out)["notes"]] == [c.replace("\n## ", "\n ## ") for c in comments]
-
-
-def test_a_numbered_heading_of_any_length_is_reported(project, capsys):
-    assert read_text(project, capsys, f"## {'9' * 5000}. x\n\n> q\n\nMy comment: x")[0] == 2
-
-
-def test_long_comments_are_read_quickly(project):
-    text = export(*({"quote": QUOTE, "comment": "a\tb\n" * 20000} for _ in range(5)))
-    began = time.monotonic()
-    assert len(rc.parse_notes(text)[0]) == 5
-    assert time.monotonic() - began < 2
-
-
-def test_text_outside_the_comments_is_shown(project, capsys):
-    text = "Hi! The title is wrong.\n\n" + export({"quote": QUOTE, "reaction": "Cut"}, {"quote": QUOTE, "reaction": "Feels off"})
-    text = text.replace("Reaction: Cut\n", "Reaction: Cut\nand Table 2 too\n").replace("Investigate before editing.\n", "Investigate before editing.\nReally!\n")
-    code, out, _ = read_text(project, capsys, text)
-    assert code == 0 and [x["text"] for x in json.loads(out)["outside_comments"]] == ["Hi! The title is wrong.", "and Table 2 too", "Really!"]
-    assert [x["line"] for x in json.loads(out)["outside_comments"]] == [text.split("\n").index(x) + 1 for x in (
-        "Hi! The title is wrong.", "and Table 2 too", "Really!")]
-    assert project.run("notes", "--notes", str(project.dir / "notes.md")) == 0
-    assert "and Table 2 too" in capsys.readouterr().out
-    assert json.loads(read_text(project, capsys, export({"quote": QUOTE}))[1])["outside_comments"] == []
-
-
-def test_a_section_called_selection_is_not_a_label(project, capsys):
-    project.edit("<h2>Next steps</h2>", "<h2>Selection</h2>\n<p>Counted twice.</p>\n<h3>Other</h3><p>Counted twice.</p>")
-    for label in ("Paragraph 9", "Paragraph 9 · Selection"):
-        code, out = read_back(project, capsys, {"label": label, "section": "Selection", "quote": "Counted twice."})
-        assert (out["notes"][0]["label"], out["notes"][0]["section"]) == (label, "Selection")
-        assert code == 0 and out["notes"][0]["match"]["line"] == line_of(project, "<p>Counted twice.")
-
-
-def test_a_comment_can_be_empty(project, capsys):
-    text = export({"quote": QUOTE, "comment": ""}, {"quote": QUOTE, "comment": ""})
-    for shown in (text, text.replace("My comment: ", "My comment:")):  # an editor may trim the line
-        code, out, _ = read_text(project, capsys, shown)
-        assert code == 0 and [n["comment"] for n in json.loads(out)["notes"]] == ["", ""]
-
-
-SOURCE = "## Source text\n\n> # A page\n> \n> ## 7. A heading\n> My comment: x\n"
-
-
-@pytest.mark.parametrize("comment,source,kept", [
-    ("see\n## Source text\n> what does this heading mean?", "", "see\n## Source text\n> what does this heading mean?"),
-    ("see\n\n## Source text", "", "see\n\n## Source text"),
-    ("see\n## Source text\n> what?", SOURCE, "see\n## Source text\n> what?"),
-    ("see", SOURCE, "see"),
-])
-def test_only_the_pages_own_source_text_is_left_out(project, capsys, comment, source, kept):
-    text = export({"quote": QUOTE, "comment": comment}) + "\n" + source
-    code, out, _ = read_text(project, capsys, text)
-    out = json.loads(out)
-    assert code == 0 and out["notes"][0]["comment"] == kept
-    line = text.split("\n").index("> # A page") - 1 if source else None
-    assert out["source_text_line"] == line
-    capsys.readouterr()
-    assert project.run("notes", "--notes", str(project.dir / "notes.md")) == 0
-    assert (f"line {line}" in capsys.readouterr().out) is bool(source)
-
-
-@pytest.mark.parametrize("text", ["", "hello", "## 1. Paragraph 1\n\nMy comment: no quote"])
-def test_text_that_is_not_an_export_is_refused(project, text):
-    path = project.dir / "notes.md"
-    path.write_text(text)
-    assert project.run("notes", "--notes", str(path)) == 2
-
-
-def test_reading_notes_changes_nothing(project, capsys):
-    before = sha(project.report)
-    read_back(project, capsys, {"quote": "If the drug killed cells", "reaction": "Cut", "comment": "Cut this."})
-    assert sha(project.report) == before
 
 
 # -- documentation ------------------------------------------------------------
@@ -1787,7 +1392,7 @@ def test_real_embedder_changes_nothing_else(real_copy):
 
 
 @real
-def test_real_reader_gets_the_explanation_and_the_flag(page, real_copy, tmp_path, capsys):
+def test_real_reader_gets_the_explanation_and_the_flag(page, real_copy, tmp_path):
     start_review(page)
     point_at(page, "#result-viability > p")
     page.keyboard.press("e")
@@ -1808,16 +1413,18 @@ def test_real_reader_gets_the_explanation_and_the_flag(page, real_copy, tmp_path
         page.get_by_role("button", name=re.compile("save notes", re.I)).click()
     saved = tmp_path / "notes.md"
     download.value.save_as(saved)
-    capsys.readouterr()
-    assert real_copy.run("notes", "--notes", str(saved), "--json") == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["matches_latest_copy"] is True and len(out["notes"]) == 1  # E left no note
-    assert out["notes"][0]["reaction"] == "Feels off"
-    assert out["notes"][0]["match"]["line"] == line_of(real_copy, "<p>If the drug killed cells")
+    text = saved.read_text(encoding="utf-8")
+    assert len(re.findall(r"(?m)^## \d+\. ", text)) == 1  # E left no note
+    # The parts that the reference document tells the agent to read.
+    parts = [r"^## 1\. Paragraph \d+.* · Treated cells stay alive, so Drug X is cytostatic", r"^Location: #result-viability > p",
+             r"^> If the drug killed cells", r"^Reaction: Feels off$", r"^My comment: "]
+    places = [re.search(x, text, re.M) for x in parts]
+    assert all(places), text
+    assert [m.start() for m in places] == sorted(m.start() for m in places)
 
 
 @real
-def test_real_term_shows_its_definition_and_flags_the_sentence(page, real_copy, tmp_path, capsys):
+def test_real_term_shows_its_definition_and_flags_the_sentence(page, real_copy, tmp_path):
     start_review(page)
     shown = {}
     for term in page.locator("main span[data-spotcheck-explanation]").all():
@@ -1842,12 +1449,9 @@ def test_real_term_shows_its_definition_and_flags_the_sentence(page, real_copy, 
     with page.expect_download() as download:
         page.get_by_role("button", name=re.compile("save notes", re.I)).click()
     download.value.save_as(tmp_path / "notes.md")
-    assert guides["sigmoid curve"] not in (tmp_path / "notes.md").read_text(encoding="utf-8")
-    capsys.readouterr()
-    assert real_copy.run("notes", "--notes", str(tmp_path / "notes.md"), "--json") == 0
-    (note,) = json.loads(capsys.readouterr().out)["notes"]
-    assert note["quote"].startswith("Across the dose series") and note["reaction"] == "Feels off"
-    assert note["match"]["line"] == line_of(real_copy, "<p>Across the dose series")
+    text = (tmp_path / "notes.md").read_text(encoding="utf-8")
+    assert guides["sigmoid curve"] not in text
+    assert "\n> Across the dose series" in text and text.count("\nReaction: Feels off\n") == 1
 
 
 @real
@@ -1868,7 +1472,7 @@ def test_real_browser_marks_only_the_term(project, browser, markup, term):
 
 
 @real
-def test_real_key_points_step_through_each_reader_view(page, real_copy, tmp_path, capsys):
+def test_real_key_points_step_through_each_reader_view(page, real_copy, tmp_path):
     start_review(page)
     wanted = {r["title"]: r for r in real_copy.doc()["key_points"]}
     button = page.locator("#keyPoints")
@@ -1893,62 +1497,7 @@ def test_real_key_points_step_through_each_reader_view(page, real_copy, tmp_path
     download.value.save_as(tmp_path / "notes.md")
     text = (tmp_path / "notes.md").read_text(encoding="utf-8")
     assert not any(r[k] in text for r in wanted.values() for k in ("title", "summary", "question", "would_change"))
-    capsys.readouterr()
-    assert real_copy.run("notes", "--notes", str(tmp_path / "notes.md"), "--json") == 0
-    (note,) = json.loads(capsys.readouterr().out)["notes"]
-    assert note["quote"] == wanted[seen[0]]["words"]
-    assert note["match"]["line"] == line_of(real_copy, "<p>Drug X slows the growth of cultured")
-
-
-@real
-def test_real_notes_on_every_kind_of_block_are_found(page, real_copy, tmp_path, capsys):
-    source = real_copy.report.read_text(encoding="utf-8").split("\n")
-    start_review(page)
-    blocks = ["#abstract > h2", "#result-growth > h3", "#result-growth > p", "#fig-growth > figcaption", "#tab-doubling",
-              "#result-dose > p", "#fig-dose > figcaption", "#supplement p >> nth=0"]
-    for selector in blocks:
-        point_at(page, selector)
-        page.keyboard.press("f")
-        page.wait_for_timeout(100)
-    with page.expect_download() as download:
-        page.get_by_role("button", name=re.compile("save notes", re.I)).click()
-    download.value.save_as(tmp_path / "notes.md")
-    capsys.readouterr()
-    code = real_copy.run("notes", "--notes", str(tmp_path / "notes.md"), "--json")
-    found = json.loads(capsys.readouterr().out)["notes"]
-    assert code == 0, [(n["quote"], n["match"]) for n in found if n["match"]["status"] != "found"]
-    assert len(found) == len(blocks)
-    assert not any(n["match"]["moved"] for n in found)
-    at = {n["path"]: source[n["match"]["line"] - 1] for n in found}
-    assert 'id="tab-doubling"' in at["#tab-doubling"] and 'id="fig-dose"' in at["#fig-dose"]
-
-
-@real
-def test_real_note_on_a_selected_word_stays_in_its_paragraph(page, real_copy, tmp_path, capsys):
-    start_review(page)
-    page.locator("#methods > p", has_text="supplement").first.scroll_into_view_if_needed()
-    x0, x1, y = page.evaluate("""() => {
-        const p = [...document.querySelectorAll('#methods > p')].find(e => e.textContent.includes('supplement'));
-        const walk = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
-        while (!walk.nextNode().data.includes('supplement'));
-        const at = walk.currentNode.data.indexOf('supplement'), r = document.createRange();
-        r.setStart(walk.currentNode, at); r.setEnd(walk.currentNode, at + 'supplement'.length);
-        const b = r.getBoundingClientRect(); return [b.left + 1, b.right - 1, b.top + b.height / 2]; }""")
-    page.mouse.move(x0, y)
-    page.mouse.down()
-    page.mouse.move(x1, y, steps=8)
-    page.mouse.up()
-    page.keyboard.press("f")
-    page.wait_for_timeout(200)
-    with page.expect_download() as download:
-        page.get_by_role("button", name=re.compile("save notes", re.I)).click()
-    download.value.save_as(tmp_path / "notes.md")
-    capsys.readouterr()
-    code = real_copy.run("notes", "--notes", str(tmp_path / "notes.md"), "--json")
-    (note,) = json.loads(capsys.readouterr().out)["notes"]
-    assert "Selection" in note["label"] and note["quote"].startswith("supplement"[:9])
-    source = real_copy.report.read_text(encoding="utf-8").split("\n")
-    assert code == 0 and "supplement" in source[note["match"]["line"] - 1] and "<h2>" not in source[note["match"]["line"] - 1]
+    assert f"\n> {wanted[seen[0]]['words']}\n" in text and text.count("\nReaction: Feels off\n") == 1
 
 
 @real
