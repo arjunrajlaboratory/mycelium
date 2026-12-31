@@ -181,13 +181,15 @@ something new and durable, add it here in the same PR.
   directory that a deep-nesting test left behind. No summary is printed and the
   exit status is 1, so the run proves nothing. Rerun with
   `--basetemp <new folder>`, which skips that cleanup.
-- `test_review_copy.py` runs in CI against a small stand-in, because the SpotCheck
-  package it wraps is private. Before changing `review_copy.py`, its reference
+- `test_review_copy.py` runs in CI against a small stand-in, because
+  SpotCheck is a separate project that CI does not build. Before changing `review_copy.py`, its reference
   document, or the HTML template's runtime, also run it with the real package:
   `MYCELIUM_SPOTCHECK=<packed .tgz, installed package, or built checkout>`
-  (1.7.0 or later, because the example has key points) and
+  (from <https://github.com/arjunrajlaboratory/spotcheck>) and
   Playwright's Chromium; without them the `test_real_*` tests are skipped. A
   fresh SpotCheck source checkout has no `dist/`, so build it or use the `.tgz`.
+  Do not compare SpotCheck version numbers: the public releases restarted at
+  0.1.0 after private builds numbered up to 1.7.0.
   Then open a review copy yourself. Every automated check passed on guides that
   opened "They do not.", and only reading one in the browser showed that the
   reviewer displays the answer without its question.

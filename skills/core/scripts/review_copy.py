@@ -19,7 +19,8 @@ unstamped or out-of-date guides (``--omit-stale`` leaves them out, with a
 warning), runs the report gates on the original and on the copy, and writes
 ``<report>-spotcheck.html`` plus its log, ``.<report>-spotcheck.log.json``.
 
-SpotCheck is private and is not bundled. Name a local copy with
+SpotCheck is a separate project (MIT licensed,
+https://github.com/arjunrajlaboratory/spotcheck) and is not bundled. Name a local copy with
 ``--spotcheck PATH`` or ``MYCELIUM_SPOTCHECK``: the packed ``.tgz``, the
 installed package folder, or a built SpotCheck checkout. Nothing is looked up
 in a registry. Only ``build`` needs SpotCheck and Node.
@@ -79,9 +80,7 @@ MAX_POINTS = 5  # for one reader; more is a warning
 _OURS = frozenset({ATTRIBUTE, *POINT_FIELDS.values()})
 EMBED_MARKER = "data-spotcheck-embed"
 PACKAGE_NAME = "@arjunrajlaboratory/spotcheck"
-MIN_VERSION = (1, 5, 0)  # the first release that shows prepared explanations
-TERM_VERSION = (1, 6, 0)  # the first that shows them for single terms
-POINT_VERSION = (1, 7, 0)  # the first that steps through key points
+SOURCE_URL = "https://github.com/arjunrajlaboratory/spotcheck"
 PACKAGE_FILES = ("package.json", "bin/spotcheck-embed.mjs", "dist/embed.js")
 ENV_VAR = "MYCELIUM_SPOTCHECK"
 MIN_NODE = 20
@@ -1060,7 +1059,6 @@ def print_crowded(guides: list[Guide]) -> None:
 class Package:
     folder: Path
     version: str
-    numbers: tuple[int, ...]
     embed_sha256: str
 
 
@@ -1086,7 +1084,7 @@ def find_package(explicit: str | None, scratch: Path) -> Package:
     if not configured:
         raise Unavailable(
             f"the review copy was requested, but no SpotCheck package is configured. Pass --spotcheck PATH or set "
-            f"{ENV_VAR} to the private package (.tgz, installed folder, or built checkout)")
+            f"{ENV_VAR} to the package (.tgz, installed folder, or built checkout). It is at {SOURCE_URL}")
     path = Path(configured).expanduser().absolute()  # node runs in another folder
     if path.is_file():
         folder = _from_tarball(path, scratch)
@@ -1101,15 +1099,18 @@ def find_package(explicit: str | None, scratch: Path) -> Package:
     try:
         meta = json.loads((folder / "package.json").read_text(encoding="utf-8"))
         name, version = meta["name"], meta["version"]
-        numbers = tuple(int(p) for p in re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version).groups())
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError(version)
+        reviewer = (folder / "dist/embed.js").read_bytes()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise Unavailable(f"{path}: package.json has no usable name and version") from exc
     if name != PACKAGE_NAME:
         raise Unavailable(f"{path}: expected {PACKAGE_NAME}, found {name!r}")
-    if numbers < MIN_VERSION:
-        raise Unavailable(f"{path}: SpotCheck {version} is too old; prepared explanations need "
-                          + ".".join(map(str, MIN_VERSION)))
-    return Package(folder, version, numbers, _sha((folder / "dist/embed.js").read_bytes()))
+    # Not by number: the public releases restarted at 0.1.0 after private builds up to 1.7.0. Key points came last,
+    # so a reviewer that has them also shows explanations and definitions.
+    if POINT_FIELDS["title"].encode() not in reviewer:
+        raise Unavailable(f"{path}: this SpotCheck ({version}) is too old to show key points; get a current one from {SOURCE_URL}")
+    return Package(folder, version, _sha(reviewer))
 
 
 def embed(staged: str, package: Package, scratch: Path) -> str:
@@ -1290,10 +1291,6 @@ def build(args) -> int:
     with tempfile.TemporaryDirectory(prefix="mycelium-review-copy-") as tmp:
         scratch = Path(tmp)
         package = find_package(args.spotcheck, scratch)
-        for needed, what, is_used in ((POINT_VERSION, "key points", any(g.point for g in used)),
-                                      (TERM_VERSION, "definitions of single terms", any(g.place for g in used))):
-            if is_used and package.numbers < needed:
-                raise Unavailable(f"SpotCheck {package.version} does not show {what}; they need {'.'.join(map(str, needed))}")
         result = embed(insert_guides(report, used), package, scratch)
         after = gate(result, report, manifest, args.base, repo_root, numbers)
         new = _new_items(after["errors"], before["errors"])
@@ -1455,7 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--output", default=None, help="default: <report>-spotcheck.html beside the report")
             sub.add_argument("--replace", action="store_true", help="rebuild an existing review copy")
             sub.add_argument("--omit-stale", action="store_true", help="leave out unchecked guides, with a warning")
-            sub.add_argument("--spotcheck", default=None, help=f"the private SpotCheck package (default: ${ENV_VAR})")
+            sub.add_argument("--spotcheck", default=None, help=f"the SpotCheck package (default: ${ENV_VAR})")
             sub.add_argument("--repo-root", default=None, help="project root for number sources")
     args = parser.parse_args(argv)
     try:

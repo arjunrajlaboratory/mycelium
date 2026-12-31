@@ -1,6 +1,6 @@
 """Tests for review_copy — SpotCheck copies of HTML reports.
 
-SpotCheck is private, so CI uses a stand-in package with the same three files
+SpotCheck is a separate project, so CI uses a stand-in package with the same three files
 and command line. Set ``MYCELIUM_SPOTCHECK`` to the real package to also run
 the tests marked ``real``, including the browser ones.
 """
@@ -47,12 +47,12 @@ def no_ambient_package(monkeypatch):
     monkeypatch.delenv("MYCELIUM_SPOTCHECK", raising=False)
 
 
-def package(folder: Path, *, version="1.7.0", name=rc.PACKAGE_NAME, body=GOOD) -> Path:
+def package(folder: Path, *, version="0.1.0", name=rc.PACKAGE_NAME, body=GOOD, shows=rc.POINT_FIELDS["title"]) -> Path:
     (folder / "bin").mkdir(parents=True)
     (folder / "dist").mkdir()
     (folder / "package.json").write_text(json.dumps({"name": name, "version": version, "type": "module"}))
     (folder / "bin/spotcheck-embed.mjs").write_text(EMBED.replace("BODY", body))
-    (folder / "dist/embed.js").write_text("export {};")
+    (folder / "dist/embed.js").write_text(f"export const shows = '{shows}';")
     return folder
 
 
@@ -135,7 +135,7 @@ def test_build_leaves_the_report_alone_and_only_adds(project, capsys):
     log = json.loads(rc.log_path(project.output).read_text(encoding="utf-8"))
     assert log["report"]["sha256"] == sha(project.report)
     assert log["review_copy"]["sha256"] == sha(project.output)
-    assert log["spotcheck"]["version"] == "1.7.0"
+    assert log["spotcheck"]["version"] == "0.1.0"
     assert (log["guides"]["used"], log["guides"]["terms"]) == (7, 2) and log["guides"]["omitted"] == []
     assert log["gates"]["review_copy"]["errors"] == [] and log["gates"]["new_warnings"] == []
 
@@ -637,20 +637,6 @@ def test_a_changed_term_is_stale(project, change):
     assert stale(project)
 
 
-@needs_node
-def test_terms_need_a_spotcheck_that_shows_them(project, tmp_path, capsys):
-    old = str(package(tmp_path / "old", version="1.5.0"))
-    project.one()
-    assert project.run("stamp") == 0
-    assert project.run("build", "--spotcheck", old) == 0  # whole blocks still work
-    project.output.unlink()
-    define(project, "A dose rose.", {"term": "dose"})
-    assert project.run("stamp") == 0
-    assert project.run("build", "--spotcheck", old) == 3
-    assert "1.6.0" in capsys.readouterr().err
-    assert not project.output.exists()
-
-
 # -- key points ---------------------------------------------------------------
 
 POINT = {"target_id": "t", "title": "Is one dose enough?", "summary": "Growth fell at the top dose.",
@@ -895,14 +881,6 @@ def test_a_changed_key_point_is_stale(project, change):
     assert project.run("build") == 1
 
 
-@needs_node
-def test_key_points_need_a_spotcheck_that_shows_them(project, tmp_path, capsys):
-    points(project, '<p id="t">We propose one dose.</p>', {})
-    assert project.run("stamp") == 0
-    assert project.run("build", "--spotcheck", str(package(tmp_path / "old", version="1.6.0"))) == 3
-    assert "1.7.0" in capsys.readouterr().err and not project.output.exists()
-
-
 def test_stamp_shows_a_key_point_with_what_it_would_change(project, capsys):
     points(project, '<p id="t">We propose one dose.</p>', {"audience": "Lab head"})
     capsys.readouterr()
@@ -1097,7 +1075,8 @@ def test_missing_package_is_reported_and_leaves_everything_alone(project, capsys
     before = {p: sha(p) for p in project.dir.iterdir()}
     args = ["build", str(project.report), "--manifest", str(project.manifest), "--guides", str(project.guides)]
     assert rc.main(args) == 3
-    assert "no SpotCheck package is configured" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert "no SpotCheck package is configured" in said and rc.SOURCE_URL in said
     assert {p: sha(p) for p in project.dir.iterdir()} == before
 
 
@@ -1110,12 +1089,24 @@ def test_missing_node_is_reported(project, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("change", [
-    {"version": "1.4.9"}, {"version": "latest"}, {"version": None}, {"name": "spotcheck"},
+    {"shows": rc.ATTRIBUTE}, {"version": "latest"}, {"version": None}, {"name": "spotcheck"},
 ])
 def test_wrong_packages_are_refused(project, tmp_path, change):
     bad = package(tmp_path / "bad", **change)
     assert project.run("build", "--spotcheck", str(bad)) == 3
     assert not project.output.exists()
+
+
+@needs_node
+@pytest.mark.parametrize("version", ["0.1.0", "1.7.0"])
+def test_a_package_is_judged_by_what_it_shows_not_by_its_number(project, tmp_path, capsys, version):
+    # The public releases restarted at 0.1.0, after private builds numbered up to 1.7.0.
+    project.one()
+    assert project.run("stamp") == 0
+    old = package(tmp_path / "old", version=version, shows=rc.ATTRIBUTE)
+    assert project.run("build", "--spotcheck", str(old)) == 3
+    assert "too old" in capsys.readouterr().err and not project.output.exists()
+    assert project.run("build", "--spotcheck", str(package(tmp_path / "new", version=version))) == 0
 
 
 def test_unbuilt_checkout_says_how_to_build_it(project, tmp_path, capsys):

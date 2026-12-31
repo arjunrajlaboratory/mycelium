@@ -14,19 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An optional second file, `[name]-report-spotcheck.html`, lets a reader press
     E for an explanation the author prepared and F to flag a passage. The
     report itself is not changed.
-  - A guide can define a single `term`, which the copy underlines. This needs
-    SpotCheck 1.6.0.
+  - A guide can define a single `term`, which the copy underlines.
   - `key_points` mark the few passages where a particular reader's judgment
-    could change what happens next, for the reader to step through. They need
-    SpotCheck 1.7.0.
+    could change what happens next, for the reader to step through.
   - Guides live in `.reading-guides.json`, cite the manifest, and are stamped
     against the passage and evidence. A changed value, caption, or paragraph
     makes the guide stale and stops the build.
   - The reference document tells the agent how to read the notes a reviewer
     sends back: find each passage, ask when the match is unclear, and treat a
     reaction as a request to investigate rather than permission to edit.
-  - The reviewer is the private SpotCheck package, which is not distributed
-    with Mycelium. Set `MYCELIUM_SPOTCHECK` to a local copy. Without it (or
+  - The reviewer is [SpotCheck](https://github.com/arjunrajlaboratory/spotcheck)
+    0.1.0 or later, a separate MIT-licensed project that is not bundled with
+    Mycelium. Set `MYCELIUM_SPOTCHECK` to a local copy. Without it (or
     without Node), reports are produced exactly as before.
   - The `report-generator` pack is now version 0.6.0. Existing projects keep
     their installed copy until refreshed with `python

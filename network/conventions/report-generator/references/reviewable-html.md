@@ -2,7 +2,7 @@
 
 Read this when the planning brief says `review_copy: yes`, when the user asks to make a report easy to read or review, or when they hand back notes exported from a review copy.
 
-A **review copy** is a second HTML file made from a finished report. It embeds SpotCheck, a private reviewer that is not part of Mycelium. Its reader points at a passage and presses:
+A **review copy** is a second HTML file made from a finished report. It embeds [SpotCheck](https://github.com/arjunrajlaboratory/spotcheck), a separate MIT-licensed reviewer that is not bundled with Mycelium. Its reader points at a passage and presses:
 
 - **E** to read a short explanation you prepared, or, on a dotted-underlined term, its definition. This helps the reader and leaves no note.
 - **F** to flag a passage that feels off, or another key to comment. This is feedback for the author.
@@ -81,7 +81,7 @@ A guide can also define one term inside a passage. Its reader points at the word
 - Define a term where a reader first needs it and the passage does not already explain it. Good candidates are words with an everyday meaning that misleads here, field jargon, and statistical words. One or two sentences are enough, usually 15–40 words. Give the meaning used here, then what it is easily confused with.
 - Copy the words exactly as the passage writes them. If the block has several mentions, add `"occurrence": 2` for the second. Only whole words count as mentions ("dose" is not in "doses"). Simple markup inside a term is fine, so write `IC50` for IC<sub>50</sub>; a raised number that is not a link counts as part of its word. A cross-reference, a drawing's labels, part of a synced value, and table rows generated from data are refused; define those in the caption or the prose.
 - Background knowledge that the report does not state is fine for a definition, and `stamp` then warns that it cites no evidence. Check it yourself. If the term is in the manifest's `terms[]`, cite it in `term_ids` and agree with it.
-- Definitions need SpotCheck 1.6.0 or later. The report itself is not marked; the wrapping exists only in the copy.
+- The report itself is not marked; the wrapping exists only in the copy.
 
 ### Key points for a particular reader
 
@@ -108,7 +108,6 @@ They go in the same file, in a `key_points` list beside `guides`:
 - **`title`, `summary`, and `would_change` are required;** `why`, `question`, and `audience` are optional. The limits are 100 characters for the title, 500 for the summary, 350 for `why`, 240 for the question, and 60 for `audience`. The rules for numbers, `evidence_ids`, and plain text are those of guides.
 - **`audience`** is a short public label such as "Statistician". Points without one are shared: every reader sees them. If two readers need different points on the same passage, build a separate copy for each.
 - **`would_change` is not published,** but it is saved in the guides file. Write the two outcomes, not anything private about the reader. Keep the reader's own brief out of every file: anyone who has a copy can read all its points, including those for other readers.
-- Key points need SpotCheck 1.7.0 or later.
 
 ---
 
@@ -125,7 +124,14 @@ python skills/core/scripts/review_copy.py build [name]-report.html --manifest .m
 
 The stamp records the passage (with any struck-out or hidden words), the answer, and the evidence, including how a figure is drawn and the figure or data file it came from. If any of them changes, the guide goes stale and `build` stops. Reread it, then stamp it by name in the same way. `build --omit-stale` leaves stale guides out instead; tell the user which ones, because that copy is incomplete.
 
-`build` finds SpotCheck through `--spotcheck PATH` or the `MYCELIUM_SPOTCHECK` environment variable: the packed `.tgz`, an installed package folder, or a built checkout. The path is specific to one machine, so keep it out of the repository. If nothing is configured (exit 3), deliver the normal report and tell the user the review copy could not be built. Do not search for or install the package.
+`build` finds SpotCheck through `--spotcheck PATH` or the `MYCELIUM_SPOTCHECK` environment variable: the packed `.tgz`, an installed package folder, or a built checkout. The path is specific to one machine, so keep it out of the repository. If nothing is configured (exit 3), deliver the normal report and tell the user the review copy could not be built. Do not install it unasked. If the user agrees, build it once, outside the project, with Node 20 or later:
+
+```bash
+git clone https://github.com/arjunrajlaboratory/spotcheck.git
+cd spotcheck && npm ci && npm run pack:local
+```
+
+The package is then `artifacts/arjunrajlaboratory-spotcheck-<version>.tgz`; set `MYCELIUM_SPOTCHECK` to its full path. The first build also downloads about 90 MB of speech files for SpotCheck's Chrome extension, which review copies do not use.
 
 If the report was synced with `--root`, pass the same `--root` here.
 
