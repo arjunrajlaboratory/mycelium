@@ -25,8 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     reaction as a request to investigate rather than permission to edit.
   - The reviewer is [SpotCheck](https://github.com/arjunrajlaboratory/spotcheck)
     0.1.0 or later, a separate MIT-licensed project that is not bundled with
-    Mycelium. Set `MYCELIUM_SPOTCHECK` to a local copy. Without it (or
-    without Node), reports are produced exactly as before.
+    Mycelium. Install it with `npm install -g @arjunrajlaboratory/spotcheck`,
+    or set `MYCELIUM_SPOTCHECK` to a local copy. Without it (or without Node),
+    reports are produced exactly as before.
   - The `report-generator` pack is now version 0.6.0. Existing projects keep
     their installed copy until refreshed with `python
     skills/core/scripts/install_convention.py --name report-generator`, which

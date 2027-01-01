@@ -20,10 +20,11 @@ warning), runs the report gates on the original and on the copy, and writes
 ``<report>-spotcheck.html`` plus its log, ``.<report>-spotcheck.log.json``.
 
 SpotCheck is a separate project (MIT licensed,
-https://github.com/arjunrajlaboratory/spotcheck) and is not bundled. Name a local copy with
-``--spotcheck PATH`` or ``MYCELIUM_SPOTCHECK``: the packed ``.tgz``, the
-installed package folder, or a built SpotCheck checkout. Nothing is looked up
-in a registry. Only ``build`` needs SpotCheck and Node.
+https://github.com/arjunrajlaboratory/spotcheck) and is not bundled. ``build``
+uses the one installed with ``npm install -g @arjunrajlaboratory/spotcheck``.
+``--spotcheck PATH`` or ``MYCELIUM_SPOTCHECK`` names another copy instead: a
+packed ``.tgz``, a package folder, or a built SpotCheck checkout. Nothing is
+downloaded or looked up in a registry. Only ``build`` needs SpotCheck and Node.
 
 The same file may list ``key_points``: passages where a reader's judgment could
 change what happens next. They are checked, stamped, and built like guides.
@@ -81,10 +82,12 @@ _OURS = frozenset({ATTRIBUTE, *POINT_FIELDS.values()})
 EMBED_MARKER = "data-spotcheck-embed"
 PACKAGE_NAME = "@arjunrajlaboratory/spotcheck"
 SOURCE_URL = "https://github.com/arjunrajlaboratory/spotcheck"
+INSTALL = f"npm install -g {PACKAGE_NAME}"
 PACKAGE_FILES = ("package.json", "bin/spotcheck-embed.mjs", "dist/embed.js")
 ENV_VAR = "MYCELIUM_SPOTCHECK"
 MIN_NODE = 20
 EMBED_TIMEOUT_S = 60
+NPM_TIMEOUT_S = 20
 
 MAX_UNITS = 2400  # SpotCheck cuts a guide here, in UTF-16 code units
 LONG_WORDS = 110
@@ -1079,12 +1082,27 @@ def _from_tarball(path: Path, scratch: Path) -> Path:
     return folder
 
 
+def _global_package(scratch: Path) -> Path | None:
+    """The folder `npm install -g` put SpotCheck in. npm is only asked where that is, which needs no network."""
+    npm = shutil.which("npm")
+    if npm is None:
+        return None
+    try:  # from the scratch folder, so that a project's .npmrc has no say
+        run = subprocess.run([npm, "root", "--global", "--no-update-notifier"], cwd=scratch, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, errors="replace", timeout=NPM_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    root = Path(run.stdout.strip())
+    folder = root / PACKAGE_NAME
+    return folder if run.returncode == 0 and root.is_absolute() and folder.is_dir() else None
+
+
 def find_package(explicit: str | None, scratch: Path) -> Package:
-    configured = explicit or os.environ.get(ENV_VAR)
+    configured = explicit or os.environ.get(ENV_VAR) or _global_package(scratch)
     if not configured:
         raise Unavailable(
-            f"the review copy was requested, but no SpotCheck package is configured. Pass --spotcheck PATH or set "
-            f"{ENV_VAR} to the package (.tgz, installed folder, or built checkout). It is at {SOURCE_URL}")
+            f"the review copy was requested, but SpotCheck is not installed for the npm on PATH. Install it with "
+            f"`{INSTALL}`, or name a local copy (.tgz, package folder, or built checkout) with --spotcheck PATH or {ENV_VAR}")
     path = Path(configured).expanduser().absolute()  # node runs in another folder
     if path.is_file():
         folder = _from_tarball(path, scratch)
@@ -1109,7 +1127,8 @@ def find_package(explicit: str | None, scratch: Path) -> Package:
     # Not by number: the public releases restarted at 0.1.0 after private builds up to 1.7.0. Key points came last,
     # so a reviewer that has them also shows explanations and definitions.
     if POINT_FIELDS["title"].encode() not in reviewer:
-        raise Unavailable(f"{path}: this SpotCheck ({version}) is too old to show key points; get a current one from {SOURCE_URL}")
+        raise Unavailable(f"{path}: this SpotCheck ({version}) is too old to show key points; get a current one with "
+                          f"`{INSTALL}@latest` or from {SOURCE_URL}")
     return Package(folder, version, _sha(reviewer))
 
 
@@ -1452,7 +1471,7 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--output", default=None, help="default: <report>-spotcheck.html beside the report")
             sub.add_argument("--replace", action="store_true", help="rebuild an existing review copy")
             sub.add_argument("--omit-stale", action="store_true", help="leave out unchecked guides, with a warning")
-            sub.add_argument("--spotcheck", default=None, help=f"the SpotCheck package (default: ${ENV_VAR})")
+            sub.add_argument("--spotcheck", default=None, help=f"the SpotCheck package (default: ${ENV_VAR}, then the global npm install)")
             sub.add_argument("--repo-root", default=None, help="project root for number sources")
     args = parser.parse_args(argv)
     try:

@@ -43,8 +43,11 @@ GOOD = "html.slice(0, at) + script + html.slice(at)"
 
 
 @pytest.fixture(autouse=True)
-def no_ambient_package(monkeypatch):
+def no_ambient_package(monkeypatch, tmp_path_factory):
+    """Hide a SpotCheck this computer has configured or installed."""
     monkeypatch.delenv("MYCELIUM_SPOTCHECK", raising=False)
+    monkeypatch.delenv("NPM_CONFIG_PREFIX", raising=False)
+    monkeypatch.setenv("npm_config_prefix", str(tmp_path_factory.getbasetemp() / "no-global-packages"))
 
 
 def package(folder: Path, *, version="0.1.0", name=rc.PACKAGE_NAME, body=GOOD, shows=rc.POINT_FIELDS["title"]) -> Path:
@@ -1076,7 +1079,7 @@ def test_missing_package_is_reported_and_leaves_everything_alone(project, capsys
     args = ["build", str(project.report), "--manifest", str(project.manifest), "--guides", str(project.guides)]
     assert rc.main(args) == 3
     said = capsys.readouterr().err
-    assert "no SpotCheck package is configured" in said and rc.SOURCE_URL in said
+    assert f"npm install -g {rc.PACKAGE_NAME}" in said and rc.ENV_VAR in said
     assert {p: sha(p) for p in project.dir.iterdir()} == before
 
 
@@ -1114,6 +1117,74 @@ def test_unbuilt_checkout_says_how_to_build_it(project, tmp_path, capsys):
     (web / "dist/embed.js").unlink()
     assert project.run("build", "--spotcheck", str(tmp_path / "checkout")) == 3
     assert "npm run build" in capsys.readouterr().err
+
+
+def fake_npm(folder: Path, monkeypatch, script: str) -> None:
+    """Put an ``npm`` that runs ``script`` ahead of the real one."""
+    folder.mkdir()
+    (folder / "npm").write_text(f"#!/bin/sh\n{script}\n")
+    (folder / "npm").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+
+
+def unconfigured(p: Project) -> list[str]:
+    return ["build", str(p.report), "--manifest", str(p.manifest), "--guides", str(p.guides)]
+
+
+@needs_node
+def test_a_global_npm_install_is_found(project, tmp_path, monkeypatch, capsys):
+    root = tmp_path / "global modules"
+    package(root / rc.PACKAGE_NAME, version="0.3.0")
+    fake_npm(tmp_path / "bin", monkeypatch, f'echo "$@" > "{tmp_path}/asked"; pwd -P >> "{tmp_path}/asked"; echo "{root}"')
+    assert rc.main(unconfigured(project)) == 0, capsys.readouterr()
+    assert json.loads(rc.log_path(project.output).read_text(encoding="utf-8"))["spotcheck"]["version"] == "0.3.0"
+    asked, where = (tmp_path / "asked").read_text().splitlines()
+    assert asked.split()[:2] == ["root", "--global"]  # a question about this computer, not about the registry
+    assert not (Path(where) / ".npmrc").exists() and Path(where) != Path.cwd().resolve()  # a project cannot redirect it
+
+
+@needs_node
+@pytest.mark.skipif(shutil.which("npm") is None, reason="npm not installed")
+def test_the_real_npm_says_where_global_packages_are(project, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("npm_config_prefix", str(tmp_path / "prefix"))
+    modules = "node_modules" if os.name == "nt" else "lib/node_modules"
+    package(tmp_path / "prefix" / modules / rc.PACKAGE_NAME)
+    assert rc.main(unconfigured(project)) == 0, capsys.readouterr()
+
+
+@needs_node
+def test_a_named_package_comes_before_the_global_one(project, tmp_path, monkeypatch, capsys):
+    package(tmp_path / "global" / rc.PACKAGE_NAME, version="0.3.0")
+    fake_npm(tmp_path / "bin", monkeypatch, f'echo "{tmp_path}/global"')
+    monkeypatch.setenv("MYCELIUM_SPOTCHECK", str(project.package))
+    assert rc.main(unconfigured(project)) == 0, capsys.readouterr()
+    assert json.loads(rc.log_path(project.output).read_text(encoding="utf-8"))["spotcheck"]["version"] == "0.1.0"
+    # A wrong path is a mistake to report, not a reason to use something else.
+    monkeypatch.setenv("MYCELIUM_SPOTCHECK", str(tmp_path / "moved"))
+    assert rc.main([*unconfigured(project), "--replace"]) == 3
+    assert "moved" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("script", [
+    "exit 0", "echo relative/modules", 'echo "/nowhere/at/all"', 'echo "$GLOBAL"; exit 1', "printf '\\377\\376'", "sleep 30",
+])
+def test_an_npm_that_cannot_answer_means_not_installed(project, tmp_path, monkeypatch, capsys, script):
+    package(tmp_path / "global" / rc.PACKAGE_NAME)
+    monkeypatch.setenv("GLOBAL", str(tmp_path / "global"))
+    monkeypatch.setattr(rc, "NPM_TIMEOUT_S", 1, raising=False)
+    fake_npm(tmp_path / "bin", monkeypatch, script)
+    started = time.monotonic()
+    assert rc.main(unconfigured(project)) == 3
+    assert time.monotonic() - started < 15
+    assert f"npm install -g {rc.PACKAGE_NAME}" in capsys.readouterr().err and not project.output.exists()
+
+
+@pytest.mark.parametrize("change, expected", [({"shows": rc.ATTRIBUTE}, "@latest"), ({"name": "spotcheck"}, "expected")])
+def test_an_unusable_global_package_is_refused(project, tmp_path, monkeypatch, capsys, change, expected):
+    package(tmp_path / "global" / rc.PACKAGE_NAME, **change)
+    fake_npm(tmp_path / "bin", monkeypatch, f'echo "{tmp_path}/global"')
+    assert rc.main(unconfigured(project)) == 3
+    assert expected in capsys.readouterr().err and not project.output.exists()
 
 
 @needs_node

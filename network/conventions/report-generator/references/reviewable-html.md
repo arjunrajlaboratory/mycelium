@@ -124,14 +124,15 @@ python skills/core/scripts/review_copy.py build [name]-report.html --manifest .m
 
 The stamp records the passage (with any struck-out or hidden words), the answer, and the evidence, including how a figure is drawn and the figure or data file it came from. If any of them changes, the guide goes stale and `build` stops. Reread it, then stamp it by name in the same way. `build --omit-stale` leaves stale guides out instead; tell the user which ones, because that copy is incomplete.
 
-`build` finds SpotCheck through `--spotcheck PATH` or the `MYCELIUM_SPOTCHECK` environment variable: the packed `.tgz`, an installed package folder, or a built checkout. The path is specific to one machine, so keep it out of the repository. If nothing is configured (exit 3), deliver the normal report and tell the user the review copy could not be built. Do not install it unasked. If the user agrees, build it once, outside the project, with Node 20 or later:
+`build` uses the SpotCheck installed globally with npm. If there is none (exit 3), deliver the normal report and tell the user the review copy could not be built. Do not install it unasked. If the user agrees, install it once, with Node 20 or later:
 
 ```bash
-git clone https://github.com/arjunrajlaboratory/spotcheck.git
-cd spotcheck && npm ci && npm run pack:local
+npm install -g @arjunrajlaboratory/spotcheck
 ```
 
-The package is then `artifacts/arjunrajlaboratory-spotcheck-<version>.tgz`; set `MYCELIUM_SPOTCHECK` to its full path. The first build also downloads about 90 MB of speech files for SpotCheck's Chrome extension, which review copies do not use.
+With a Node version manager such as nvm, each Node version has its own global packages, so install it for the one in use. `build` itself downloads nothing.
+
+To use another copy, such as a development version, pass `--spotcheck PATH` or set the `MYCELIUM_SPOTCHECK` environment variable to a packed `.tgz`, a package folder, or a built checkout of the [source](https://github.com/arjunrajlaboratory/spotcheck) (`npm ci && npm run build`). It comes before the global install, and a wrong path is an error. The path is specific to one machine, so keep it out of the repository.
 
 If the report was synced with `--root`, pass the same `--root` here.
 
