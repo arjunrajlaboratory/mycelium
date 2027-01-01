@@ -181,6 +181,10 @@ something new and durable, add it here in the same PR.
   directory that a deep-nesting test left behind. No summary is printed and the
   exit status is 1, so the run proves nothing. Rerun with
   `--basetemp <new folder>`, which skips that cleanup.
+- Never write the current year into an assertion, or compute today's date when a
+  test file is imported. On 2027-01-01 UTC the first failed on every branch, and
+  the second failed in a run that crossed midnight. Read the date inside the
+  test, and use `TZ=UTC` to see a date that CI has already reached.
 - `test_review_copy.py` runs in CI against a small stand-in, because
   SpotCheck is a separate project that CI does not build. Before changing `review_copy.py`, its reference
   document, or the HTML template's runtime, also run it with the real package:
