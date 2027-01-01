@@ -209,3 +209,11 @@ Slides:
 - [ ] **Every slide points back** (`data-source`) to the report section it summarizes, and Esc lands there
 - [ ] **At most one figure per slide**, referenced from the report rather than copied; body text around 40 words or fewer
 - [ ] **Nothing on a slide is absent from the report** — no new numbers, figures, or claims
+
+Review copy (only when the brief says `review_copy: yes`; details in `references/reviewable-html.md`):
+
+- [ ] **Built from the final report** — `.[name]-report-spotcheck.log.json` records the same report SHA256 as `.compile-log-html.md`, no new warnings, and no omitted guides (or the user was told which)
+- [ ] **Every guide was read against its evidence** — it removes the difficulty instead of restating the passage, and quantities written in words were recomputed
+- [ ] **Every key point could change a decision** — its two answers lead to different actions, there are at most five for any reader, and nothing private about the reader is in the file
+- [ ] **No caveat lives only in a guide** — the visible report still carries every essential definition and limitation
+- [ ] **Tried in a browser** — E shows a prepared explanation and leaves no note, F leaves a note on the right passage, and the slides still work

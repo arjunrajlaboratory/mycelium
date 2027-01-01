@@ -1,6 +1,6 @@
 ---
 name: report-generator
-version: 0.5.2
+version: 0.6.0
 core: true
 description: >
   Structured report generation for computational analyses, as a LaTeX PDF or as
@@ -18,8 +18,10 @@ description: >
   section writing guidance, and a provenance/style QC checklist. The HTML format
   adds an HTML template, a worked example, figure/data inlining
   (sync_html_report.py), a structure and slide gate (check_html_report.py), and
-  a Phase 9 ghost-deck + blind storyline review. Not for standalone slide decks
-  or notebook exports.
+  a Phase 9 ghost-deck + blind storyline review. An optional review copy
+  (review_copy.py, references/reviewable-html.md) adds prepared explanations and
+  the SpotCheck reviewer to a separate file, and says how to read the
+  notes that come back. Not for standalone slide decks or notebook exports.
 author: mycelium
 dependencies:
   # External runtime dependency — install when this convention is active.

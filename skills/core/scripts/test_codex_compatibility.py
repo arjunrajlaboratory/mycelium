@@ -5002,7 +5002,7 @@ def test_post_action_registry_command_round_trips_through_stop(tmp_path):
     )
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
     command = context.split("with exactly: ", 1)[1].split(". Stop fills", 1)[0]
-    assert "| 2026-" in command and "| repo |" in command  # date and project filled
+    assert re.search(r"\| \d{4}-\d\d-\d\d \|", command) and "| repo |" in command  # date and project filled
     assert "apostrophe" in context
     command = (
         command.replace("<summary>", "Fitted the model.")

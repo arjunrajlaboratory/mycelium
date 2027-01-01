@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "guides": [
+    {
+      "target": {
+        "within": "problem",
+        "starts_with": "A drug can stop a tumor"
+      },
+      "question": "Why does it matter whether the cells die or just stop dividing?",
+      "answer": "Picture two dishes that both stay half full. In one, new cells keep appearing but others die at the same pace. In the other, almost nothing divides and almost nothing dies. Counting cells cannot tell the dishes apart, yet only the first drug is removing cells.",
+      "evidence_ids": [],
+      "term_ids": [
+        "cytostatic"
+      ],
+      "checked": {
+        "passage": "a64be8e3257503183c775cfffa53c4ddd9db820cfcc2047c376d593c511677c5",
+        "answer": "22de58bf11654284d33d82c9420161de8bed1332e015172f75b22de591b3cf87",
+        "evidence": {
+          "term:cytostatic": "7f7ad1bc60c099bef561f7c93545dad6ba67e9b1a79a97f6df94a2e7e5b27174"
+        }
+      }
+    },
+    {
+      "target": {
+        "within": "result-growth",
+        "starts_with": "Cells given vehicle doubled"
+      },
+      "question": "How does a longer doubling time turn into a percentage drop in growth rate?",
+      "answer": "Growth rate is one doubling divided by the hours it takes, so a longer doubling time means a smaller rate. Going from {{drug-x.doubling_time_vehicle_h}} to {{drug-x.doubling_time_high_h}} hours leaves a bit under three fifths of the original rate. The missing part is the {{drug-x.growth_rate_reduction_high}} drop. It describes speed, not how many cells were lost.",
+      "evidence_ids": [
+        "drug-x.doubling_time_vehicle_h",
+        "drug-x.doubling_time_high_h",
+        "drug-x.growth_rate_reduction_high"
+      ],
+      "checked": {
+        "passage": "73dafab6d4c6d7ede784afd23f9fcbcb6d5f7e0004bc88a506b4680dcd22c77d",
+        "answer": "7cc8e65f259ed75294166008b4ad58cf34d7d6d28052c6a25d3f0e2ac59f0d37",
+        "evidence": {
+          "drug-x.doubling_time_vehicle_h": "7addd35cd99cabd389701310de8d440546e9cd1a8b6db6794e22a396407cadd7",
+          "drug-x.doubling_time_high_h": "595f5ab971829f0c765543af7d9d430c671d6ec5a60f50a9a709d82fb721a833",
+          "drug-x.growth_rate_reduction_high": "5bc9b05e2450fa7223c960aee9e72df139ca4984bf4ef2a7b31fa4e94048be5e"
+        }
+      }
+    },
+    {
+      "target_id": "fig-growth",
+      "question": "The curves meet near the top. Does the drug stop working?",
+      "answer": "Compare the curves on the same day, not at the ceiling. Every well has room for only so many cells, so even slow growers would eventually fill it. The drug's effect is how much later its curve climbs. Curves drawing together near the ceiling reflect crowding, not recovery from the drug.",
+      "evidence_ids": [
+        "data:growth_counts"
+      ],
+      "checked": {
+        "passage": "bd4c8a1199a9255f691abe85e18d48cfb26184276e77eb0a1bfdde680227ccc9",
+        "answer": "8f1b586729feb50617cd46b1335b2b2b058331649271c551881d46c691bcc81e",
+        "evidence": {
+          "data:growth_counts": "23c1085d13c0607ef20e808df25424a67cdfb0eea75f721b680815803bfd8bc8"
+        }
+      }
+    },
+    {
+      "target": {
+        "within": "result-dose",
+        "starts_with": "Across the dose series"
+      },
+      "question": "Does the half-maximal dose cut growth in half?",
+      "answer": "Even a very large dose leaves some growth, so the curve levels off above zero. The half-maximal dose, {{drug-x.ic50_um}} µM, gives half of the largest slowdown the drug can produce, which is less than halving growth itself. The interval shows how far that dose moves when the data are resampled.",
+      "evidence_ids": [
+        "drug-x.ic50_um",
+        "figure:dose_response"
+      ],
+      "checked": {
+        "passage": "be6dc03f71cf1afa0eac848a0f1705ad2eb9c792f7dd961e0a62b1a2c6b2419b",
+        "answer": "ea6506873c41d60d2c32b7ee64404608d1c5ee3eab079e1f23e646235b6a1341",
+        "evidence": {
+          "drug-x.ic50_um": "6b887e15efed7536f49a6ea181aaa3c4ae0e1e394acac79411e65953fdd5f39d",
+          "figure:dose_response": "da831f883c7a897a2e1f646a0c2172221dd284dfb01378ccda18a788c7acf26e"
+        }
+      }
+    },
+    {
+      "target": {
+        "within": "result-viability",
+        "starts_with": "If the drug killed cells"
+      },
+      "question": "Could cells have died and disappeared before the final check?",
+      "answer": "The figure of {{drug-x.viability_high}} counts living cells among those still present on the last day. Cells that died early and broke apart would be missing from it. High survival at the end therefore supports slower division, while a count of dead cells over time would be the more direct test.",
+      "evidence_ids": [
+        "drug-x.viability_high",
+        "#result-growth"
+      ],
+      "checked": {
+        "passage": "74e014aa47bf11367a75f07a2810d4a84cd908ab55f4c9fc2b0dc6a01fc8cd64",
+        "answer": "560e08e0ba2a0a0f3d2fb5cac7e892b1007e591466ede7725b65489bc80be668",
+        "evidence": {
+          "drug-x.viability_high": "9aa3e1621a2386918571ee8cd5c07894da965fab9009c9022895193367c3b8ef",
+          "#result-growth": "19d16f23e7a1bd8d7ba7b4bafd5c55bc328187ba88911268ebb83b6dadebb72e"
+        }
+      }
+    },
+    {
+      "target": {
+        "within": "result-dose",
+        "starts_with": "Across the dose series"
+      },
+      "term": "sigmoid curve",
+      "question": "What shape is that?",
+      "answer": "An S-shaped curve. Low doses change little, a middle range of doses changes a lot, and beyond that extra drug adds almost nothing.",
+      "evidence_ids": [
+        "figure:dose_response"
+      ],
+      "checked": {
+        "passage": "21cf9e183dd760cf9cd4d4bd2a1ba368ba0b35811f94a0f6c6525ea3ed9bcffe",
+        "answer": "8241a85aa675c0edf2326d7895f40a3157b44600129d8ad282e60e2ba77ac4ea",
+        "evidence": {
+          "figure:dose_response": "da831f883c7a897a2e1f646a0c2172221dd284dfb01378ccda18a788c7acf26e"
+        }
+      }
+    },
+    {
+      "target": {
+        "within": "result-dose",
+        "starts_with": "Across the dose series"
+      },
+      "term": "bootstrap interval",
+      "question": "What does this interval cover?",
+      "answer": "A range found by redrawing the measurements at random many times and refitting the curve each time. It shows how much the estimate depends on which wells happened to be measured, not how much individual cells differ.",
+      "evidence_ids": [
+        "drug-x.ic50_ci_low_um",
+        "drug-x.ic50_ci_high_um"
+      ],
+      "checked": {
+        "passage": "fbe1ec0771877163275dce22928103496ff925daf372190dacc41608eef153b2",
+        "answer": "b46dd519df541f100f9a0b3e4d9dd5580747f611bd43b70e58ebac3f6837b64d",
+        "evidence": {
+          "drug-x.ic50_ci_low_um": "ca5e0f73c0225b13c5fbbd8c97ce7fd3a77bb6a559e4e0fc62935db95903f5cb",
+          "drug-x.ic50_ci_high_um": "7e7bba873d6a78c512928649c27ad6ccb781b515678831e6910d029910362745"
+        }
+      }
+    }
+  ],
+  "key_points": [
+    {
+      "target": {
+        "within": "conclusions",
+        "starts_with": "Drug X slows the growth"
+      },
+      "words": "On its own it would hold a tumor back rather than shrink it.",
+      "title": "Is holding a tumor back enough?",
+      "summary": "The treated cells kept dividing, only more slowly, and most were alive at the end. Nothing here shows a tumor getting smaller.",
+      "why": "A drug that only slows growth usually needs a partner drug, and that changes which trial comes next.",
+      "question": "Would you develop this drug alone or only as part of a combination?",
+      "audience": "Drug developer",
+      "would_change": "Alone: plan a study of time to progression. Combination: choose a partner drug and test the pair first.",
+      "evidence_ids": [
+        "drug-x.viability_high",
+        "#result-viability"
+      ],
+      "checked": {
+        "passage": "f8941613712b4c5cdc2582a978fcf3b775b84c87ab23552922bad6216aa5b273",
+        "answer": "0d6ff83c3687763533d3db9275c1d64ecb469f5a7d734626bbbc595d4a74eb14",
+        "evidence": {
+          "drug-x.viability_high": "9aa3e1621a2386918571ee8cd5c07894da965fab9009c9022895193367c3b8ef",
+          "#result-viability": "cd46e526c59928cc3cc323855970c8d4ee0cdffa105dd62f004ddf5220a2b3bf"
+        }
+      }
+    },
+    {
+      "target": {
+        "within": "conclusions",
+        "starts_with": "Every experiment used one cell line"
+      },
+      "title": "Is one cell line enough to go on?",
+      "summary": "All the results come from a single line of lung cancer cells. More wells of the same line make the estimate steadier but cannot show whether other tumors would respond.",
+      "why": "The next experiment either widens the test or deepens it, and both take time.",
+      "question": "What would you need to see in other cell lines before continuing?",
+      "would_change": "A response in most lines: move on to combinations. A response in this line only: look for what makes it sensitive.",
+      "evidence_ids": [
+        "#methods"
+      ],
+      "checked": {
+        "passage": "ec5513f9cdf4abb428108baafa8db368a71c91b612e5a3cde313dc05685a4310",
+        "answer": "b4f80e29ed666a7f716ffd13b530f97c4b773e62a7854526b3898ae463c804c1",
+        "evidence": {
+          "#methods": "165cb0f72a46274283ca4596b10330228b129f4f08b46aa7c9636dda7c05716f"
+        }
+      }
+    }
+  ]
+}

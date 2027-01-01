@@ -176,6 +176,38 @@ something new and durable, add it here in the same PR.
   path with `git update-index -z --index-info` and commit it after
   SessionStart. Run Stop in a UTF-8 locale. The commit supplies the path
   even when the worktree cannot materialize it.
+- If pytest reaches 100% and then dies in `pytest_sessionfinish` with a
+  `RecursionError` from `shutil.rmtree`, it was deleting an earlier run's
+  directory that a deep-nesting test left behind. No summary is printed and the
+  exit status is 1, so the run proves nothing. Rerun with
+  `--basetemp <new folder>`, which skips that cleanup.
+- Never write the current year into an assertion, or compute today's date when a
+  test file is imported. On 2027-01-01 UTC the first failed on every branch, and
+  the second failed in a run that crossed midnight. Read the date inside the
+  test, and use `TZ=UTC` to see a date that CI has already reached.
+- `test_review_copy.py` runs in CI against a small stand-in, because
+  SpotCheck is a separate project that CI does not build. Before changing `review_copy.py`, its reference
+  document, or the HTML template's runtime, also run it with the real package:
+  `MYCELIUM_SPOTCHECK=<packed .tgz, installed package, or built checkout>`
+  (from <https://github.com/arjunrajlaboratory/spotcheck>) and
+  Playwright's Chromium; without them the `test_real_*` tests are skipped. A
+  fresh SpotCheck source checkout has no `dist/`, so build it or use the `.tgz`.
+  Do not compare SpotCheck version numbers: the public releases restarted at
+  0.1.0 after private builds numbered up to 1.7.0.
+  Then open a review copy yourself. Every automated check passed on guides that
+  opened "They do not.", and only reading one in the browser showed that the
+  reviewer displays the answer without its question.
+  Returned notes are read by the agent from the written instructions, not by a
+  script: a matcher took a fifth of the code and many of the review findings.
+  After changing those instructions, give a fresh agent only that document, a
+  real export, and a report revised since, with a changed number and a deleted
+  passage whose words remain elsewhere, and compare its answers with what you
+  changed.
+- The HTML report's runtime changes the page after loading: it numbers figures
+  ("Figure 2" where the source says "Figure"), adds "▶ present" to headings, and
+  returns from the slides asynchronously. Match quotes copied from a live page
+  loosely, and in browser tests wait for `location.hash` before reading a scroll
+  position; reading it at once gives the old position and can pass by luck.
 
 ## 2. Live-testing a candidate on each host
 

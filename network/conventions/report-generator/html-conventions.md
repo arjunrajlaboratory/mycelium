@@ -250,6 +250,12 @@ First run the Phase 6.5 final prose pass over the deck (slide titles and body te
 
 ---
 
+## Review copy (optional, after Phase 9d)
+
+When the brief says `review_copy: yes`, follow `references/reviewable-html.md`. In Phase 2, draft the reading guides beside the prose and give each explained block an `id`. After the final gate, `skills/core/scripts/review_copy.py` builds `[name]-report-spotcheck.html` from the finished file. The report itself does not change, so its logged SHA256 stays valid. The same reference covers notes a reviewer sends back.
+
+---
+
 ## Artifacts (HTML)
 
 An analysis can carry both a TeX and an HTML edition, so the HTML run's per-edition files — the planning brief, section outline, reviewer outputs, and compile log — take an `-html` suffix and never overwrite the TeX run's. The Phase 9 files exist only in the HTML format and need no suffix; the memory cheatsheet is shared. Both editions share one `.manifest.json` — the single source of truth for values — and its `policies`; if the HTML edition needs a different shape or audience tier, record it in `.planning-brief-html.yaml` and pass those policy values to the reviewers explicitly.
@@ -264,6 +270,7 @@ An analysis can carry both a TeX and an HTML edition, so the HTML run's per-edit
 | 7 | `analysis/[name]/reports/.compile-log-html.md` |
 | 9a | `analysis/[name]/reports/.ghost-deck.md` |
 | 9b | `analysis/[name]/reports/.review-storyline.yaml` |
+| Review copy (optional) | `.reading-guides.json`, `[name]-report-spotcheck.html`, `.[name]-report-spotcheck.log.json`, `.review-notes.md` |
 
 The memory cheatsheet (Phase 0.5) is format-independent and shared.
 
@@ -271,6 +278,7 @@ The memory cheatsheet (Phase 0.5) is format-independent and shared.
 
 - `skills/core/scripts/sync_html_report.py` — inline and fingerprint figures, data, and registered tables (`--check` for a read-only gate, `--reviewer-copy` for Phases 4–6).
 - `skills/core/scripts/check_html_report.py` — structure, self-containment, and slide rules; main-text word count (`--report-only` before Phase 9). It compares the runtime block with the installed pack's template.
+- `skills/core/scripts/review_copy.py` — check and stamp reading guides, and build the optional review copy.
 - `SciReport.checkLayout()` — in the rendered page, lists slides whose content overflows.
 - `scitexlintr` ≥ 0.2 — values, figures, and data against the manifest (`--write` fills values).
 - `assets/report-template.html` — the template; `assets/html-example/` — the worked example and its generator.

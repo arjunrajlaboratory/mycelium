@@ -29,7 +29,11 @@ import record_living_entry as rle  # noqa: E402
 # Runs concurrent promote/triage writers (lock tests), so it runs in the macOS CI job too.
 pytestmark = pytest.mark.platform
 
-TODAY = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+
+def _today() -> str:
+    """Read when a test needs it: a suite can run past midnight UTC after this file is imported."""
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+
 
 HEAD = "### [2026-11-06] Reuse the session manager on duplicate mount\n"
 WHAT = "**What:** Reuse the mounted session manager when `StreamableHTTPSessionError: duplicate mount` occurs.\n"
@@ -545,9 +549,9 @@ def test_local_promotion_keeps_heading_date_but_validates_today(tmp_path: Path, 
     assert len(res["promoted"]) == 1
     text = next(gdir.glob("*.md")).read_text(encoding="utf-8")
     assert "### [2026-03-01] Pass timeout to requests get in batch workers" in text
-    assert f"**Last validated:** {TODAY}" in text
+    assert f"**Last validated:** {_today()}" in text
     (entry,) = fr.parse_global_knowledge(gdir)
-    assert entry["last_validated"] == TODAY and entry["is_stale"] is False
+    assert entry["last_validated"] == _today() and entry["is_stale"] is False
 
 
 def test_cross_project_promotion_validates_today(tmp_path: Path, gdir: Path) -> None:
@@ -556,7 +560,7 @@ def test_cross_project_promotion_validates_today(tmp_path: Path, gdir: Path) -> 
     _project(root, "beta", _beta())
     fr.apply_promotions(root / "alpha", global_dir=gdir, siblings_root=root, include_cross_project=True, confirm=True)
     text = next(gdir.glob("*.md")).read_text(encoding="utf-8")
-    assert "### [2025-12-01]" in text and f"**Last validated:** {TODAY}" in text
+    assert "### [2025-12-01]" in text and f"**Last validated:** {_today()}" in text
     (entry,) = fr.parse_global_knowledge(gdir)
     assert entry["is_stale"] is False
 
@@ -611,9 +615,9 @@ def test_held_out_is_not_held(status: str, expected: str) -> None:
 
 @pytest.mark.parametrize(
     ("last_updated", "expected"),
-    [("2026-02-30T10:00:00Z", TODAY), ("2026-13-01T00:00:00Z", TODAY), ("2026-11-20T10:00:00Z", "2026-11-20")],
+    [("2026-02-30T10:00:00Z", None), ("2026-13-01T00:00:00Z", None), ("2026-11-20T10:00:00Z", "2026-11-20")],  # None: today
 )
-def test_ledger_credit_date_must_be_a_real_date(tmp_path: Path, gdir: Path, last_updated: str, expected: str) -> None:
+def test_ledger_credit_date_must_be_a_real_date(tmp_path: Path, gdir: Path, last_updated: str, expected: str | None) -> None:
     repo, credited = _credited_repo(tmp_path)
     lpath = repo / ".mycelium" / "recall-ledger.json"
     data = json.loads(lpath.read_text(encoding="utf-8"))
@@ -624,7 +628,7 @@ def test_ledger_credit_date_must_be_a_real_date(tmp_path: Path, gdir: Path, last
     res = fr.apply_promotions(repo, global_dir=gdir, confirm=True)
     assert len(res["promoted"]) == 1
     (entry,) = fr.parse_global_knowledge(gdir)
-    assert entry["last_validated"] == expected and entry["is_stale"] is False
+    assert entry["last_validated"] == (expected or _today()) and entry["is_stale"] is False
 
 
 @pytest.mark.parametrize("bad", ["2026-02-30", "2025-02-29", "2026-00-10"])

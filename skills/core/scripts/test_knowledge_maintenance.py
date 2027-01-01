@@ -43,11 +43,10 @@ DELEGATION = ("Dispatch", "subagent", "silently", "max_turns", "background", "Do
 # none of the old directive's pressure words.
 BOOSTERS = ("silently", "max_turns", "Do not block", "MANDATORY", "IMPORTANT", "optional")
 RECORD = HERE / "record_living_entry.py"
-TODAY = date.today()
 
 
 def _days_ago(n: int) -> str:
-    return (TODAY - timedelta(days=n)).isoformat()
+    return (date.today() - timedelta(days=n)).isoformat()
 
 
 @pytest.fixture
